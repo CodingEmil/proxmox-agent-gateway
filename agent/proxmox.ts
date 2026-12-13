@@ -28,6 +28,25 @@ const vmidArgs = {
   required: ["vmid"],
   additionalProperties: false,
 };
+const metricsArgs = {
+  type: "object",
+  properties: {
+    vmid: { type: "integer", minimum: 100, maximum: 999999, description: "Numerische VM-/LXC-ID" },
+    timeframe: { type: "string", enum: ["hour", "day", "week"], description: "Zeitraum (hour, day oder week; Standard: day)" },
+  },
+  required: ["vmid"],
+  additionalProperties: false,
+};
+const taskLogArgs = {
+  type: "object",
+  properties: {
+    node: { type: "string", minLength: 1, maxLength: 64, description: "Proxmox-Node-Name (z. B. proxmox)" },
+    upid: { type: "string", minLength: 10, maxLength: 300, description: "UPID eines fehlgeschlagenen Tasks aus recent_tasks oder get_backup_status" },
+    max_lines: { type: "integer", minimum: 1, maximum: 200, description: "Max. Anzahl Logzeilen am Ende (Standard: 100)" },
+  },
+  required: ["node", "upid"],
+  additionalProperties: false,
+};
 const execArgs = {
   type: "object",
   properties: {
@@ -46,6 +65,15 @@ const restartArgs = {
   required: ["vmid", "service"],
   additionalProperties: false,
 };
+const updateArgs = {
+  type: "object",
+  properties: {
+    vmid: { type: "integer", minimum: 100, maximum: 999999, description: "Numerische LXC-ID" },
+    dry_run: { type: "boolean", description: "Nur Paket-Vorschau (apt-get -s upgrade) ohne Änderung am Container" },
+  },
+  required: ["vmid"],
+  additionalProperties: false,
+};
 const composeArgs = {
   type: "object",
   properties: {
@@ -53,6 +81,7 @@ const composeArgs = {
     project: { type: "string", minLength: 1, maxLength: 64, description: "Registrierter Compose-Projektname" },
     action: { type: "string", enum: ["ps", "logs", "pull", "up", "restart"], description: "Erlaubtes Compose-Verb" },
     service: { type: "string", maxLength: 64, description: "Optionaler einzelner Service-Name" },
+    dry_run: { type: "boolean", description: "Nur Image- & Service-Vorschau ohne Änderung am Stack" },
   },
   required: ["vmid", "project", "action"],
   additionalProperties: false,
@@ -62,23 +91,25 @@ const tools = {
   list_nodes: { description: "Proxmox-Hosts, Status, CPU-Anteil und Speicher in Bytes", parameters: noArgs },
   list_guests: { description: "Alle VMs und LXCs mit VMID, Name, Status, CPU-Anteil, RAM und Laufzeit in Sekunden", parameters: noArgs },
   list_storage: { description: "Speicher je Host mit Belegung und Kapazität in Bytes", parameters: noArgs },
-  recent_tasks: { description: "Bis zu 30 letzte sichtbare Aufgaben, keine vollständige Backup-Historie", parameters: noArgs },
-  get_node_health: { description: "Proxmox-VE-Version, Release, Kernel, Load Average, CPU-Modell, RAM, Swap und Root-Dateisystem je Host", parameters: noArgs },
+  recent_tasks: { description: "Bis zu 30 letzte sichtbare Aufgaben (mit UPID bei fehlgeschlagenen Tasks)", parameters: noArgs },
+  get_node_health: { description: "Proxmox-VE-Version, Release, Kernel, Load Average, CPU-Modell, RAM, Swap, RootFS und ausstehende Host-Updates (falls erlaubt)", parameters: noArgs },
   get_host_services: { description: "Status aller Proxmox-Host-Dienste (z. B. pveproxy, pvedaemon, sshd, postfix)", parameters: noArgs },
   get_disk_health: { description: "SMART-Status/Wearout der physischen Festplatten sowie ZFS-Pool-Zustand und Belegung", parameters: noArgs },
-  get_backup_status: { description: "Geplante Backup-Jobs, nicht gesicherte VMs/LXCs und bis zu 30 letzte vzdump-Backup-Läufe", parameters: noArgs },
+  get_backup_status: { description: "Geplante Backup-Jobs, nicht gesicherte Gäste, letzte vzdump-Läufe sowie Alter & PBS-Verifikation des letzten Backups je Gast", parameters: noArgs },
   get_network_status: { description: "Netzwerk-Interfaces und Bridges des Proxmox-Hosts", parameters: noArgs },
   get_guest_details: { description: "Gefilterte Konfiguration, Live-Metriken (inkl. Swap/I/O) und Snapshots einer einzelnen VM oder eines LXC", parameters: vmidArgs },
+  get_failed_task_log: { description: "Begrenztes, bereinigtes Tail-Log eines fehlgeschlagenen Proxmox-Tasks (status=stopped, exitstatus!=OK)", parameters: taskLogArgs },
+  get_guest_metrics: { description: "Serverseitig verdichtete RRD-Verlaufsmetriken (min/avg/max/last) für CPU, RAM, Disk und Netz über hour/day/week", parameters: metricsArgs },
   list_enrolled_containers: { description: "Freigegebene LXCs aus targets.json mit Zugangsstufe, geschützten Pfaden, Compose-Projekten, letztem pve-mcp-Check und letztem Audit-Ereignis", parameters: noArgs },
   run_in_container: { description: "Führt einen Shell-Befehl per direktem SSH als unprivilegierter ai-ops in einem freigegebenen LXC aus (geschützte Ordner per ACL gesperrt)", parameters: execArgs },
   restart_service: { description: "Startet einen nicht-kritischen .service-Dienst in einem 'ops'-LXC über ct-ops-broker neu", parameters: restartArgs },
-  update_container: { description: "Führt apt-get update & upgrade in einem 'ops'-LXC über ct-ops-broker aus (mit optionalem API-Snapshot davor)", parameters: vmidArgs },
-  compose_action: { description: "Führt ps/logs/pull/up/restart für ein registriertes Compose-Projekt in einem 'ops'-LXC aus", parameters: composeArgs },
+  update_container: { description: "Führt apt-get update & upgrade mit Vorher/Nachher-Dienstvergleich in einem 'ops'-LXC aus (dry_run=true für reine Vorschau)", parameters: updateArgs },
+  compose_action: { description: "Führt ps/logs/pull/up/restart (mit Dienstvergleich) für ein Compose-Projekt in einem 'ops'-LXC aus (dry_run=true für Vorschau)", parameters: composeArgs },
   check_container_policy: { description: "Prüft ACLs, Elternordner, ai-ops-Gruppen und Compose-Rechte in einem 'ops'-LXC", parameters: vmidArgs },
 };
 
 const vmidTools = new Set([
-  "get_guest_details", "run_in_container", "restart_service",
+  "get_guest_details", "get_guest_metrics", "run_in_container", "restart_service",
   "update_container", "compose_action", "check_container_policy",
 ]);
 
@@ -139,17 +170,34 @@ export default function proxmox(pi) {
           }
           args.vmid = vmid;
         }
-        if (name === "run_in_container") {
+        if (name === "get_guest_metrics") {
+          if (typeof params?.timeframe === "string" && params.timeframe.trim()) {
+            args.timeframe = params.timeframe.trim();
+          }
+        } else if (name === "get_failed_task_log") {
+          if (typeof params?.node !== "string" || !params.node.trim()) throw new Error("Node fehlt");
+          if (typeof params?.upid !== "string" || !params.upid.trim()) throw new Error("UPID fehlt");
+          args.node = params.node.trim();
+          args.upid = params.upid.trim();
+          if (params?.max_lines !== undefined) {
+            const ml = Number(params.max_lines);
+            if (!Number.isInteger(ml) || ml < 1 || ml > 200) throw new Error("Ungültige max_lines");
+            args.max_lines = ml;
+          }
+        } else if (name === "run_in_container") {
           if (typeof params?.command !== "string" || !params.command.trim()) throw new Error("Befehl fehlt");
           args.command = params.command;
         } else if (name === "restart_service") {
           if (typeof params?.service !== "string" || !params.service.trim()) throw new Error("Dienstname fehlt");
           args.service = params.service;
+        } else if (name === "update_container") {
+          if (typeof params?.dry_run === "boolean") args.dry_run = params.dry_run;
         } else if (name === "compose_action") {
           if (typeof params?.project !== "string" || typeof params?.action !== "string") throw new Error("Projekt/Aktion fehlt");
           args.project = params.project;
           args.action = params.action;
           if (typeof params?.service === "string" && params.service.trim()) args.service = params.service.trim();
+          if (typeof params?.dry_run === "boolean") args.dry_run = params.dry_run;
         }
         const timeoutMs = (name === "update_container" || name === "compose_action") ? 360000 : 90000;
         const result = await rpc("tools/call", { name, arguments: args }, signal, timeoutMs);

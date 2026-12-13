@@ -5,8 +5,8 @@ Invoked ONLY via SSH forced command as 'ai-broker' with sudo:
   ai-broker ALL=(root) NOPASSWD: /usr/local/sbin/ct-ops-broker ""
 
 Reads one JSON line from stdin, validates strictly against /etc/ct-ops-broker/config.json,
-executes safe maintenance verbs (diag_health, diag_updates, diag_errors, restart, update,
-compose ps|logs|pull|up|restart, check), and writes one JSON response line to stdout.
+executes safe maintenance verbs (restart, update, plan-update, compose ps|logs|pull|up|restart,
+plan-compose, check), and writes one JSON response line to stdout.
 """
 import datetime
 import fcntl
@@ -28,9 +28,12 @@ AI_USER = "ai-ops"
 MAX_REQUEST_BYTES = 8_192
 MAX_CAPTURE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 32_768
+MAX_DIFF_ITEMS = 50
 
 SERVICE_UNIT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9@_.:-]{0,127}$")
 COMPOSE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+REQUEST_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+APT_INST_RE = re.compile(r"^Inst (\S+) \[([^\]]+)\] \((\S+)")
 COMPOSE_VERBS = ("ps", "logs", "pull", "up", "restart")
 DENIED_SERVICES = {
     "ssh.service", "sshd.service",
@@ -44,6 +47,11 @@ DENIED_SERVICES = {
     "getty.service", "console-getty.service",
 }
 
+_STRIP_RE = re.compile(
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
+    "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb"
+    "\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+)
 REDACT_PATTERNS = [
     (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer [REDACTED]"),
     (re.compile(r"(?i)\bPVEAPIToken=\S+"), "PVEAPIToken=[REDACTED]"),
@@ -52,11 +60,14 @@ REDACT_PATTERNS = [
     (re.compile(r"(?<![A-Za-z0-9_/.-])[0-9a-fA-F]{32,}(?![A-Za-z0-9])"), "[REDACTED_HEX]"),
 ]
 
+_current_request_id: str | None = None
+
 
 def sanitize_text(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     truncated = len(text) > limit
     chunk = text[:limit] if truncated else text
-    clean = re.sub(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]", " ", chunk)
+    clean = re.sub(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]", " ", chunk)
+    clean = _STRIP_RE.sub("", clean)
     for pattern, repl in REDACT_PATTERNS:
         clean = pattern.sub(repl, clean)
     if truncated:
@@ -123,11 +134,13 @@ def run_cmd(args: list[str], timeout: int = 30, max_bytes: int = MAX_CAPTURE_BYT
     return proc.returncode, out, err
 
 
-def audit(verb: str, ok: bool, detail: dict | None = None) -> None:
+def audit(verb: str, ok: bool, detail: dict | None = None, request_id: str | None = None) -> None:
+    rid = request_id if request_id is not None else _current_request_id
     entry = {
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "verb": verb,
         "ok": ok,
+        "request_id": rid,
         "detail": detail or {},
     }
     try:
@@ -246,6 +259,109 @@ def normalize_service_unit(service: str) -> str:
     return service + ".service"
 
 
+def parse_apt_simulate(output: str, limit: int = MAX_DIFF_ITEMS) -> tuple[int, list[dict]]:
+    """Parse `apt-get -s upgrade` lines of the form: Inst pkg [old] (new ...)."""
+    items = []
+    total = 0
+    for line in output.splitlines():
+        m = APT_INST_RE.match(line.strip())
+        if not m:
+            continue
+        total += 1
+        if len(items) < limit:
+            items.append({
+                "package": sanitize_line(m.group(1), 128),
+                "from": sanitize_line(m.group(2), 128),
+                "to": sanitize_line(m.group(3), 128),
+            })
+    return total, items
+
+
+def parse_compose_ps_json(output: str) -> list[dict]:
+    """Parse `docker compose ps -a --format json` (handles both NDJSON >=2.21 and JSON array <2.21)."""
+    text = output.strip()
+    if not text:
+        return []
+    rows = []
+    if text.startswith("["):
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            rows = [r for r in parsed if isinstance(r, dict)]
+    else:
+        for line in text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            item = json.loads(s)
+            if isinstance(item, dict):
+                rows.append(item)
+    result = []
+    for r in rows[:MAX_DIFF_ITEMS]:
+        svc = sanitize_line(str(r.get("Service") or r.get("Name") or "?"), 128)
+        state = sanitize_line(str(r.get("State") or "?"), 64)
+        health = sanitize_line(str(r.get("Health") or "-"), 64) or "-"
+        image = sanitize_line(str(r.get("Image") or ""), 128)
+        cid = sanitize_line(str(r.get("ID") or ""), 64)
+        result.append({"service": svc, "state": state, "health": health, "image": image, "id": cid})
+    return result
+
+
+def capture_failed_units() -> set[str]:
+    rc, out, err = run_cmd(["systemctl", "--failed", "--no-legend", "--plain"], timeout=5)
+    if rc != 0:
+        raise RuntimeError(f"systemctl --failed rc={rc}: {sanitize_line(err, 80)}")
+    units = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if parts:
+            units.add(sanitize_line(parts[0], 128))
+    return units
+
+
+def capture_compose_state(base: list[str]) -> dict[str, dict]:
+    rc, out, err = run_cmd(base + ["ps", "-a", "--format", "json"], timeout=10)
+    if rc != 0:
+        raise RuntimeError(f"compose ps rc={rc}: {sanitize_line(err, 80)}")
+    rows = parse_compose_ps_json(out)
+    return {r["service"]: r for r in rows}
+
+
+def build_service_diff(
+    before_failed: set[str],
+    after_failed: set[str],
+    before_compose: dict[str, dict] | None = None,
+    after_compose: dict[str, dict] | None = None,
+) -> dict:
+    diff: dict = {
+        "newly_failed": sorted(after_failed - before_failed)[:MAX_DIFF_ITEMS],
+        "recovered": sorted(before_failed - after_failed)[:MAX_DIFF_ITEMS],
+        "still_failed": sorted(before_failed & after_failed)[:MAX_DIFF_ITEMS],
+    }
+    if before_compose is not None and after_compose is not None:
+        changes = []
+        for svc in sorted(set(before_compose) | set(after_compose)):
+            b = before_compose.get(svc)
+            a = after_compose.get(svc)
+            b_lbl = f"{b['state']}/{b['health']}" if b else "absent"
+            a_lbl = f"{a['state']}/{a['health']}" if a else "absent"
+            recreated = bool(b and a and b.get("id") and a.get("id") and b["id"] != a["id"])
+            if b_lbl != a_lbl or recreated:
+                changes.append({"service": svc, "before": b_lbl, "after": a_lbl, "recreated": recreated})
+            if len(changes) >= MAX_DIFF_ITEMS:
+                break
+        diff["compose_changes"] = changes
+    return diff
+
+
+def _safe_capture_snapshot(compose_base: list[str] | None = None) -> tuple[set[str] | None, dict[str, dict] | None, str | None]:
+    try:
+        failed = capture_failed_units()
+        cstate = capture_compose_state(compose_base) if compose_base is not None else None
+        return failed, cstate, None
+    except Exception as exc:
+        return None, None, sanitize_line(str(exc), 128)
+
+
 def handle_restart(cfg: dict, service: str) -> dict:
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
@@ -262,31 +378,60 @@ def handle_restart(cfg: dict, service: str) -> dict:
     return {"service": canonical, "exit_code": rc, "active_state": st_out.strip(), "stderr": sanitize_text(err, 2048)}
 
 
+def handle_plan_update(cfg: dict) -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    rc, out, err = run_cmd(
+        ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-s", "-o", "Debug::NoLocking=true", "upgrade"],
+        timeout=30,
+    )
+    count, upgradable = parse_apt_simulate(out)
+    cache_age_hours = None
+    pkgcache = Path("/var/cache/apt/pkgcache.bin")
+    try:
+        if pkgcache.is_file():
+            cache_age_hours = round((time.time() - pkgcache.stat().st_mtime) / 3600.0, 2)
+    except OSError:
+        pass
+    audit("plan-update", rc == 0, {"count": count, "exit_code": rc})
+    return {
+        "dry_run": True,
+        "count": count,
+        "upgradable": upgradable,
+        "cache_age_hours": cache_age_hours,
+        "exit_code": rc,
+        "stderr": sanitize_text(err, 2048),
+    }
+
+
 def handle_update(cfg: dict) -> dict:
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
     with ops_lock():
+        b_failed, _, b_err = _safe_capture_snapshot()
         rc, out, err = run_cmd(
             ["env", "DEBIAN_FRONTEND=noninteractive", "sh", "-c",
              "apt-get update -qq && apt-get -y -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' upgrade"],
-            timeout=300,
+            timeout=280,
         )
-        audit("update", rc == 0, {"exit_code": rc})
-        return {"exit_code": rc, "stdout": sanitize_text(out, 16384), "stderr": sanitize_text(err, 8192)}
+        a_failed, _, a_err = _safe_capture_snapshot()
+        diff_err = b_err or a_err
+        service_diff = None if diff_err or b_failed is None or a_failed is None else build_service_diff(b_failed, a_failed)
+        audit("update", rc == 0, {"exit_code": rc, "newly_failed": len(service_diff["newly_failed"]) if service_diff else None})
+        resp = {
+            "exit_code": rc,
+            "stdout": sanitize_text(out, 16384),
+            "stderr": sanitize_text(err, 8192),
+            "service_diff": service_diff,
+        }
+        if diff_err:
+            resp["service_diff_error"] = diff_err
+        return resp
 
 
-def handle_compose(cfg: dict, project: str, action: str, service: str = "") -> dict:
-    if not cfg.get("ops_enabled"):
-        raise PermissionError("ops not enabled in this container")
+def _resolve_compose(cfg: dict, project: str) -> tuple[str, str, list[str]]:
     if not isinstance(project, str) or project not in (cfg.get("compose") or {}):
         raise PermissionError(f"Compose project '{project}' is not registered in container config")
-    if action not in COMPOSE_VERBS:
-        raise ValueError(f"Unsupported compose action '{action}'")
-    if action == "logs" and cfg.get("deny_logs", False):
-        raise PermissionError("Compose logs denied by container config (deny_logs=true)")
-    if service and (not isinstance(service, str) or not COMPOSE_NAME_RE.fullmatch(service)):
-        raise ValueError("Invalid compose service name")
-
     compose_dir = cfg["compose"][project]
     ok_safe, reason = check_compose_safety(compose_dir)
     if not ok_safe:
@@ -294,8 +439,50 @@ def handle_compose(cfg: dict, project: str, action: str, service: str = "") -> d
     compose_file = find_compose_file(compose_dir)
     if not compose_file:
         raise RuntimeError(f"No compose file found in {compose_dir}")
-
     base = ["docker", "compose", "--project-directory", compose_dir, "-f", compose_file]
+    return compose_dir, compose_file, base
+
+
+def handle_plan_compose(cfg: dict, project: str) -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    _, _, base = _resolve_compose(cfg, project)
+    # Never run plain `docker compose config` (would leak interpolated .env secrets!)
+    rc_img, out_img, err_img = run_cmd(base + ["config", "--images"], timeout=20)
+    images = [sanitize_line(l, 128) for l in out_img.splitlines() if l.strip()][:MAX_DIFF_ITEMS]
+    rc_ps, out_ps, err_ps = run_cmd(base + ["ps", "-a", "--format", "json"], timeout=15)
+    services = []
+    if rc_ps == 0:
+        try:
+            services = [
+                {k: r[k] for k in ("service", "state", "health", "image")}
+                for r in parse_compose_ps_json(out_ps)
+            ]
+        except ValueError:
+            services = []
+    rc = rc_img if rc_img != 0 else rc_ps
+    audit("plan-compose", rc == 0, {"project": project, "images": len(images), "exit_code": rc})
+    return {
+        "dry_run": True,
+        "project": project,
+        "images": images,
+        "services": services,
+        "exit_code": rc,
+        "stderr": sanitize_text((err_img + "\n" + err_ps).strip(), 2048),
+    }
+
+
+def handle_compose(cfg: dict, project: str, action: str, service: str = "") -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    if action not in COMPOSE_VERBS:
+        raise ValueError(f"Unsupported compose action '{action}'")
+    if action == "logs" and cfg.get("deny_logs", False):
+        raise PermissionError("Compose logs denied by container config (deny_logs=true)")
+    if service and (not isinstance(service, str) or not COMPOSE_NAME_RE.fullmatch(service)):
+        raise ValueError("Invalid compose service name")
+
+    _, _, base = _resolve_compose(cfg, project)
     tail = ["--", service] if service else []
     if action == "ps":
         cmd = base + ["ps"]
@@ -310,11 +497,28 @@ def handle_compose(cfg: dict, project: str, action: str, service: str = "") -> d
     else:
         raise ValueError("Unsupported action")
 
+    track_diff = action in ("pull", "up", "restart")
     with ops_lock():
+        b_failed, b_comp, b_err = _safe_capture_snapshot(base) if track_diff else (None, None, None)
         rc, out, err = run_cmd(cmd, timeout=180 if action in ("pull", "up") else 30)
+        a_failed, a_comp, a_err = _safe_capture_snapshot(base) if track_diff else (None, None, None)
+        diff_err = (b_err or a_err) if track_diff else None
+        service_diff = None
+        if track_diff and not diff_err and b_failed is not None and a_failed is not None:
+            service_diff = build_service_diff(b_failed, a_failed, b_comp, a_comp)
         audit(f"compose-{action}", rc == 0, {"project": project, "service": service, "exit_code": rc})
-        return {"project": project, "action": action, "exit_code": rc,
-                "stdout": sanitize_text(out, 16384), "stderr": sanitize_text(err, 8192)}
+        resp = {
+            "project": project,
+            "action": action,
+            "exit_code": rc,
+            "stdout": sanitize_text(out, 16384),
+            "stderr": sanitize_text(err, 8192),
+        }
+        if track_diff:
+            resp["service_diff"] = service_diff
+            if diff_err:
+                resp["service_diff_error"] = diff_err
+        return resp
 
 
 def handle_check(cfg: dict) -> dict:
@@ -339,22 +543,43 @@ def handle_check(cfg: dict) -> dict:
     return {"ok": len(failures) == 0, "failures": failures}
 
 
+def validate_request_id(raw_id) -> str | None:
+    if raw_id is None:
+        return None
+    if not isinstance(raw_id, str) or not REQUEST_ID_RE.fullmatch(raw_id):
+        raise ValueError("Invalid request_id")
+    return raw_id
+
+
 def handle_request(req: dict, cfg: dict) -> dict:
+    global _current_request_id
     if not isinstance(req, dict):
         raise ValueError("Request must be a JSON object")
+    rid = validate_request_id(req.get("request_id"))
+    _current_request_id = rid
     verb = req.get("verb")
     if verb == "restart":
-        return handle_restart(cfg, req.get("service", ""))
-    if verb == "update":
-        return handle_update(cfg)
-    if verb == "compose":
-        return handle_compose(cfg, req.get("project", ""), req.get("action", ""), req.get("service", ""))
-    if verb == "check":
-        return handle_check(cfg)
-    raise ValueError(f"Unknown verb: {verb}")
+        res = handle_restart(cfg, req.get("service", ""))
+    elif verb == "update":
+        res = handle_update(cfg)
+    elif verb == "plan-update":
+        res = handle_plan_update(cfg)
+    elif verb == "compose":
+        res = handle_compose(cfg, req.get("project", ""), req.get("action", ""), req.get("service", ""))
+    elif verb == "plan-compose":
+        res = handle_plan_compose(cfg, req.get("project", ""))
+    elif verb == "check":
+        res = handle_check(cfg)
+    else:
+        raise ValueError(f"Unknown verb: {verb}")
+    if rid is not None:
+        res["request_id"] = rid
+    return res
 
 
 def main() -> int:
+    global _current_request_id
+    _current_request_id = None
     raw = sys.stdin.readline(MAX_REQUEST_BYTES + 1)
     if not raw or len(raw) > MAX_REQUEST_BYTES:
         sys.stdout.write(json.dumps({"error": "invalid_request_size"}) + "\n")
@@ -364,6 +589,10 @@ def main() -> int:
         req = json.loads(raw)
         if isinstance(req, dict):
             verb = str(req.get("verb", "unknown"))[:40]
+            # Pre-validate request_id early so denied/error audit branches also carry it (never log invalid values)
+            raw_rid = req.get("request_id")
+            if isinstance(raw_rid, str) and REQUEST_ID_RE.fullmatch(raw_rid):
+                _current_request_id = raw_rid
         cfg = load_config()
         res = handle_request(req, cfg)
         sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")

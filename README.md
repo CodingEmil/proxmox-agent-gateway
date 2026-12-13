@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/Host_files-0-087F70" alt="Zero host files">
   <img src="https://img.shields.io/badge/Linux-POSIX_ACLs-087F70" alt="Linux POSIX ACLs">
   <img src="https://img.shields.io/badge/CLI_%2B_broker-Python_stdlib-3776AB" alt="Python standard library CLI and broker">
-  <img src="https://img.shields.io/badge/Offline_tests-10_%2B_8-6555A5" alt="10 broker and 8 CLI tests">
+  <img src="https://img.shields.io/badge/Offline_tests-12_%2B_11-6555A5" alt="12 broker and 11 CLI tests">
 </p>
 <p align="center">
   <a href="#why-this-exists">Why this exists</a> ·
@@ -96,7 +96,11 @@ VMID  NAME         IP             PVE      ZUGANG        SSH  BROKER  SCHUTZ  LE
 ```bash
 pve-mcp add 121 --ops --compose app=/opt/app --protect /opt/secret  # 1. Enroll
 pve-mcp status                                                      # 2. Inspect
-pve-mcp check --all                                                 # 3. Verify
+pve-mcp check --all                                                 # 3. Verify targets
+pve-mcp doctor                                                      # 4. Verify gateway trust spine
+pve-mcp freeze --reason "incident"                                  # Emergency kill-switch (pve-mcp unfreeze to restore)
+pve-mcp client-config claude-code                                   # Safe client snippet (never prints bearer)
+pve-mcp token-help                                                  # Least-privilege pveum commands
 ```
 
 To retire a target, run `pve-mcp remove 121` and confirm the temporary-key uninstall. This removes the target accounts and helpers, then clears gateway policy, host pin and status. Existing ACL entries can remain. **`--keep-users` clears only the gateway records** and leaves authorized keys in place.
@@ -217,22 +221,24 @@ Setup uploads the agent files and probes TLS before fetching the bearer from the
 
 ## Tools
 
-All **16 tools** require an authenticated MCP connection. `vmid` is an integer. Other arguments are strings.
+All **18 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
 
-### Cluster monitoring · 10
+### Cluster monitoring · 12
 
 | Signature | Result | Access |
 |---|---|---|
 | `list_nodes()` | Node state, CPU and memory | `PVEAuditor` |
 | `list_guests()` | VMs and LXCs with resource usage | `PVEAuditor` |
 | `list_storage()` | Storage capacity and usage by node | `PVEAuditor` |
-| `recent_tasks()` | Up to 30 visible tasks, without raw logs | `PVEAuditor` |
-| `get_node_health()` | PVE version, kernel, load, RAM, swap and root filesystem | `PVEAuditor` |
+| `recent_tasks()` | Up to 30 visible tasks (UPID included only for failed/warning tasks) | `PVEAuditor` |
+| `get_node_health()` | PVE version, kernel, load, RAM, swap, rootfs and cached pending updates (if permitted; `None` under stock `PVEAuditor`) | `PVEAuditor` |
 | `get_host_services()` | Host service states | `PVEAuditor` |
 | `get_disk_health()` | Disk health, wear and ZFS pools | `PVEAuditor` |
-| `get_backup_status()` | Jobs, uncovered guests and up to 30 recent backup runs | `PVEAuditor` |
+| `get_backup_status()` | Jobs, uncovered guests, up to 30 recent backup runs and latest backup age/PBS verification per VMID | `PVEAuditor` |
 | `get_network_status()` | Interfaces and bridges | `PVEAuditor` |
 | `get_guest_details(vmid)` | Filtered configuration, metrics and snapshots | `PVEAuditor` |
+| `get_failed_task_log(node, upid, max_lines=100)` | Bounded, redacted tail log for a stopped task with `exitstatus != OK` (marked untrusted) | `PVEAuditor` |
+| `get_guest_metrics(vmid, timeframe="day")` | Server-aggregated RRD trends (`min`/`avg`/`max`/`last`) for `hour`, `day` or `week` | `PVEAuditor` |
 
 ### Enrollment overview · 1
 
@@ -244,16 +250,21 @@ All **16 tools** require an authenticated MCP connection. `vmid` is an integer. 
 
 | Signature | Result | Access |
 |---|---|---|
-| `run_in_container(vmid, command)` | Exit code and bounded output as `ai-ops`. Maximum 2,000 command characters. | `unprivileged` or `ops` |
+| `run_in_container(vmid, command)` | Exit code, `request_id` and bounded output as `ai-ops`. Maximum 2,000 command characters. Blocked during `FREEZE`. | `unprivileged` or `ops` |
 
 ### Safe maintenance broker · 4
 
 | Signature | Action | Access |
 |---|---|---|
 | `restart_service(vmid, service)` | Restart a systemd service subject to protected-unit and alias checks | `ops` |
-| `update_container(vmid)` | Run noninteractive `apt-get update` and `upgrade` | `ops` |
-| `compose_action(vmid, project, action, service="")` | Run `ps`, `logs`, `pull`, `up` or `restart` on a registered project | `ops` |
+| `update_container(vmid, dry_run=False)` | Noninteractive `apt-get update` & `upgrade` with pre/post `systemctl --failed` diff (`dry_run=True` runs read-only `apt-get -s upgrade`) | `ops` |
+| `compose_action(vmid, project, action, service="", dry_run=False)` | Run `ps`, `logs`, `pull`, `up` or `restart` with pre/post service & container diff (`dry_run=True` previews images & running services without leaking `.env`) | `ops` |
 | `check_container_policy(vmid)` | Check account groups, ACLs, parent directories and Compose permissions | `ops` |
+
+### MCP prompts & resources · 3 + 2
+
+- **Prompts:** `cluster_health_check`, `backup_audit`, `triage_ct_disk_full(vmid)` (read-only guided workflows).
+- **Resources:** `audit://recent` (last 50 sanitized gateway audit events, `cmd_preview` omitted) and `targets://policy` (sanitized enrollment tiers, limits and `FREEZE` state — zero secrets or compose directories).
 
 ## Security model
 
@@ -271,15 +282,17 @@ All **16 tools** require an authenticated MCP connection. `vmid` is an integer. 
 
 **Maintenance runs as root inside the target.** A separate key forces `ai-broker` (new UID **49151**) through sudo into `ct-ops-broker`. The broker allowlists verbs and Compose projects. Service restarts use a denylist for protected units. Review what each service or Compose project executes before granting `ops`.
 
-**Treat tool output as untrusted.** Filenames and logs can contain prompt injections. Keep authorization in `targets.json`, SSH restrictions, ACLs and broker policy. Redaction is best effort. Protect gateway `/var/lib/proxmox-mcp/audit.jsonl` and target `/var/log/ct-ops-broker-audit.jsonl`.
+**Emergency kill-switch & Anti-SSRF.** `pve-mcp freeze` creates `/etc/proxmox-mcp/FREEZE` (`0644 root:root`), checked fail-closed via `os.stat` on every SSH/broker call without restarting the gateway (monitoring stays online; running operations are not aborted). Target entries in `targets.json` must be literal IPv4 addresses — hostnames, loopback/link-local ranges, the gateway IP, `PVE_HOST` and discovered cluster node IPs are refused fail-closed.
+
+**Treat tool output as untrusted.** Filenames and logs can contain prompt injections. `sanitize_text()` (byte-identical on gateway and broker) truncates, strips invisible Unicode bidi/zero-width/tag characters and redacts secrets. Keep authorization in `targets.json`, SSH restrictions, ACLs and broker policy. Every SSH/broker call carries a 16-hex `request_id` correlated across gateway `/var/lib/proxmox-mcp/audit.jsonl` and target `/var/log/ct-ops-broker-audit.jsonl`.
 
 ### Optional pre-change snapshots
 
-Fresh enrollments default to `snapshot_before_change: false`. Enable it per VMID for package updates and Compose `pull` or `up`. A failed snapshot stops the operation.
+Fresh enrollments default to `snapshot_before_change: false`. Enable it per VMID for package updates and Compose `pull` or `up`. A failed snapshot or a locked container (`lock` set) stops the operation fail-closed.
 
-1. Scope a separate token to `/vms/<vmid>` with `VM.Snapshot`. Never grant `VM.Snapshot.Rollback`. Set `PVE_SNAP_TOKEN_ID` if the ID differs from `ai-snap@pve!snap`.
+1. Scope a separate token to `/vms/<vmid>` with `VM.Snapshot` and `VM.Audit` (see `pve-mcp token-help`). Never grant `VM.Snapshot.Rollback`. Set `PVE_SNAP_TOKEN_ID` if the ID differs from `ai-snap@pve!snap`.
 2. Store the secret in `/etc/proxmox-mcp/snap_token`. Add `LoadCredential=snap_token:/etc/proxmox-mcp/snap_token` under `[Service]` in a systemd drop-in, reload systemd and restart the gateway service.
-3. Set the target flag to `true`. The gateway prunes matching `ai-` snapshots beyond `keep_snapshots` (default 5) only when at least 24 hours old. **Proxmox permits deletion with `VM.Snapshot`.** The age check lives in `server.py`.
+3. Set the target flag to `true`. The gateway prunes matching `ai-` snapshots beyond `keep_snapshots` (default 5) only when at least 24 hours old, and skips pruning if `protection=1` is set on the guest. **Proxmox permits deletion with `VM.Snapshot`.** The age check lives in `server.py`.
 
 > [!WARNING]
 > **Keep off-host PBS backups and back up bind mounts separately.** Container snapshots exclude host bind mounts. Package upgrades and Compose deployments can break applications. Rollback stays human-only. An administrator can stop the CT, run `pct rollback <VMID> <snapshot>` and start it again from the Proxmox console.
@@ -289,16 +302,16 @@ Fresh enrollments default to `snapshot_before_change: false`. Enable it per VMID
 Run from the checkout on Linux or WSL. The standalone CLI check also works without a live cluster.
 
 ```bash
-python3 tests/selfcheck.py          # 10 broker checks + 8 CLI checks
-pve-mcp --selftest                  # Installed CLI only
-python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks
+python3 tests/selfcheck.py          # 12 broker checks + 11 CLI checks + UPID check
+pve-mcp --selftest                  # Installed CLI only (11 checks)
+python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (18 tools, 3 prompts, 2 resources)
 ```
 
 | Suite | Coverage |
 |---|---|
-| **Broker · 10** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, redaction, malformed requests and denial auditing, exclusive locking |
-| **CLI · 8** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior |
-| **Live** | Missing bearer rejection, MCP initialization, exact tool inventory, monitoring calls, invalid VMID and unenrolled shell denial |
+| **Broker · 12** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff` |
+| **CLI · 11** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak) & `token-help` |
+| **Live** | Missing bearer rejection, MCP initialization, exact 18-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
 
 Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses loopback port 8443, expects at least one visible guest and assumes VMID `999999` is unenrolled.
 

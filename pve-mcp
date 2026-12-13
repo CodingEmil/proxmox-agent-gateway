@@ -5,6 +5,11 @@
   pve-mcp add <vmid> [--ops] [--protect /path ...] [--compose proj=/dir ...] [--deny-logs] [--ip IP] [--yes]
   pve-mcp check [<vmid> | --all]
   pve-mcp remove <vmid> [--keep-users]
+  pve-mcp freeze [--reason "..."]
+  pve-mcp unfreeze
+  pve-mcp doctor [--json]
+  pve-mcp client-config <claude-code|cursor|vscode|desktop>
+  pve-mcp token-help
   pve-mcp --selftest
 
 Standalone stdlib only: never import server.py (it requires CREDENTIALS_DIRECTORY at import time).
@@ -308,10 +313,70 @@ def mcp_ip() -> str:
         return DEFAULT_MCP_IP
 
 
-def refuse_reason(vmid: int, ip: str | None, config: dict, targets: dict, own_ip: str) -> str | None:
+def cluster_blocked_ips() -> frozenset[str]:
+    ips: set[str] = set()
+    try:
+        ips.add(str(ipaddress.IPv4Address(PVE_HOST)))
+    except ValueError:
+        pass
+    try:
+        for row in pve_get("cluster/status") or []:
+            if row.get("type") == "node" and row.get("ip"):
+                try:
+                    ips.add(str(ipaddress.IPv4Address(str(row["ip"]).strip())))
+                except ValueError:
+                    pass
+    except (CliError, OSError, ValueError):
+        pass
+    try:
+        for node_row in pve_get("nodes") or []:
+            node = str(node_row.get("node") or "")
+            if node_row.get("status") != "online" or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", node):
+                continue
+            for iface in pve_get(f"nodes/{node}/network") or []:
+                if iface.get("address"):
+                    try:
+                        ips.add(str(ipaddress.IPv4Address(str(iface["address"]).strip())))
+                    except ValueError:
+                        pass
+    except (CliError, OSError, ValueError):
+        pass
+    return frozenset(ips)
+
+
+def freeze_info() -> dict:
+    path = CONFIG_DIR / "FREEZE"
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return {"frozen": False, "ts": None, "reason": None}
+    except OSError:
+        return {"frozen": True, "ts": None, "reason": "FREEZE nicht lesbar (fail-closed)"}
+    ts, reason = None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            ts = str(data["ts"])[:64] if isinstance(data.get("ts"), str) else None
+            reason = str(data["reason"])[:200] if isinstance(data.get("reason"), str) else None
+    except (OSError, ValueError):
+        pass
+    return {"frozen": True, "ts": ts, "reason": reason}
+
+
+def refuse_reason(vmid: int, ip: str | None, config: dict, targets: dict, own_ip: str,
+                  blocked: frozenset[str] = frozenset()) -> str | None:
     entry = targets.get("containers", {}).get(str(vmid)) or {}
     if ip and ip == own_ip:
         return f"CT {vmid} ist das MCP-Gateway selbst ({ip}) – Self-Enrollment verboten."
+    if ip:
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            return f"CT {vmid} hat keine gültige IPv4-Adresse ({ip})."
+        if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved:
+            return f"CT {vmid}: IP {ip} liegt in einem gesperrten Bereich (Anti-SSRF)."
+        if str(addr) in blocked or str(addr) == PVE_HOST:
+            return f"CT {vmid}: IP {ip} gehört zu einem Proxmox-Host/Cluster-Node (Anti-SSRF)."
     if entry.get("access") == "none":
         return f"CT {vmid} ist in targets.json mit access=none gesperrt (z. B. Gateway selbst)."
     if str(config.get("unprivileged", "0")) != "1":
@@ -461,7 +526,8 @@ def cmd_add(a) -> int:
     if not ip:
         raise CliError("IP nicht ermittelbar – CT starten oder --ip angeben")
     ipaddress.IPv4Address(ip)
-    reason = refuse_reason(vmid, ip, config, targets, own_ip)
+    blocked = cluster_blocked_ips()
+    reason = refuse_reason(vmid, ip, config, targets, own_ip, blocked=blocked)
     if reason:
         raise CliError(reason)
     for c in a.compose:
@@ -704,6 +770,7 @@ def status_footer(rows: list[dict], color: bool) -> str:
 def cmd_status(a) -> int:
     targets = load_targets()
     own_ip = mcp_ip()
+    frz = freeze_info()
     guests, ips, err = None, {}, None
     try:
         guests = pve_get("cluster/resources?type=vm")
@@ -716,12 +783,343 @@ def cmd_status(a) -> int:
         err = f"Proxmox-API nicht erreichbar ({exc}) – zeige nur targets.json"
     rows = build_rows(guests, ips, targets, load_status(), last_audit_by_vmid(), own_ip)
     if a.json:
-        print(json.dumps({"mcp_ip": own_ip, "error": err, "containers": rows}, indent=2, ensure_ascii=False))
+        print(json.dumps({"mcp_ip": own_ip, "freeze": frz, "error": err, "containers": rows}, indent=2, ensure_ascii=False))
     else:
+        if frz["frozen"]:
+            msg = f"🧊 GATEWAY EINGEFROREN (FREEZE aktiv)" + (f" — {frz['reason']}" if frz["reason"] else "")
+            print(box([paint(msg, "yellow", "bold"),
+                       "   Alle CT-SSH- und Broker-Aufrufe sind gesperrt (Monitoring läuft weiter).",
+                       "   Aufheben: pve-mcp unfreeze"], "yellow") + "\n")
         if err:
             print(paint(f"⚠ {err}", "yellow", on=use_color(sys.stderr)), file=sys.stderr)
         print(render_table(rows, COLOR))
         print("\n" + status_footer(rows, COLOR))
+    return 0
+
+
+def _syslog(msg: str) -> None:
+    try:
+        subprocess.run(["logger", "-t", "pve-mcp", msg], stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=5)
+    except OSError:
+        pass
+
+
+def cmd_freeze(a) -> int:
+    reason = (a.reason or "").strip()[:200] or None
+    payload = {"ts": now_iso(), "reason": reason}
+    atomic_write(CONFIG_DIR / "FREEZE", json.dumps(payload, indent=2, ensure_ascii=False) + "\n", 0o644)
+    _syslog(f"FREEZE enabled reason={reason or '-'}")
+    print(box([
+        paint("🧊 Gateway eingefroren (FREEZE aktiv)", "yellow", "bold"),
+        f"  Zeitstempel  {payload['ts']}",
+        f"  Grund        {reason or '–'}",
+        "  Wirkung      Alle CT-SSH- & Broker-Tools blockiert; API-Monitoring bleibt aktiv.",
+        "  Hinweis      Bereits laufende Aktionen werden nicht abgebrochen.",
+        "  Aufheben     pve-mcp unfreeze",
+    ], "yellow"))
+    return 0
+
+
+def cmd_unfreeze(_a) -> int:
+    path = CONFIG_DIR / "FREEZE"
+    existed = False
+    try:
+        path.unlink()
+        existed = True
+    except FileNotFoundError:
+        pass
+    _syslog(f"FREEZE disabled existed={existed}")
+    if existed:
+        ok("FREEZE aufgehoben – CT-SSH- und Broker-Tools sind wieder freigegeben.")
+    else:
+        info("FREEZE war nicht aktiv.")
+    return 0
+
+
+def cmd_doctor(a) -> int:
+    checks: list[dict] = []
+
+    def add_check(name: str, status: str, detail: str) -> None:
+        checks.append({"check": name, "status": status, "detail": detail})
+
+    # 1. Secret files (root-owned, not group/world readable)
+    secret_files = ("token", "bearer", "server.key", "ai_ops_key", "broker_key")
+    bad_secrets = []
+    for fname in secret_files:
+        p = CONFIG_DIR / fname
+        if not p.is_file():
+            bad_secrets.append(f"{fname}: fehlt")
+            continue
+        st = p.stat()
+        if st.st_uid != 0 or (st.st_mode & 0o077):
+            bad_secrets.append(f"{fname}: uid={st.st_uid} mode={oct(st.st_mode & 0o777)}")
+    add_check("secret_files", "FAIL" if bad_secrets else "OK",
+              "; ".join(bad_secrets) if bad_secrets else "alle 5 Geheimnisse root-only (0600)")
+
+    # 2. Public config / certs
+    missing_pub = [f for f in ("pve.pem", "server.crt", "env") if not (CONFIG_DIR / f).is_file()]
+    add_check("config_files", "FAIL" if missing_pub else "OK",
+              f"fehlend: {', '.join(missing_pub)}" if missing_pub else "pve.pem, server.crt, env vorhanden")
+
+    # 3. Proxmox API + token least-privilege audit + cluster IPs
+    blocked_ips: frozenset[str] = frozenset()
+    api_ok = False
+    try:
+        ver = pve_get("version")
+        api_ok = True
+        add_check("proxmox_api", "OK", f"PVE {ver.get('version', '?')} (TLS gepinnt)")
+    except (CliError, OSError, ValueError) as exc:
+        add_check("proxmox_api", "FAIL", str(exc))
+
+    if api_ok:
+        try:
+            perms = pve_get("access/permissions?path=/")
+            root_perms = perms.get("/", {}) if isinstance(perms, dict) else {}
+            non_audit = sorted(k for k, v in root_perms.items() if v and not k.endswith(".Audit"))
+            if non_audit:
+                add_check("token_least_privilege", "FAIL", f"Nicht-Audit-Rechte auf /: {', '.join(non_audit)}")
+            else:
+                add_check("token_least_privilege", "OK", f"nur Audit-Rechte auf / ({len(root_perms)} Rechte)")
+        except (CliError, OSError, ValueError) as exc:
+            add_check("token_least_privilege", "WARN", f"nicht prüfbar: {exc}")
+        blocked_ips = cluster_blocked_ips()
+
+    # 4. targets.json + ct_known_hosts + snap_token
+    own_ip = mcp_ip()
+    kh_ips: set[str] = set()
+    kh_path = CONFIG_DIR / "ct_known_hosts"
+    if kh_path.is_file():
+        for line in kh_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] == "ssh-ed25519":
+                kh_ips.add(parts[0])
+    target_errs = []
+    need_snap_token = False
+    try:
+        targets = load_targets()
+        for vmid, entry in (targets.get("containers") or {}).items():
+            if not isinstance(entry, dict):
+                target_errs.append(f"CT {vmid}: ungültiger Eintrag")
+                continue
+            acc = entry.get("access", "none")
+            if acc not in ("none", "unprivileged", "ops"):
+                target_errs.append(f"CT {vmid}: ungültiger access '{acc}'")
+            host = str(entry.get("host", "")).strip()
+            try:
+                addr = ipaddress.IPv4Address(host)
+                if acc != "none" and (str(addr) == own_ip or str(addr) in blocked_ips or addr.is_loopback or addr.is_link_local):
+                    target_errs.append(f"CT {vmid}: gesperrte IP {host}")
+            except ValueError:
+                target_errs.append(f"CT {vmid}: keine IPv4 '{host}'")
+            if acc != "none" and host not in kh_ips:
+                target_errs.append(f"CT {vmid}: {host} fehlt in ct_known_hosts")
+            if entry.get("snapshot_before_change"):
+                need_snap_token = True
+    except (OSError, ValueError) as exc:
+        target_errs.append(f"targets.json: {exc}")
+    add_check("targets_and_known_hosts", "FAIL" if target_errs else "OK",
+              "; ".join(target_errs) if target_errs else "targets.json & ct_known_hosts konsistent")
+
+    if need_snap_token and not (CONFIG_DIR / "snap_token").is_file():
+        add_check("snap_token", "FAIL", "snapshot_before_change=true aktiv, aber /etc/proxmox-mcp/snap_token fehlt (plus LoadCredential Drop-in)")
+    elif need_snap_token:
+        add_check("snap_token", "OK", "snap_token vorhanden")
+
+    # 5. systemd service
+    try:
+        rc_svc = subprocess.run(["systemctl", "is-active", "--quiet", "proxmox-mcp.service"],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=5).returncode
+        add_check("systemd_service", "OK" if rc_svc == 0 else "FAIL",
+                  "proxmox-mcp.service aktiv" if rc_svc == 0 else "proxmox-mcp.service nicht aktiv")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        add_check("systemd_service", "FAIL", f"systemctl nicht ausführbar: {exc}")
+
+    # 6. Loopback MCP HTTPS 401/403 without bearer
+    port = int(os.environ.get("MCP_PORT", "8443"))
+    ca = CONFIG_DIR / "mcp-ca.crt"
+    if not ca.is_file():
+        add_check("mcp_auth_401", "WARN", f"{ca} fehlt – TLS-Loopback-Check übersprungen")
+    else:
+        try:
+            ctx = ssl.create_default_context(cafile=str(ca))
+            conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=ctx)
+            conn.request("POST", "/mcp", body=b"{}", headers={"Content-Type": "application/json"})
+            st_code = conn.getresponse().status
+            conn.close()
+            if st_code == 401:
+                add_check("mcp_auth_401", "OK", f"https://127.0.0.1:{port}/mcp ohne Bearer -> HTTP 401")
+            elif st_code == 403:
+                add_check("mcp_auth_401", "OK", f"https://127.0.0.1:{port}/mcp -> HTTP 403 (IP-Filter aktiv)")
+            else:
+                add_check("mcp_auth_401", "FAIL", f"https://127.0.0.1:{port}/mcp ohne Bearer -> HTTP {st_code}")
+        except OSError as exc:
+            add_check("mcp_auth_401", "FAIL", f"https://127.0.0.1:{port}/mcp nicht erreichbar: {exc}")
+
+    # 7. nftables table (WARN if absent or nft missing)
+    try:
+        rc_nft = subprocess.run(["nft", "list", "table", "inet", "proxmox_mcp"],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=5).returncode
+        add_check("nftables_filter", "OK" if rc_nft == 0 else "WARN",
+                  "Tabelle inet proxmox_mcp aktiv" if rc_nft == 0 else "Tabelle inet proxmox_mcp nicht gefunden")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        add_check("nftables_filter", "WARN", f"nft nicht verfügbar: {exc}")
+
+    # 8. FREEZE & audit log size (WARN)
+    frz = freeze_info()
+    if frz["frozen"]:
+        add_check("freeze_state", "WARN", f"FREEZE aktiv ({frz['reason'] or 'ohne Grund'})")
+    else:
+        add_check("freeze_state", "OK", "nicht eingefroren")
+    audit_path = STATE_DIR / "audit.jsonl"
+    if audit_path.is_file():
+        mb = audit_path.stat().st_size / (1024 * 1024)
+        add_check("audit_log_size", "WARN" if mb > 100 else "OK", f"{mb:.1f} MiB")
+
+    fails = sum(c["status"] == "FAIL" for c in checks)
+    warns = sum(c["status"] == "WARN" for c in checks)
+    if a.json:
+        print(json.dumps({"ok": fails == 0, "fails": fails, "warnings": warns, "checks": checks}, indent=2, ensure_ascii=False))
+    else:
+        for c in checks:
+            if c["status"] == "OK":
+                tag = paint("✔ OK  ", "green", "bold")
+            elif c["status"] == "WARN":
+                tag = paint("⚠ WARN", "yellow", "bold")
+            else:
+                tag = paint("✖ FAIL", "red", "bold")
+            print(f" {tag}  {c['check']:<24}  {c['detail']}")
+        summary = f"Doctor: {len(checks) - fails - warns} OK, {warns} WARN, {fails} FAIL"
+        print("\n" + box([paint(summary, "green" if fails == 0 else "red", "bold"),
+                          "  Hinweis: CT-SSH-Checks laufen separat via 'pve-mcp check --all'."],
+                         "green" if fails == 0 else "red"))
+    return 0 if fails == 0 else 1
+
+
+def render_client_config(client: str, host_ip: str, port: int = 8443,
+                         allowed_hosts: str = "", allowed_clients: str = "") -> str:
+    """Render ready-to-paste MCP client snippet without ever reading or printing the bearer secret."""
+    url = f"https://{host_ip}:{port}/mcp"
+    host_port = f"{host_ip}:{port}"
+    warnings = []
+    if allowed_hosts and host_port not in {h.strip() for h in allowed_hosts.split(",")}:
+        warnings.append(f"⚠ '{host_port}' steht nicht in MCP_ALLOWED_HOSTS (sonst HTTP 421)!")
+    if allowed_clients and allowed_clients.strip() != "*":
+        warnings.append(f"ℹ Client-IP muss in MCP_ALLOWED_CLIENTS ({allowed_clients}) & nftables freigegeben sein.")
+
+    if client == "claude-code":
+        snippet = json.dumps({
+            "mcpServers": {
+                "proxmox": {
+                    "type": "http",
+                    "url": url,
+                    "headers": {"Authorization": "Bearer ${PROXMOX_MCP_BEARER}"},
+                }
+            }
+        }, indent=2)
+        target_hint = "Datei: .mcp.json (Projekt) oder ~/.claude.json"
+    elif client == "cursor":
+        snippet = json.dumps({
+            "mcpServers": {
+                "proxmox": {
+                    "url": url,
+                    "headers": {"Authorization": "Bearer ${env:PROXMOX_MCP_BEARER}"},
+                }
+            }
+        }, indent=2)
+        target_hint = "Datei: .cursor/mcp.json"
+    elif client == "vscode":
+        snippet = json.dumps({
+            "inputs": [{
+                "id": "proxmox-bearer",
+                "type": "promptString",
+                "description": "Proxmox MCP Bearer Token",
+                "password": True,
+            }],
+            "servers": {
+                "proxmox": {
+                    "type": "http",
+                    "url": url,
+                    "headers": {"Authorization": "Bearer ${input:proxmox-bearer}"},
+                }
+            }
+        }, indent=2)
+        target_hint = "Datei: .vscode/mcp.json"
+    elif client == "desktop":
+        snippet = json.dumps({
+            "mcpServers": {
+                "proxmox": {
+                    "command": "npx",
+                    "args": ["-y", "mcp-remote", url, "--header", "Authorization:${AUTH}"],
+                    "env": {
+                        "AUTH": "Bearer <BEARER_AUS_/etc/proxmox-mcp/bearer>",
+                        "NODE_EXTRA_CA_CERTS": "<PFAD_ZU>/mcp-ca.crt",
+                    },
+                }
+            }
+        }, indent=2)
+        target_hint = "Datei: claude_desktop_config.json (über mcp-remote, da Desktop keine HTTP-Header direkt setzt)"
+    else:
+        raise ValueError(f"Unbekannter Client '{client}'")
+
+    lines = [
+        f"Client-Konfiguration ({client}) — {target_hint}",
+        "",
+        snippet,
+        "",
+        "TLS-Zertifikat & Bearer-Token (niemals ins Git committen!):",
+        "  1. CA-Zertifikat auf den Client kopieren: scp root@" + host_ip + ":/etc/proxmox-mcp/mcp-ca.crt ./mcp-ca.crt",
+        "  2. Umgebung setzen: export NODE_EXTRA_CA_CERTS=/pfad/zu/mcp-ca.crt",
+        "  3. Bearer sicher aus /etc/proxmox-mcp/bearer (0600 root:root) übertragen — wird hier bewusst nicht gedruckt.",
+    ]
+    if warnings:
+        lines.append("")
+        lines.extend(warnings)
+    return "\n".join(lines)
+
+
+def cmd_client_config(a) -> int:
+    port = int(os.environ.get("MCP_PORT", "8443"))
+    print(render_client_config(
+        a.client, mcp_ip(), port,
+        allowed_hosts=os.environ.get("MCP_ALLOWED_HOSTS", ""),
+        allowed_clients=os.environ.get("MCP_ALLOWED_CLIENTS", ""),
+    ))
+    return 0
+
+
+def render_token_help(targets: dict) -> str:
+    snap_vmids = sorted(
+        int(v) for v, e in (targets.get("containers") or {}).items()
+        if str(v).isdigit() and isinstance(e, dict) and e.get("snapshot_before_change")
+    )
+    lines = [
+        "# Auf dem Proxmox-Host ausführen (nicht auf dem Gateway-LXC!):",
+        "# 1. Read-Only Monitoring-Token (Pflicht):",
+        'pveum user add ai-agent@pve --comment "MCP read-only"',
+        "pveum acl modify / --users ai-agent@pve --roles PVEAuditor",
+        "pveum user token add ai-agent@pve monitoring --privsep 1",
+        "pveum acl modify / --tokens 'ai-agent@pve!monitoring' --roles PVEAuditor",
+        "",
+        "# 2. Optional: separater Snapshot-Token (nur wenn snapshot_before_change=true):",
+        'pveum role add AISnapshot --privs "VM.Snapshot,VM.Audit"   # bewusst KEIN VM.Snapshot.Rollback',
+        "pveum user add ai-snap@pve && pveum user token add ai-snap@pve snap --privsep 1",
+    ]
+    for vmid in (snap_vmids or [121]):
+        note = "" if snap_vmids else "  # Beispiel-VMID"
+        lines.append(f"pveum acl modify /vms/{vmid} --users ai-snap@pve --roles AISnapshot{note}")
+        lines.append(f"pveum acl modify /vms/{vmid} --tokens 'ai-snap@pve!snap' --roles AISnapshot{note}")
+    lines += [
+        "",
+        "# 3. Rechte prüfen (Selbsttest auf dem PVE-Host):",
+        "pveum user token permissions ai-agent@pve monitoring --path /",
+        "pveum user token permissions ai-snap@pve snap",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_token_help(_a) -> int:
+    print(render_token_help(load_targets()))
     return 0
 
 
@@ -860,10 +1258,38 @@ def selftest() -> int:
         assert check_line("111", {}, bad_r, False) == "✖ CT 111 (?)  198.51.100.11  TCP:22 ✖ timeout  SSH ·  Broker ·"
         assert "\033[" in check_line("110", {"name": "web"}, ok_r, True)
         print("[PASS] 8. Terminal-UI (NO_COLOR/TTY, kopierfreundlicher Bootstrap-Block, Boxen, check-Zeilen)")
+
+        # 9. FREEZE / UNFREEZE kill-switch state (including corrupted JSON = fail-closed)
+        assert freeze_info()["frozen"] is False
+        (CONFIG_DIR / "FREEZE").write_text('{"ts":"2026-12-13T12:00:00+00:00","reason":"incident"}\n', encoding="utf-8")
+        frz = freeze_info()
+        assert frz["frozen"] is True and frz["reason"] == "incident", frz
+        (CONFIG_DIR / "FREEZE").write_text("{corrupt json", encoding="utf-8")
+        assert freeze_info()["frozen"] is True
+        (CONFIG_DIR / "FREEZE").unlink()
+        assert freeze_info()["frozen"] is False
+        print("[PASS] 9. FREEZE-Kill-Switch (inkl. Fail-Closed bei defektem JSON)")
+
+        # 10. Anti-SSRF refuse_reason with blocked cluster/host IPs & reserved ranges
+        assert "Anti-SSRF" in (refuse_reason(130, PVE_HOST, cfg_ok, targets, "192.0.2.157") or "")
+        assert "Anti-SSRF" in (refuse_reason(130, "198.51.100.5", cfg_ok, targets, "192.0.2.157",
+                                             blocked=frozenset({"198.51.100.5"})) or "")
+        assert "Anti-SSRF" in (refuse_reason(130, "127.0.0.1", cfg_ok, targets, "192.0.2.157") or "")
+        assert "Anti-SSRF" in (refuse_reason(130, "169.254.169.254", cfg_ok, targets, "192.0.2.157") or "")
+        print("[PASS] 10. Anti-SSRF (Cluster-/Host-IPs & Loopback/Link-Local gesperrt)")
+
+        # 11. client-config (never leaks bearer) & token-help
+        (CONFIG_DIR / "bearer").write_text("deadbeef" * 8 + "\n", encoding="utf-8")
+        for cl in ("claude-code", "cursor", "vscode", "desktop"):
+            out_cl = render_client_config(cl, "192.0.2.157", 8443, "127.0.0.1:8443", "127.0.0.1")
+            assert "deadbeef" not in out_cl and "NODE_EXTRA_CA_CERTS" in out_cl and "192.0.2.157:8443" in out_cl, cl
+        th = render_token_help({"containers": {"140": {"snapshot_before_change": True}}})
+        assert "PVEAuditor" in th and "/vms/140" in th and "VM.Snapshot.Rollback" in th
+        print("[PASS] 11. client-config (alle 4 Clients, kein Bearer-Leak) & token-help")
     finally:
         CONFIG_DIR, STATE_DIR = saved
         shutil.rmtree(tmp, ignore_errors=True)
-    print("\nALLE 8 PVE-MCP-SELBSTTESTS BESTANDEN!")
+    print("\nALLE 11 PVE-MCP-SELBSTTESTS BESTANDEN!")
     return 0
 
 
@@ -891,6 +1317,14 @@ def main(argv=None) -> int:
     s = sub.add_parser("remove")
     s.add_argument("vmid", type=int)
     s.add_argument("--keep-users", action="store_true")
+    s = sub.add_parser("freeze", help="Sofortiger Kill-Switch für alle CT-SSH- & Broker-Aufrufe")
+    s.add_argument("--reason", default="", help="Optionaler Grund für FREEZE")
+    sub.add_parser("unfreeze", help="FREEZE-Kill-Switch wieder aufheben")
+    s = sub.add_parser("doctor", help="Prüft die komplette Vertrauenskette auf dem Gateway")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("client-config", help="Gibt fertige MCP-Client-Konfiguration ohne Bearer-Leak aus")
+    s.add_argument("client", choices=("claude-code", "cursor", "vscode", "desktop"))
+    sub.add_parser("token-help", help="Zeigt minimale pveum-Befehle für den Proxmox-Host")
     a = p.parse_args(argv)
     if a.selftest:
         return selftest()
@@ -906,10 +1340,21 @@ def main(argv=None) -> int:
     global COLOR
     COLOR = use_color()
     err_on = use_color(sys.stderr)
-    if not getattr(a, "json", False):
+    if not getattr(a, "json", False) and a.cmd not in ("client-config", "token-help"):
         banner()
+    handlers = {
+        "status": cmd_status,
+        "add": cmd_add,
+        "check": cmd_check,
+        "remove": cmd_remove,
+        "freeze": cmd_freeze,
+        "unfreeze": cmd_unfreeze,
+        "doctor": cmd_doctor,
+        "client-config": cmd_client_config,
+        "token-help": cmd_token_help,
+    }
     try:
-        return {"status": cmd_status, "add": cmd_add, "check": cmd_check, "remove": cmd_remove}[a.cmd](a)
+        return handlers[a.cmd](a)
     except (CliError, ValueError, OSError, subprocess.SubprocessError) as exc:
         print(paint(f"\n✖ FEHLER: {exc}", "red", "bold", on=err_on), file=sys.stderr)
         return 1
