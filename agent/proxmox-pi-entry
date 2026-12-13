@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Forced-command SSH entry point on the OpenShell agent host.
+# Allows ONLY starting Pi inside the isolated 'proxmox-agent' sandbox:
+#   - "" or "interactive"  -> interactive Pi session (TTY)
+#   - "continue"           -> continue last Pi session (TTY)
+#   - "prompt <BASE64>"    -> single non-interactive Pi query
+# Any other command is rejected immediately (no host shell, no docker, no other sandboxes).
+set -euo pipefail
+export PATH="$HOME/.local/bin:$HOME/.openshell/bin:$PATH"
+
+cmd="${SSH_ORIGINAL_COMMAND:-interactive}"
+case "$cmd" in
+  ""|"interactive")
+    exec openshell sandbox exec proxmox-agent --tty -- pi
+    ;;
+  "continue")
+    exec openshell sandbox exec proxmox-agent --tty -- pi -c
+    ;;
+  "prompt "*)
+    b64="${cmd#prompt }"
+    if [[ ! "$b64" =~ ^[A-Za-z0-9+/=]{1,8192}$ ]]; then
+      echo "Forbidden: invalid prompt payload" >&2
+      exit 1
+    fi
+    prompt="$(printf '%s' "$b64" | base64 -d)"
+    exec openshell sandbox exec proxmox-agent -- pi --no-session -p "$prompt" </dev/null
+    ;;
+  *)
+    echo "Forbidden: only proxmox-agent pi modes allowed" >&2
+    exit 1
+    ;;
+esac

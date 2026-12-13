@@ -1,6 +1,6 @@
 # Copy to local.config.psd1 (gitignored) and fill in your host values.
 @{
-    AgentSshAlias        = 'agent-host'
+    AgentSshAlias        = 'proxmox-pi'
     AgentTarget          = 'admin@192.0.2.20'
     AgentSshKey          = '~/.ssh/agent-host'
     McpGatewayTarget     = 'root@192.0.2.157'

@@ -16,17 +16,13 @@ if (-not $sshHost) {
     throw 'local.config.psd1 fehlt (Vorlage: local.config.example.psd1) und PROXMOX_AGENT_SSH_HOST ist nicht gesetzt.'
 }
 
-$envPath = 'export PATH="$HOME/.local/bin:$HOME/.openshell/bin:$PATH"'
-
 if ($Prompt -and $Prompt.Count -gt 0) {
     $text = ($Prompt -join ' ').Trim()
     $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($text))
-    $remote = "$envPath; p=`$(printf '%s' '$b64' | base64 -d); exec openshell sandbox exec proxmox-agent -- pi --no-session -p `"`$p`" </dev/null"
-    & ssh.exe -o BatchMode=no $sshHost $remote
+    & ssh.exe -o BatchMode=yes $sshHost "prompt $b64"
 } else {
-    $piArgs = if ($Continue) { 'pi -c' } else { 'pi' }
-    $remote = "$envPath; exec openshell sandbox exec proxmox-agent --tty -- $piArgs"
-    & ssh.exe -t $sshHost $remote
+    $mode = if ($Continue) { 'continue' } else { 'interactive' }
+    & ssh.exe -t -o BatchMode=yes $sshHost $mode
 }
 
 $rc = $LASTEXITCODE
