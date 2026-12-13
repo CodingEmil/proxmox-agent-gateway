@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# enroll-ct.sh: Run ONCE as root INSIDE a target Debian/Ubuntu LXC to enroll it
+# for safe AI access from the MCP gateway (0 files needed on the Proxmox host!).
+#
+# Examples:
+#   ./enroll-ct.sh --mcp-ip 192.0.2.157 --pubkey "ssh-ed25519 AAAA..." --protect /opt/protected-data
+#   ./enroll-ct.sh --mcp-ip 192.0.2.157 --pubkey "ssh-ed25519 AAAA..." --protect /mnt/photos --ops --broker-pubkey "ssh-ed25519 BBBB..." --compose app=/opt/app
+#   ./enroll-ct.sh --uninstall [--remove-enroll-key]
+# Normally driven by `pve-mcp add|remove` on the MCP gateway (pushed via a 15-min throwaway root key).
+
+MCP_IP=""
+AI_PUBKEY=""
+BROKER_PUBKEY=""
+ENABLE_OPS=0
+DENY_LOGS=0
+UNINSTALL=0
+REMOVE_ENROLL_KEY=0
+PROTECT_PATHS=()
+COMPOSE_ENTRIES=()
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ---- UI helpers (Proxmox-Community-Scripts style); ANSI only on a TTY without NO_COLOR ----
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  BL=$'\033[36m' GN=$'\033[32m' RD=$'\033[31m' YW=$'\033[33m' BD=$'\033[1m' DM=$'\033[2m' CL=$'\033[0m'
+else
+  BL="" GN="" RD="" YW="" BD="" DM="" CL=""
+fi
+RULE="──────────────────────────────────────────────────────────"
+banner() { printf '\n%s╭%s╮%s\n   %s  %sProxmox MCP%s  •  %s\n%s╰%s╯%s\n\n' \
+  "$BL" "$RULE" "$CL" "$1" "$BD" "$CL" "$2" "$BL" "$RULE" "$CL"; }
+msg_info()  { printf ' %s➜%s %s\n' "$BL" "$CL" "$1"; }
+msg_ok()    { printf ' %s✔%s %s\n' "$GN" "$CL" "$1"; }
+msg_warn()  { printf ' %s⚠ %s%s\n' "$YW" "$1" "$CL"; }
+msg_error() { printf ' %s✖ FEHLER:%s %s\n' "$RD$BD" "$CL" "$1" >&2; }
+die() { msg_error "$1"; exit 1; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mcp-ip) MCP_IP="$2"; shift 2 ;;
+    --pubkey) AI_PUBKEY="$2"; shift 2 ;;
+    --broker-pubkey) BROKER_PUBKEY="$2"; shift 2 ;;
+    --protect) PROTECT_PATHS+=("$2"); shift 2 ;;
+    --compose) COMPOSE_ENTRIES+=("$2"); shift 2 ;;
+    --ops) ENABLE_OPS=1; shift ;;
+    --deny-logs) DENY_LOGS=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --remove-enroll-key) REMOVE_ENROLL_KEY=1; shift ;;
+    *) die "Unbekanntes Argument: $1" ;;
+  esac
+done
+
+if [[ $EUID -ne 0 ]]; then
+  die "enroll-ct.sh muss als root im Ziel-LXC laufen."
+fi
+remove_enroll_key() {
+  # Drop only the throwaway pve-mcp bootstrap key; all other root keys stay untouched.
+  if [[ -f /root/.ssh/authorized_keys ]] && grep -q 'pve-mcp-enroll' /root/.ssh/authorized_keys; then
+    sed -i '/pve-mcp-enroll/d' /root/.ssh/authorized_keys
+    msg_ok "Einmal-Bootstrap-Key (pve-mcp-enroll) aus /root/.ssh/authorized_keys entfernt"
+  fi
+}
+# EXIT trap: the bootstrap key is removed even if enrollment fails halfway.
+[[ "$REMOVE_ENROLL_KEY" -eq 1 ]] && trap remove_enroll_key EXIT
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+  banner "🧹" "Container-Deinstallation"
+  msg_info "Entferne Zugänge ai-ops / ai-broker ..."
+  for u in ai-ops ai-broker; do
+    if id "$u" >/dev/null 2>&1; then
+      [[ "$(id -u "$u")" == "0" ]] && die "$u hat UID 0 – Löschen verweigert!"
+      pkill -KILL -u "$u" 2>/dev/null || true
+      userdel -r "$u" 2>/dev/null || userdel "$u"
+      rm -rf "/home/$u"
+      msg_ok "Benutzer $u entfernt"
+    fi
+  done
+  rm -rf /usr/local/sbin/ai-ops-exec /usr/local/sbin/ct-ops-broker /etc/ct-ops-broker \
+    /etc/sudoers.d/ai-broker /etc/security/limits.d/ai-ops.conf /etc/systemd/logind.conf.d/ai-ops.conf
+  msg_ok "Wrapper, Broker, sudoers, Limits und logind-Konfiguration entfernt"
+  for deny_file in /etc/cron.deny /etc/at.deny; do
+    if [[ -f "$deny_file" ]]; then sed -i '/^ai-ops$/d' "$deny_file"; fi
+  done
+  msg_ok "cron/at-Sperreinträge bereinigt"
+  msg_info "${DM}Hinweis: verbliebene ACL-Einträge für die gelöschte UID 49150 sind wirkungslos.${CL}"
+  printf '\n %s✔ Deinstallation abgeschlossen.%s\n' "$GN$BD" "$CL"
+  exit 0
+fi
+
+for p in "${PROTECT_PATHS[@]}" "${COMPOSE_ENTRIES[@]}"; do
+  if [[ "$p" == *[[:cntrl:]]* || "$p" == *'"'* || "$p" == *'\'* ]]; then
+    die "Ungültige Zeichen in Pfad-Argument"
+  fi
+done
+
+if [[ -z "$MCP_IP" || -z "$AI_PUBKEY" ]]; then
+  msg_error "Aufruf: $0 --mcp-ip <MCP_CT_IP> --pubkey '<AI_OPS_ED25519_PUBKEY>' [--protect /path ...] [--ops --broker-pubkey '<BROKER_PUBKEY>' [--compose name=/dir ...]]" >&2
+  exit 1
+fi
+
+banner "🛡️" "Container-Einrichtung"
+msg_info "Prüfe Pakete (openssh-server, acl, procps) ..."
+MISSING=()
+command -v sshd >/dev/null 2>&1 || MISSING+=(openssh-server)
+command -v setfacl >/dev/null 2>&1 || MISSING+=(acl)
+command -v pkill >/dev/null 2>&1 || MISSING+=(procps)
+if [[ "$ENABLE_OPS" -eq 1 ]]; then
+  command -v sudo >/dev/null 2>&1 || MISSING+=(sudo)
+  command -v python3 >/dev/null 2>&1 || MISSING+=(python3)
+fi
+if [[ ${#MISSING[@]} -gt 0 ]]; then
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${MISSING[@]}"
+  msg_ok "Installiert: ${MISSING[*]}"
+else
+  msg_ok "Alle Pakete vorhanden"
+fi
+systemctl enable --now ssh >/dev/null 2>&1 || systemctl enable --now sshd >/dev/null 2>&1 || true
+msg_ok "SSH-Dienst aktiv"
+
+msg_info "Lege Benutzer ai-ops an (UID 49150, kein sudo, keine Gruppen, kein cron/at) ..."
+if id ai-ops >/dev/null 2>&1; then
+  if [[ "$(id -u ai-ops)" == "0" ]]; then
+    die "ai-ops hat UID 0!"
+  fi
+else
+  # High dedicated UID avoids cross-LXC RLIMIT_NPROC collisions on UID 1000 in unprivileged Proxmox CTs
+  useradd -u 49150 -m -s /bin/sh ai-ops
+fi
+passwd -l ai-ops >/dev/null 2>&1 || true
+usermod -G "" ai-ops
+loginctl disable-linger ai-ops >/dev/null 2>&1 || true
+
+for deny_file in /etc/cron.deny /etc/at.deny; do
+  touch "$deny_file"
+  grep -qxF ai-ops "$deny_file" || echo ai-ops >> "$deny_file"
+done
+msg_ok "Benutzer ai-ops bereit (gesperrtes Passwort, cron/at verboten)"
+
+msg_info "Setze Limits (Dateigröße) und logind-Aufräumen für ai-ops ..."
+install -d -m 0755 /etc/security/limits.d /etc/systemd/logind.conf.d
+cat <<'EOF' > /etc/security/limits.d/ai-ops.conf
+ai-ops hard fsize 102400
+EOF
+chmod 0644 /etc/security/limits.d/ai-ops.conf
+
+cat <<'EOF' > /etc/systemd/logind.conf.d/ai-ops.conf
+[Login]
+KillUserProcesses=yes
+KillOnlyUsers=ai-ops
+EOF
+chmod 0644 /etc/systemd/logind.conf.d/ai-ops.conf
+msg_ok "Limits und logind-Konfiguration gesetzt"
+
+msg_info "Installiere Forced-Command-Wrapper /usr/local/sbin/ai-ops-exec ..."
+cat <<'EOF' > /usr/local/sbin/ai-ops-exec
+#!/bin/bash
+# Forced-command wrapper for ai-ops: per-UID nproc limit (post-setuid!), 60s timeout + stray child cleanup
+if [ -z "${SSH_ORIGINAL_COMMAND:-}" ]; then
+  echo "Direct interactive shell disabled; pass a command." >&2
+  exit 1
+fi
+ulimit -u 64 2>/dev/null || true
+timeout -k 5 60 /bin/bash -c "$SSH_ORIGINAL_COMMAND"
+rc=$?
+for p in $(pgrep -u ai-ops 2>/dev/null); do
+  [ "$p" = "$$" ] || [ "$p" = "$PPID" ] && continue
+  comm="$(cat "/proc/$p/comm" 2>/dev/null || true)"
+  case "$comm" in sshd|sshd-session|ai-ops-exec) continue ;; esac
+  kill -KILL "$p" 2>/dev/null || true
+done
+exit $rc
+EOF
+chown root:root /usr/local/sbin/ai-ops-exec
+chmod 0755 /usr/local/sbin/ai-ops-exec
+
+# Root-owned .ssh directory & authorized_keys so ai-ops cannot tamper with restrict/command
+install -d -m 0755 -o root -g root /home/ai-ops/.ssh
+printf 'from="%s",restrict,command="/usr/local/sbin/ai-ops-exec" %s\n' "$MCP_IP" "$AI_PUBKEY" > /home/ai-ops/.ssh/authorized_keys
+chown root:root /home/ai-ops/.ssh/authorized_keys
+chmod 0644 /home/ai-ops/.ssh/authorized_keys
+msg_ok "ai-ops-exec + authorized_keys (from=$MCP_IP, restrict) installiert"
+
+msg_info "🔒 Setze ACL-Ordnerschutz ..."
+for ppath in "${PROTECT_PATHS[@]}"; do
+  if [[ ! -e "$ppath" ]]; then
+    die "Geschützter Pfad existiert nicht: $ppath"
+  fi
+  if [[ -L "$ppath" ]]; then
+    die "Geschützter Pfad darf kein Symlink sein: $ppath"
+  fi
+  if [[ "$(stat -c '%U' "$ppath")" == "ai-ops" ]]; then
+    die "$ppath gehört ai-ops (ACLs sperren den Eigentümer nicht!)"
+  fi
+  # Verify no ancestor directory is writable by ai-ops or a symlink
+  cur="$(dirname "$ppath")"
+  while true; do
+    if [[ -L "$cur" ]]; then
+      die "Symlink in der Elternkette von $ppath: $cur"
+    fi
+    if runuser -u ai-ops -- test -w "$cur"; then
+      die "Elternordner $cur ist für ai-ops beschreibbar (erlaubt mv/rename von $ppath)"
+    fi
+    [[ "$cur" == "/" ]] && break
+    cur="$(dirname "$cur")"
+  done
+  setfacl -m u:ai-ops:--- "$ppath"
+  if runuser -u ai-ops -- test -r "$ppath"; then
+    die "ai-ops kann $ppath nach setfacl noch lesen!"
+  fi
+  msg_ok "🔒 Gesperrt: $ppath (EACCES für ai-ops geprüft)"
+done
+[[ ${#PROTECT_PATHS[@]} -eq 0 ]] && msg_info "${DM}Keine geschützten Ordner angegeben${CL}"
+
+if [[ "$ENABLE_OPS" -eq 1 ]]; then
+  if [[ -z "$BROKER_PUBKEY" ]]; then
+    die "--ops benötigt --broker-pubkey '<BROKER_ED25519_PUBKEY>'"
+  fi
+  if [[ ! -f "$SCRIPT_DIR/ct-ops-broker" ]]; then
+    die "ct-ops-broker nicht neben enroll-ct.sh gefunden"
+  fi
+  msg_info "Installiere Ops-Broker (ai-broker UID 49151 + sudo, PermitRootLogin bleibt aus) ..."
+  install -m 0755 -o root -g root "$SCRIPT_DIR/ct-ops-broker" /usr/local/sbin/ct-ops-broker
+  id ai-broker >/dev/null 2>&1 || useradd -u 49151 -m -s /bin/sh ai-broker
+  passwd -l ai-broker >/dev/null 2>&1 || true
+  usermod -G "" ai-broker
+
+  cat <<'EOF' > /etc/sudoers.d/ai-broker
+ai-broker ALL=(root) NOPASSWD: /usr/local/sbin/ct-ops-broker ""
+EOF
+  chmod 0440 /etc/sudoers.d/ai-broker
+  visudo -cf /etc/sudoers.d/ai-broker >/dev/null
+  msg_ok "ai-broker + sudoers-Regel (nur ct-ops-broker) installiert"
+
+  install -d -m 0755 -o root -g root /home/ai-broker/.ssh
+  printf 'from="%s",restrict,command="/usr/bin/sudo -n /usr/local/sbin/ct-ops-broker" %s\n' "$MCP_IP" "$BROKER_PUBKEY" > /home/ai-broker/.ssh/authorized_keys
+  chown root:root /home/ai-broker/.ssh/authorized_keys
+  chmod 0644 /home/ai-broker/.ssh/authorized_keys
+
+  # Secret-sweep compose dirs + write /etc/ct-ops-broker/config.json
+  install -d -m 0755 -o root -g root /etc/ct-ops-broker
+  python3 - "$ENABLE_OPS" "$DENY_LOGS" "${PROTECT_PATHS[*]:-}" "${COMPOSE_ENTRIES[*]:-}" <<'PY'
+import json, os, subprocess, sys
+ops_enabled = sys.argv[1] == "1"
+deny_logs = sys.argv[2] == "1"
+protect = [p for p in sys.argv[3].split() if p]
+compose = {}
+for item in sys.argv[4].split():
+    if "=" in item:
+        k, v = item.split("=", 1)
+        compose[k] = v
+        # Secret sweep
+        out = subprocess.check_output(
+            ["find", v, "-maxdepth", "2", "-type", "f",
+             "(", "-name", ".env", "-o", "-name", ".env.*", "-o", "-name", "*.key", "-o", "-name", "*.pem", ")"],
+            text=True,
+        )
+        for sf in out.splitlines():
+            if sf.strip():
+                subprocess.run(["setfacl", "-m", "u:ai-ops:---", sf.strip()], check=False)
+cfg = {"ops_enabled": ops_enabled, "deny_logs": deny_logs, "protect_paths": protect, "compose": compose}
+with open("/etc/ct-ops-broker/config.json", "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, indent=2)
+os.chmod("/etc/ct-ops-broker/config.json", 0o644)
+PY
+  msg_ok "Broker-Konfiguration geschrieben (Secret-Sweep in Compose-Ordnern erledigt)"
+fi
+
+CT_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1)"
+ACCESS=unprivileged
+[[ "$ENABLE_OPS" -eq 1 ]] && ACCESS=ops
+printf '\n%s╭%s╮%s\n' "$GN" "$RULE" "$CL"
+printf '   %s✔ Container eingerichtet%s  %s(0 Änderungen am Proxmox-Host)%s\n' "$GN$BD" "$CL" "$DM" "$CL"
+printf '   Container-IP : %s\n' "${CT_IP:-<unbekannt>}"
+printf '   Modus        : %s\n' "$ACCESS"
+printf '   Geschützt    : %s\n' "${PROTECT_PATHS[*]:-–}"
+printf '   🔑 SSH-Hostkey (in Gateway ct_known_hosts pinnen):\n'
+awk -v ip="${CT_IP:-<CT_IP>}" '{print "   " ip, $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub
+printf '%s╰%s╯%s\n' "$GN" "$RULE" "$CL"
+
+# Machine-readable result for `pve-mcp add` (paths validated above: no quotes/backslashes/control chars)
+HOST_KEY="$(awk '{print $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub)"
+json_list=""
+for p in "${PROTECT_PATHS[@]}"; do json_list+="${json_list:+,}\"$p\""; done
+json_compose=""
+if [[ "$ENABLE_OPS" -eq 1 ]]; then
+  for c in "${COMPOSE_ENTRIES[@]}"; do
+    if [[ "$c" == *=* ]]; then json_compose+="${json_compose:+,}\"${c%%=*}\":\"${c#*=}\""; fi
+  done
+fi
+DENY_JSON=false
+[[ "$DENY_LOGS" -eq 1 ]] && DENY_JSON=true
+printf 'ENROLL_JSON:{"ip":"%s","host_key":"%s","access":"%s","deny_logs":%s,"protect_paths":[%s],"compose":{%s}}\n' \
+  "${CT_IP:-}" "$HOST_KEY" "$ACCESS" "$DENY_JSON" "$json_list" "$json_compose"

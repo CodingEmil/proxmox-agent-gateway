@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.bak
+.probe-*
+targets.json
+ct_known_hosts
+*.key
+*.pem
+*.crt
+.env
+env.local
+local.config.psd1
+agent/local.env
+agent/profile.yaml
+agent/mcp-ca.crt

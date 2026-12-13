@@ -1,0 +1,27 @@
+[Unit]
+Description=Read-only & Policy-Gated Proxmox MCP (Host-Free)
+After=network.target nftables.service
+
+[Service]
+EnvironmentFile=-/etc/proxmox-mcp/env
+DynamicUser=yes
+StateDirectory=proxmox-mcp
+LoadCredential=token:/etc/proxmox-mcp/token
+LoadCredential=bearer:/etc/proxmox-mcp/bearer
+LoadCredential=key:/etc/proxmox-mcp/server.key
+LoadCredential=ai_ops_key:/etc/proxmox-mcp/ai_ops_key
+LoadCredential=broker_key:/etc/proxmox-mcp/broker_key
+ExecStartPre=+/usr/local/sbin/proxmox-mcp-filter
+ExecStart=/opt/proxmox-mcp/bin/python -B /opt/proxmox-mcp/server.py
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

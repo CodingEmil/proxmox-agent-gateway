@@ -1,0 +1,922 @@
+#!/usr/bin/python3 -I
+"""pve-mcp: admin CLI on the MCP gateway LXC to enroll/check/remove target LXCs host-free.
+
+  pve-mcp status [--json]
+  pve-mcp add <vmid> [--ops] [--protect /path ...] [--compose proj=/dir ...] [--deny-logs] [--ip IP] [--yes]
+  pve-mcp check [<vmid> | --all]
+  pve-mcp remove <vmid> [--keep-users]
+  pve-mcp --selftest
+
+Standalone stdlib only: never import server.py (it requires CREDENTIALS_DIRECTORY at import time).
+"""
+import argparse
+import base64
+import contextlib
+import datetime
+import hashlib
+import http.client
+import io
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unicodedata
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows: only --selftest is meant to run there
+    fcntl = None
+
+CONFIG_DIR = Path("/etc/proxmox-mcp")
+STATE_DIR = Path("/var/lib/proxmox-mcp")
+OPT_DIR = Path("/opt/proxmox-mcp")
+
+
+def _load_env_file(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k, v = k.strip(), v.strip().strip("'\"")
+            if k:
+                os.environ.setdefault(k, v)
+    except OSError:
+        pass
+
+
+_load_env_file(CONFIG_DIR / "env")
+
+PVE_HOST = os.environ.get("PVE_HOST", "192.0.2.10")
+PVE_PORT = int(os.environ.get("PVE_PORT", "8006"))
+PVE_TOKEN_ID = os.environ.get("PVE_TOKEN_ID", "ai-agent@pve!monitoring")
+PVE_SERVER_HOSTNAME = os.environ.get("PVE_SERVER_HOSTNAME", "pve.example.lan")
+DEFAULT_MCP_IP = os.environ.get("MCP_HOST_IP", "192.0.2.157")
+ENROLL_COMMENT = "pve-mcp-enroll"
+BOOTSTRAP_TTL_MIN = 15
+
+HOST_KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]+={0,3}$")
+COMPOSE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}=/[^\s]*$")
+COLS = ("VMID", "NAME", "IP", "PVE", "ZUGANG", "SSH", "BROKER", "SCHUTZ", "LETZTER CHECK", "LETZTES AUDIT")
+
+
+class CliError(Exception):
+    pass
+
+
+# ==================== Terminal UI (ANSI only on a TTY without NO_COLOR) ====================
+
+ANSI = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "cyan": "36"}
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+COLOR = False  # set in main() from use_color(); pure functions take an explicit color flag
+RULE = "─" * 60
+
+
+def use_color(stream=None) -> bool:
+    stream = stream or sys.stdout
+    return bool(getattr(stream, "isatty", lambda: False)()) and not os.environ.get("NO_COLOR")
+
+
+def paint(text: str, *styles: str, on: bool | None = None) -> str:
+    if not (COLOR if on is None else on) or not styles:
+        return text
+    return "\033[" + ";".join(ANSI[s] for s in styles) + "m" + text + "\033[0m"
+
+
+def cells(text: str) -> int:
+    """Terminal cell width (wide emoji = 2, VS16 widens the previous symbol), ANSI ignored."""
+    n, last = 0, 0
+    for ch in ANSI_RE.sub("", text):
+        if ch == "️":
+            n, last = n + (1 if last == 1 else 0), 2
+        elif unicodedata.combining(ch) or ch == "‍":
+            last = 0
+        else:
+            last = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+            n += last
+    return n
+
+
+def box(lines: list[str], *styles: str, on: bool | None = None) -> str:
+    w = max(cells(l) for l in lines) + 2
+    edge = lambda s: paint(s, *styles, on=on)
+    return "\n".join([edge("╭" + "─" * w + "╮")]
+                     + [edge("│") + " " + l + " " * (w - 1 - cells(l)) + edge("│") for l in lines]
+                     + [edge("╰" + "─" * w + "╯")])
+
+
+def ok(msg: str) -> None:
+    print(f"{paint('✔', 'green', 'bold')} {msg}")
+
+
+def warn(msg: str) -> None:
+    print(f"{paint('⚠', 'yellow', 'bold')} {paint(msg, 'yellow')}")
+
+
+def info(msg: str) -> None:
+    print(f"{paint('➜', 'cyan')} {msg}")
+
+
+def step(i: int, n: int, msg: str) -> None:
+    print(f"\n{paint('➜', 'cyan', 'bold')} {paint(f'[{i}/{n}]', 'cyan', 'bold')} {paint(msg, 'bold')}")
+
+
+def banner() -> None:
+    if sys.stdout.isatty():
+        print(box(["🛡️  " + paint("Proxmox MCP Gateway", "bold") + "  •  Container-Verwaltung"], "cyan", "bold"))
+
+
+def bootstrap_block(oneliner: str, color: bool = False) -> str:
+    """Copy-friendly: command alone on its own line at column 0, no side borders, no ANSI on that line."""
+    head = f"── 📋 Im Ziel-CT (Proxmox-Konsole) einfügen (gültig {BOOTSTRAP_TTL_MIN} min) ──"
+    return "\n".join([paint(head, "yellow", "bold", on=color), oneliner, paint(RULE, "yellow", on=color)])
+
+
+# ==================== Files: atomic writes under flock ====================
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+
+
+@contextlib.contextmanager
+def state_lock():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / "pve-mcp.lock", "a") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        # shortcut: no lock without fcntl (Windows selftest only), never run real commands there
+        yield
+
+
+def atomic_write(path: Path, text: str, default_mode: int = 0o644) -> None:
+    mode = path.stat().st_mode & 0o777 if path.exists() else default_mode
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    if hasattr(os, "O_DIRECTORY"):
+        dfd = os.open(str(path.parent), os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+
+
+def load_targets() -> dict:
+    data = read_json(CONFIG_DIR / "targets.json", {"version": 1, "containers": {}})
+    data.setdefault("containers", {})
+    return data
+
+
+def load_status() -> dict:
+    data = read_json(STATE_DIR / "status.json", {"containers": {}})
+    data.setdefault("containers", {})
+    return data
+
+
+def update_json(path: Path, default: dict, fn) -> dict:
+    with state_lock():
+        data = read_json(path, default)
+        data.setdefault("containers", {})
+        fn(data)
+        atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        return data
+
+
+def update_targets(fn) -> dict:
+    return update_json(CONFIG_DIR / "targets.json", {"version": 1, "containers": {}}, fn)
+
+
+def update_status(fn) -> dict:
+    return update_json(STATE_DIR / "status.json", {"containers": {}}, fn)
+
+
+def set_known_host(ip: str, host_key: str | None) -> None:
+    """Replace (or with host_key=None remove) all ct_known_hosts lines for ip."""
+    path = CONFIG_DIR / "ct_known_hosts"
+    with state_lock():
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        keep = [l for l in lines if not (l.split() and ip in l.split()[0].split(","))]
+        if host_key:
+            keep.append(f"{ip} {host_key}")
+        atomic_write(path, "".join(l + "\n" for l in keep))
+
+
+def last_audit_by_vmid(max_bytes: int = 2_000_000) -> dict[str, dict]:
+    path = STATE_DIR / "audit.jsonl"
+    try:
+        with path.open("rb") as fh:
+            fh.seek(max(0, path.stat().st_size - max_bytes))
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return {}
+    last = {}
+    for line in raw.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("vmid") is not None:
+            last[str(e["vmid"])] = {"ts": e.get("ts"), "verb": e.get("verb"), "ok": e.get("ok")}
+    return last
+
+
+# ==================== Proxmox API (read-only token) ====================
+
+def pve_get(path: str):
+    token = (CONFIG_DIR / "token").read_text().strip()
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_verify_locations(cafile=str(CONFIG_DIR / "pve.pem"))
+    tls.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    conn = http.client.HTTPConnection(PVE_HOST, PVE_PORT, timeout=15)
+    conn.connect()
+    conn.sock = tls.wrap_socket(conn.sock, server_hostname=PVE_SERVER_HOSTNAME)
+    try:
+        conn.request("GET", "/api2/json/" + path, headers={"Authorization": f"PVEAPIToken={PVE_TOKEN_ID}={token}"})
+        resp = conn.getresponse()
+        raw = resp.read(4_000_000)
+        if resp.status != 200:
+            raise CliError(f"Proxmox-API HTTP {resp.status} für {path}")
+        return json.loads(raw)["data"]
+    finally:
+        conn.close()
+
+
+def lxc_ipv4(node: str, vmid: int) -> str | None:
+    try:
+        for iface in pve_get(f"nodes/{node}/lxc/{vmid}/interfaces") or []:
+            if iface.get("name") == "lo":
+                continue
+            for addr in [iface.get("inet")] + [a.get("ip-address") for a in iface.get("ip-addresses") or []
+                                                if a.get("ip-address-type") == "inet"]:
+                if addr:
+                    ip = addr.split("/")[0]
+                    if not ip.startswith("127."):
+                        return ip
+    except (CliError, OSError, ValueError):
+        pass
+    return None
+
+
+def mount_paths(config: dict) -> list[str]:
+    paths = []
+    for key in sorted(k for k in config if re.fullmatch(r"mp\d+", k)):
+        m = re.search(r"(?:^|,)mp=([^,]+)", str(config[key]))
+        if m:
+            paths.append(m.group(1))
+    return paths
+
+
+def mcp_ip() -> str:
+    if os.environ.get("MCP_IP"):
+        return os.environ["MCP_IP"]
+    targets = load_targets()
+    if targets.get("mcp_ip"):
+        return str(targets["mcp_ip"])
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((PVE_HOST, PVE_PORT))  # UDP connect sends nothing, just picks the source IP
+            return s.getsockname()[0]
+    except OSError:
+        return DEFAULT_MCP_IP
+
+
+def refuse_reason(vmid: int, ip: str | None, config: dict, targets: dict, own_ip: str) -> str | None:
+    entry = targets.get("containers", {}).get(str(vmid)) or {}
+    if ip and ip == own_ip:
+        return f"CT {vmid} ist das MCP-Gateway selbst ({ip}) – Self-Enrollment verboten."
+    if entry.get("access") == "none":
+        return f"CT {vmid} ist in targets.json mit access=none gesperrt (z. B. Gateway selbst)."
+    if str(config.get("unprivileged", "0")) != "1":
+        return f"CT {vmid} ist ein privilegierter LXC (unprivileged != 1) – Enrollment verweigert."
+    return None
+
+
+# ==================== SSH helpers ====================
+
+def tcp22(ip: str, timeout: float = 4.0) -> str:
+    try:
+        with socket.create_connection((ip, 22), timeout=timeout):
+            return "ok"
+    except ConnectionRefusedError:
+        return "refused"
+    except (socket.timeout, TimeoutError):
+        return "timeout"
+    except OSError as exc:
+        return f"error:{exc.strerror or exc}"
+
+
+def ssh_args(key: Path, user: str, ip: str, known_hosts: Path) -> list[str]:
+    return [
+        "ssh", "-F", "/dev/null", "-o", "AddressFamily=inet", "-o", "BatchMode=yes",
+        "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={known_hosts}", "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "ConnectTimeout=5", "-i", str(key), f"{user}@{ip}",
+    ]
+
+
+def fingerprint(host_key: str) -> str:
+    blob = base64.b64decode(host_key.split()[1])
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def keyscan(ip: str) -> str:
+    out = subprocess.run(["ssh-keyscan", "-T", "5", "-t", "ed25519", ip],
+                         capture_output=True, text=True, timeout=20).stdout
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "ssh-ed25519":
+            key = f"{parts[1]} {parts[2]}"
+            if HOST_KEY_RE.fullmatch(key):
+                return key
+    raise CliError(f"ssh-keyscan lieferte keinen ed25519-Hostkey von {ip}")
+
+
+def bootstrap_oneliner(pubkey: str, own_ip: str, now: datetime.datetime | None = None) -> str:
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    epoch = int((now + datetime.timedelta(minutes=BOOTSTRAP_TTL_MIN)).timestamp())
+    # expiry-time is rendered via the CT's own `date` (local TZ); a 'Z' suffix needs OpenSSH >= 9.1
+    opts = (f'from=\\"{own_ip}\\",expiry-time=\\"$(date -d @{epoch} +%Y%m%d%H%M)\\",'
+            "no-pty,no-agent-forwarding,no-port-forwarding,no-X11-forwarding")
+    return (f'install -d -m700 /root/.ssh && echo "{opts} {pubkey}" >> /root/.ssh/authorized_keys'
+            " && ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub")
+
+
+def ask(prompt: str, default_yes: bool = False) -> bool:
+    try:
+        ans = input(prompt).strip().lower()
+    except EOFError:
+        return False
+    return ans in ("j", "ja", "y", "yes") or (default_yes and ans == "")
+
+
+def push_and_run(ip: str, enroll_args: list[str], with_broker: bool) -> tuple[str, str]:
+    """Bootstrap flow: throwaway key -> one-liner -> confirmed host key -> push enroll-ct.sh and run it."""
+    own_ip = mcp_ip()
+    tmp = Path(tempfile.mkdtemp(prefix="pve-mcp-"))
+    try:
+        os.chmod(tmp, 0o700)
+        key = tmp / "enroll_key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", ENROLL_COMMENT, "-f", str(key)],
+                       check=True)
+        pub = " ".join((tmp / "enroll_key.pub").read_text().split()[:3])
+        info(f"Einmal-Schlüssel erzeugt – im Ziel-CT als root (Proxmox-Konsole / pct enter) ausführen:\n")
+        print(bootstrap_block(bootstrap_oneliner(pub, own_ip), COLOR))
+        print(paint("Die letzte Zeile der Ausgabe zeigt den Hostkey-Fingerprint (SHA256:...).", "dim"))
+        input(f"\n{paint('⏎', 'cyan', 'bold')} Danach Enter drücken ... ")
+
+        host_key = keyscan(ip)
+        print("\n" + box([f"🔑 Hostkey-Fingerprint von {ip}:",
+                          "   " + paint(fingerprint(host_key), "bold"),
+                          paint("   Muss mit der letzten Zeile der Ausgabe im CT übereinstimmen.", "dim")], "yellow"))
+        if not ask(f"{paint('?', 'yellow', 'bold')} Stimmt der Fingerprint überein? [j/N] "):
+            raise CliError("Abgebrochen: Hostkey nicht bestätigt (kein TOFU).")
+        ok("Hostkey bestätigt – übertrage enroll-ct.sh ...")
+        kh = tmp / "known_hosts"
+        kh.write_text(f"{ip} {host_key}\n")
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            for name in ["enroll-ct.sh"] + (["ct-ops-broker"] if with_broker else []):
+                src = OPT_DIR / name
+                ti = tar.gettarinfo(str(src), arcname=name)
+                ti.mode, ti.uid, ti.gid, ti.uname, ti.gname = 0o755, 0, 0, "root", "root"
+                with src.open("rb") as fh:
+                    tar.addfile(ti, fh)
+        remote = ('d=$(mktemp -d) && tar -xf - -C "$d" && "$d"/enroll-ct.sh '
+                  + " ".join(shlex.quote(a) for a in enroll_args)
+                  + '; rc=$?; rm -rf "$d"; exit $rc')
+        proc = subprocess.run(ssh_args(key, "root", ip, kh) + [remote], input=buf.getvalue(),
+                              capture_output=True, timeout=1200)
+        out = proc.stdout.decode("utf-8", errors="replace")
+        sys.stdout.write("".join(l for l in out.splitlines(True) if not l.startswith("ENROLL_JSON:")))
+        sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
+        if proc.returncode != 0:
+            raise CliError(f"enroll-ct.sh im CT fehlgeschlagen (rc={proc.returncode})")
+        return out, host_key
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def parse_enroll_json(output: str) -> dict:
+    for line in reversed(output.splitlines()):
+        if line.startswith("ENROLL_JSON:"):
+            data = json.loads(line[len("ENROLL_JSON:"):])
+            if not HOST_KEY_RE.fullmatch(str(data.get("host_key", ""))):
+                raise CliError("ENROLL_JSON: ungültiger host_key")
+            ipaddress.IPv4Address(str(data.get("ip", "")))
+            return data
+    raise CliError("Keine ENROLL_JSON-Zeile in der Ausgabe von enroll-ct.sh")
+
+
+# ==================== Commands ====================
+
+def firewall_help(state: str, own_ip: str, ip: str) -> str:
+    if state == "refused":
+        return (f"TCP 22 auf {ip} verweigert: sshd fehlt/läuft nicht. Im CT zuerst:\n"
+                "   apt-get update && apt-get install -y openssh-server && systemctl enable --now ssh")
+    return (f"TCP 22 auf {ip} nicht erreichbar ({state}). Benötigte Firewall-Regel:\n"
+            f"   {own_ip} -> {ip} TCP 22")
+
+
+def cmd_add(a) -> int:
+    vmid = a.vmid
+    step(1, 5, f"CT {vmid} in Proxmox prüfen")
+    targets = load_targets()
+    own_ip = mcp_ip()
+    guest = next((g for g in pve_get("cluster/resources?type=vm") if g.get("vmid") == vmid), None)
+    if not guest or guest.get("type") != "lxc":
+        raise CliError(f"VMID {vmid} ist kein LXC in Proxmox")
+    node = guest["node"]
+    config = pve_get(f"nodes/{node}/lxc/{vmid}/config")
+    ip = a.ip or (lxc_ipv4(node, vmid) if guest.get("status") == "running" else None) \
+        or (targets["containers"].get(str(vmid)) or {}).get("host")
+    if not ip:
+        raise CliError("IP nicht ermittelbar – CT starten oder --ip angeben")
+    ipaddress.IPv4Address(ip)
+    reason = refuse_reason(vmid, ip, config, targets, own_ip)
+    if reason:
+        raise CliError(reason)
+    for c in a.compose:
+        if not COMPOSE_RE.fullmatch(c):
+            raise CliError(f"Ungültiges --compose '{c}' (erwartet projekt=/pfad)")
+    name = config.get("hostname") or guest.get("name") or ""
+    mode = "ops" if a.ops else "unprivileged"
+    ok(f"CT {vmid} ({name})  {ip}  unprivilegierter LXC  •  Modus: {paint(mode, 'bold')}")
+
+    step(2, 5, "Geschützte Ordner festlegen")
+    protect = list(a.protect)
+    mps = [p for p in mount_paths(config) if p not in protect]
+    if mps:
+        info(f"Mountpoints von CT {vmid}: {', '.join(mps)}")
+        if a.yes or not sys.stdin.isatty() or ask(f"{paint('?', 'yellow', 'bold')} Als protect_paths sperren? [J/n] ",
+                                                  default_yes=True):
+            protect += mps
+    for p in protect:
+        print(f"  🔒 {paint(p, 'yellow', 'bold')}")
+    if not protect:
+        print(paint("  · keine geschützten Ordner", "dim"))
+
+    step(3, 5, f"SSH-Erreichbarkeit von {ip} prüfen")
+    state = tcp22(ip)
+    if state != "ok":
+        raise CliError(firewall_help(state, own_ip, ip))
+    ok(f"TCP 22 auf {ip} erreichbar")
+
+    args = ["--remove-enroll-key", "--mcp-ip", own_ip,
+            "--pubkey", (CONFIG_DIR / "ai_ops_key.pub").read_text().strip()]
+    for p in protect:
+        args += ["--protect", p]
+    if a.ops:
+        args += ["--ops", "--broker-pubkey", (CONFIG_DIR / "broker_key.pub").read_text().strip()]
+        for c in a.compose:
+            args += ["--compose", c]
+    if a.deny_logs:
+        args.append("--deny-logs")
+
+    step(4, 5, "Bootstrap & Einrichtung im Ziel-CT")
+    out, scanned = push_and_run(ip, args, a.ops)
+    res = parse_enroll_json(out)
+    if res["host_key"] != scanned:
+        raise CliError("Hostkey aus ENROLL_JSON weicht vom bestätigten Hostkey ab – nichts gespeichert!")
+
+    set_known_host(ip, res["host_key"])
+
+    def put(t):
+        old = t["containers"].get(str(vmid)) or {}
+        t["containers"][str(vmid)] = {
+            "name": name,
+            "host": ip,
+            "access": res.get("access", "ops" if a.ops else "unprivileged"),
+            "deny_logs": bool(res.get("deny_logs", a.deny_logs)),
+            "snapshot_before_change": bool(old.get("snapshot_before_change", False)),
+            "compose": res.get("compose") or {},
+            "protect_paths": res.get("protect_paths") or protect,
+        }
+    step(5, 5, "Gateway-Einträge schreiben & Verbindung prüfen")
+    update_targets(put)
+    ok("targets.json + ct_known_hosts aktualisiert")
+    rc = cmd_check(argparse.Namespace(vmid=vmid, all=False))
+    saved = load_targets()["containers"].get(str(vmid)) or {}
+    print("\n" + box([
+        paint(f"✔ CT {vmid} ({name}) verbunden", "green", "bold") if rc == 0
+        else paint(f"⚠ CT {vmid} ({name}) eingetragen, Check fehlgeschlagen", "yellow", "bold"),
+        f"  Modus      {saved.get('access', mode)}",
+        f"  Geschützt  {', '.join(saved.get('protect_paths') or []) or '–'}",
+        "  Check      " + (paint("✔ OK", "green") if rc == 0 else paint("✖ FEHLER (siehe oben)", "red", "bold")),
+    ], "green" if rc == 0 else "red"))
+    return rc
+
+
+def check_one(vmid: str, entry: dict) -> dict:
+    ip = str(entry.get("host", ""))
+    res = {"ts": now_iso(), "host": ip, "tcp22": tcp22(ip), "ssh": "-", "broker": "-"}
+    kh = CONFIG_DIR / "ct_known_hosts"
+    if res["tcp22"] == "ok":
+        try:
+            p = subprocess.run(ssh_args(CONFIG_DIR / "ai_ops_key", "ai-ops", ip, kh) + ["true"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            res["ssh"] = "ok" if p.returncode == 0 else f"fail rc={p.returncode}"
+        except subprocess.TimeoutExpired:
+            res["ssh"] = "timeout"
+        if entry.get("access") == "ops":
+            try:
+                p = subprocess.run(ssh_args(CONFIG_DIR / "broker_key", "ai-broker", ip, kh),
+                                   input='{"verb":"check"}\n', capture_output=True, text=True, timeout=60)
+                data = json.loads(p.stdout.strip() or "{}")
+                if p.returncode == 0 and data.get("ok") is True:
+                    res["broker"] = "ok"
+                else:
+                    res["broker"] = "fail"
+                    res["broker_failures"] = data.get("failures") or data.get("error") or f"rc={p.returncode}"
+            except (subprocess.TimeoutExpired, ValueError):
+                res["broker"] = "fail"
+    res["ok"] = res["tcp22"] == "ok" and res["ssh"] == "ok" and res["broker"] in ("ok", "-")
+    return res
+
+
+def cmd_check(a) -> int:
+    containers = {k: v for k, v in load_targets()["containers"].items()
+                  if isinstance(v, dict) and v.get("access") in ("unprivileged", "ops")}
+    if not a.all:
+        if a.vmid is None:
+            raise CliError("check <vmid> oder check --all")
+        if str(a.vmid) not in containers:
+            raise CliError(f"CT {a.vmid} ist nicht freigegeben (targets.json)")
+        containers = {str(a.vmid): containers[str(a.vmid)]}
+    results = {vmid: check_one(vmid, e) for vmid, e in containers.items()}
+    update_status(lambda s: (s["containers"].update(results), s.update(updated=now_iso())))
+    for vmid, r in results.items():
+        print(check_line(vmid, containers[vmid], r, COLOR))
+    good = sum(r["ok"] for r in results.values())
+    if len(results) > 1:
+        print(paint(f"\n📋 {good}/{len(results)} Container OK", "bold"))
+    return 0 if good == len(results) else 1
+
+
+def mark(v: str, color: bool) -> str:
+    """Status badge: ok -> ✔, '-' -> ·, anything else -> ✖ <detail>."""
+    if v == "ok":
+        return paint("✔", "green", on=color)
+    if v == "-":
+        return paint("·", "dim", on=color)
+    return paint(f"✖ {v}", "red", "bold", on=color)
+
+
+def check_line(vmid: str, entry: dict, r: dict, color: bool) -> str:
+    head = paint("✔", "green", "bold", on=color) if r["ok"] else paint("✖", "red", "bold", on=color)
+    line = (f"{head} CT {vmid} ({entry.get('name') or '?'})  {r['host']}  "
+            f"TCP:22 {mark(r['tcp22'], color)}  SSH {mark(r['ssh'], color)}  Broker {mark(r['broker'], color)}")
+    if r.get("broker_failures"):
+        line += "\n    " + paint(f"⚠ {r['broker_failures']}", "yellow", on=color)
+    return line
+
+
+def cmd_remove(a) -> int:
+    key = str(a.vmid)
+    entry = load_targets()["containers"].get(key)
+    if not isinstance(entry, dict):
+        raise CliError(f"CT {key} steht nicht in targets.json")
+    if entry.get("access") == "none":
+        raise CliError(f"CT {key} hat access=none (Gateway) – nichts zu entfernen")
+    ip = str(entry.get("host", ""))
+    name = entry.get("name") or "?"
+    step(1, 3, f"CT {key} ({name}) {ip} gefunden")
+    step(2, 3, "Deinstallation im Ziel-CT")
+    if a.keep_users:
+        warn(f"--keep-users: ai-ops/ai-broker, Wrapper und authorized_keys bleiben in CT {key} bestehen!")
+        warn("Der Zugriff wird nur gateway-seitig entzogen (targets.json/ct_known_hosts/status.json).")
+        in_ct = paint("⚠ belassen (--keep-users)", "yellow")
+    elif ask(f"{paint('?', 'yellow', 'bold')} 🧹 ai-ops/ai-broker in CT {key} ({ip}) per Einmal-Key deinstallieren? [J/n] ",
+             default_yes=True):
+        state = tcp22(ip)
+        if state != "ok":
+            raise CliError(firewall_help(state, mcp_ip(), ip) + "\n   (oder: pve-mcp remove --keep-users)")
+        push_and_run(ip, ["--uninstall", "--remove-enroll-key"], False)
+        in_ct = paint("✔ ai-ops/ai-broker deinstalliert", "green")
+    else:
+        in_ct = paint("· übersprungen (nicht bestätigt)", "dim")
+    step(3, 3, "Gateway-Einträge entfernen")
+    update_targets(lambda t: t["containers"].pop(key, None))
+    if ip:
+        set_known_host(ip, None)
+    update_status(lambda s: s["containers"].pop(key, None))
+    ok("targets.json, ct_known_hosts und status.json bereinigt")
+    print("\n" + box([paint(f"🧹 CT {key} ({name}) entfernt", "green", "bold"),
+                      f"  Im CT     {in_ct}",
+                      "  Gateway   " + paint("✔ kein Zugriff mehr", "green")], "green"))
+    return 0
+
+
+def build_rows(guests: list[dict] | None, ips: dict, targets: dict, status: dict, audits: dict, own_ip: str) -> list[dict]:
+    cts = targets.get("containers", {})
+    pve = {str(g["vmid"]): g for g in guests or [] if g.get("type") == "lxc"}
+    rows = []
+    for vmid in sorted(set(pve) | set(cts), key=int):
+        g, t, s, au = pve.get(vmid, {}), cts.get(vmid) or {}, status.get("containers", {}).get(vmid) or {}, audits.get(vmid)
+        ip = ips.get(vmid) or t.get("host") or ""
+        access = t.get("access") or "-"
+        if access == "none" and (ip == own_ip or t.get("host") == own_ip):
+            access = "none (self)"
+        rows.append({
+            "vmid": int(vmid),
+            "name": g.get("name") or t.get("name") or "",
+            "ip": ip,
+            "pve": g.get("status") or ("?" if guests is None else "fehlt"),
+            "access": access,
+            "ssh": s.get("ssh", "-") if t else "-",
+            "broker": s.get("broker", "-") if access == "ops" else "-",
+            "protect": len(t.get("protect_paths") or []) if t else None,
+            "last_check": s.get("ts"),
+            "last_audit": au,
+        })
+    return rows
+
+
+def short_ts(ts) -> str:
+    return str(ts)[:16].replace("T", " ") if ts else "-"
+
+
+def render_table(rows: list[dict], color: bool) -> str:
+    def cell(r):
+        """[(text, styles)] per column; styles only take effect with color=True."""
+        au, prot = r["last_audit"], r["protect"]
+        badge = lambda v: ("·", ("dim",)) if v == "-" else ("✔", ("green",)) if v == "ok" else (f"✖ {v}", ("red", "bold"))
+        return [
+            (str(r["vmid"]), ("bold",)),
+            (r["name"], ()),
+            (r["ip"] or "-", () if r["ip"] else ("dim",)),
+            (r["pve"], {"running": ("green",), "fehlt": ("red", "bold")}.get(r["pve"], ("dim",))),
+            (r["access"], {"ops": ("green", "bold"), "unprivileged": ("cyan",)}.get(r["access"], ("dim",))),
+            badge(r["ssh"]),
+            badge(r["broker"]),
+            ("-", ("dim",)) if prot is None else (f"🔒 {prot}", ("yellow", "bold")) if prot else ("0", ("dim",)),
+            (short_ts(r["last_check"]), () if r["last_check"] else ("dim",)),
+            (f"{short_ts(au['ts'])} {au['verb']} {'ok' if au['ok'] else 'FAIL'}", () if au["ok"] else ("red",))
+            if au else ("-", ("dim",)),
+        ]
+    table = [[(c, ("bold",)) for c in COLS]] + [cell(r) for r in rows]
+    widths = [max(cells(row[i][0]) for row in table) for i in range(len(COLS))]
+    lines = []
+    for row in table:
+        parts = [paint(t, *st, on=color) + " " * (widths[i] - cells(t)) for i, (t, st) in enumerate(row)]
+        lines.append("  ".join(parts).rstrip())
+    lines.insert(1, paint("─" * (sum(widths) + 2 * (len(COLS) - 1)), "dim", on=color))
+    return "\n".join(lines)
+
+
+def status_footer(rows: list[dict], color: bool) -> str:
+    n_ops = sum(r["access"] == "ops" for r in rows)
+    n_unpriv = sum(r["access"] == "unprivileged" for r in rows)
+    connected = n_ops + n_unpriv
+    return (f"📊 {paint(str(len(rows)), 'bold', on=color)} LXCs gesamt  •  "
+            f"{paint(str(connected), 'green', 'bold', on=color)} verbunden ({n_ops} ops, {n_unpriv} unprivileged)  •  "
+            f"{paint(str(len(rows) - connected), 'dim', on=color)} isoliert")
+
+
+def cmd_status(a) -> int:
+    targets = load_targets()
+    own_ip = mcp_ip()
+    guests, ips, err = None, {}, None
+    try:
+        guests = pve_get("cluster/resources?type=vm")
+        for g in guests:
+            if g.get("type") == "lxc" and g.get("status") == "running":
+                ip = lxc_ipv4(g["node"], g["vmid"])
+                if ip:
+                    ips[str(g["vmid"])] = ip
+    except (CliError, OSError, ValueError, KeyError) as exc:
+        err = f"Proxmox-API nicht erreichbar ({exc}) – zeige nur targets.json"
+    rows = build_rows(guests, ips, targets, load_status(), last_audit_by_vmid(), own_ip)
+    if a.json:
+        print(json.dumps({"mcp_ip": own_ip, "error": err, "containers": rows}, indent=2, ensure_ascii=False))
+    else:
+        if err:
+            print(paint(f"⚠ {err}", "yellow", on=use_color(sys.stderr)), file=sys.stderr)
+        print(render_table(rows, COLOR))
+        print("\n" + status_footer(rows, COLOR))
+    return 0
+
+
+# ==================== Offline selftest ====================
+
+def selftest() -> int:
+    global CONFIG_DIR, STATE_DIR
+    tmp = Path(tempfile.mkdtemp(prefix="pve-mcp-selftest-"))
+    saved = (CONFIG_DIR, STATE_DIR)
+    CONFIG_DIR, STATE_DIR = tmp / "etc", tmp / "state"
+    CONFIG_DIR.mkdir()
+    try:
+        # 1. Atomic targets.json update keeps other entries & no temp leftovers
+        (CONFIG_DIR / "targets.json").write_text(json.dumps(
+            {"version": 1, "containers": {"199": {"name": "proxmox-mcp", "host": "192.0.2.157", "access": "none"}}}))
+        update_targets(lambda t: t["containers"].update({"110": {"name": "web", "host": "198.51.100.10", "access": "unprivileged"}}))
+        t = load_targets()
+        assert set(t["containers"]) == {"110", "199"}, t
+        update_targets(lambda t: t["containers"].pop("110"))
+        assert set(load_targets()["containers"]) == {"199"}
+        assert not [p for p in CONFIG_DIR.iterdir() if p.name.startswith(".")], list(CONFIG_DIR.iterdir())
+        print("[PASS] 1. Atomares targets.json-Update")
+
+        # 2. ct_known_hosts: replace only the matching IP, remove cleanly
+        k1, k2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA1", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB2"
+        (CONFIG_DIR / "ct_known_hosts").write_text(f"198.51.100.10 {k1}\n198.51.100.100 {k1}\n")
+        set_known_host("198.51.100.10", k2)
+        kh = (CONFIG_DIR / "ct_known_hosts").read_text().splitlines()
+        assert kh == [f"198.51.100.100 {k1}", f"198.51.100.10 {k2}"], kh
+        set_known_host("198.51.100.10", None)
+        assert (CONFIG_DIR / "ct_known_hosts").read_text().splitlines() == [f"198.51.100.100 {k1}"]
+        print("[PASS] 2. Atomares ct_known_hosts-Update")
+
+        # 3. Bootstrap one-liner format
+        pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq0PyC0jVnJ8QWxRk2b7lTq1z9m8vYhF3xK5sN0pRtE pve-mcp-enroll"
+        line = bootstrap_oneliner(pub, "192.0.2.157", datetime.datetime(2026, 12, 13, 12, 0, tzinfo=datetime.timezone.utc))
+        for needle in ('from=\\"192.0.2.157\\"', "expiry-time=", "no-pty", "no-port-forwarding",
+                       "no-agent-forwarding", "no-X11-forwarding", ENROLL_COMMENT, "ssh-keygen -lf"):
+            assert needle in line, needle
+        assert str(int(datetime.datetime(2026, 12, 13, 12, 15, tzinfo=datetime.timezone.utc).timestamp())) in line
+        assert len(line) < 400 and "\n" not in line, len(line)
+        print(f"[PASS] 3. Bootstrap-Einzeiler ({len(line)} Zeichen)")
+
+        # 4. Status table rendering with mock data
+        targets = {"containers": {
+            "110": {"name": "web", "host": "198.51.100.10", "access": "unprivileged", "protect_paths": ["/mnt/a"]},
+            "121": {"name": "app", "host": "198.51.100.20", "access": "ops", "protect_paths": []},
+            "199": {"name": "proxmox-mcp", "host": "192.0.2.157", "access": "none"}}}
+        guests = [{"vmid": 110, "name": "web", "type": "lxc", "status": "running", "node": "pve"},
+                  {"vmid": 199, "name": "proxmox-mcp", "type": "lxc", "status": "running", "node": "pve"},
+                  {"vmid": 130, "name": "test", "type": "lxc", "status": "stopped", "node": "pve"},
+                  {"vmid": 200, "name": "vm", "type": "qemu", "status": "running", "node": "pve"}]
+        status = {"containers": {"110": {"ts": "2026-12-13T10:00:00+00:00", "ssh": "ok", "broker": "-"},
+                                 "121": {"ts": "2026-12-13T10:00:00+00:00", "ssh": "ok", "broker": "fail"}}}
+        audits = {"110": {"ts": "2026-12-13T09:59:00+00:00", "verb": "exec", "ok": True}}
+        rows = build_rows(guests, {"110": "198.51.100.10"}, targets, status, audits, "192.0.2.157")
+        assert [r["vmid"] for r in rows] == [110, 121, 130, 199], rows
+        by = {r["vmid"]: r for r in rows}
+        assert by[199]["access"] == "none (self)" and by[121]["pve"] == "fehlt" and by[121]["broker"] == "fail"
+        assert by[130]["access"] == "-" and by[110]["protect"] == 1
+        plain = render_table(rows, color=False)
+        lines = plain.splitlines()
+        assert "\033" not in plain and lines[0].startswith("VMID") and len(lines) == 6, plain
+        assert set(lines[1]) == {"─"}, lines[1]
+        for col in ("NAME", "IP", "PVE", "ZUGANG", "SSH", "BROKER", "SCHUTZ", "LETZTER CHECK", "LETZTES AUDIT"):
+            assert col in lines[0], col
+        ip_col = lines[0].index("IP  ")
+        assert all(l[ip_col:].startswith(("192.", "198.", "-")) for l in lines[2:]), plain
+        assert "2026-12-13 09:59 exec ok" in plain and "🔒 1" in plain and "✖ fail" in plain
+        ssh_col = lines[0].index("SSH")
+        assert lines[2][ssh_col] == "✔" and lines[5][ssh_col] == "·", plain
+        colored = render_table(rows, color=True)
+        assert "\033[" in colored and ANSI_RE.sub("", colored) == plain
+        foot = status_footer(rows, color=False)
+        assert foot == "📊 4 LXCs gesamt  •  2 verbunden (1 ops, 1 unprivileged)  •  2 isoliert", foot
+        assert "\033" not in foot and "\033[" in status_footer(rows, color=True)
+        print("[PASS] 4. status-Tabelle + Fußzeile (ausgerichtet, ANSI nur mit color=True)")
+
+        # 5. Self/privileged/locked refusal
+        cfg_ok, cfg_priv = {"unprivileged": 1}, {"hostname": "x"}
+        assert refuse_reason(130, "192.0.2.157", cfg_ok, targets, "192.0.2.157")
+        assert refuse_reason(199, "192.0.2.200", cfg_ok, targets, "192.0.2.157")
+        assert "privilegiert" in refuse_reason(130, "198.51.100.30", cfg_priv, targets, "192.0.2.157")
+        assert refuse_reason(130, "198.51.100.30", cfg_ok, targets, "192.0.2.157") is None
+        print("[PASS] 5. Sperre für Self-Enrollment und privilegierte LXCs")
+
+        # 6. ENROLL_JSON parsing, mountpoint extraction, fingerprint format
+        out = "noise\nENROLL_JSON:" + json.dumps({"ip": "198.51.100.30", "host_key": k2, "access": "ops",
+                                                  "protect_paths": ["/mnt/a"], "compose": {}}) + "\n"
+        assert parse_enroll_json(out)["access"] == "ops"
+        for bad in ("nothing here", 'ENROLL_JSON:{"ip":"10.0.0.1","host_key":"ssh-rsa AAAA"}'):
+            try:
+                parse_enroll_json(bad)
+                raise AssertionError(bad)
+            except CliError:
+                pass
+        assert mount_paths({"mp0": "local-lvm:vm-1-disk-1,mp=/mnt/photos,size=8G", "mp1": "/tank/x,mp=/data",
+                            "rootfs": "local:x"}) == ["/mnt/photos", "/data"]
+        fp = fingerprint(pub)
+        assert fp.startswith("SHA256:") and "=" not in fp and len(fp) == 50, fp
+        print("[PASS] 6. ENROLL_JSON-Parser, Mountpoints, Fingerprint")
+
+        # 7. Audit tail: last event per vmid, broken lines ignored
+        STATE_DIR.mkdir(exist_ok=True)
+        (STATE_DIR / "audit.jsonl").write_text(
+            '{"ts":"a","verb":"exec","vmid":110,"ok":true}\nbroken\n{"ts":"b","verb":"restart","vmid":110,"ok":false}\n')
+        assert last_audit_by_vmid() == {"110": {"ts": "b", "verb": "restart", "ok": False}}
+        print("[PASS] 7. Letztes Audit-Event pro VMID")
+
+        # 8. Terminal UI: no ANSI without TTY/with NO_COLOR, copy-safe bootstrap block, aligned boxes
+        class FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+        saved_nc = os.environ.pop("NO_COLOR", None)
+        try:
+            assert use_color(FakeTTY()) and not use_color(io.StringIO())
+            os.environ["NO_COLOR"] = "1"
+            assert not use_color(FakeTTY())
+        finally:
+            os.environ.pop("NO_COLOR", None)
+            if saved_nc is not None:
+                os.environ["NO_COLOR"] = saved_nc
+        assert paint("x", "red", on=False) == "x" and paint("x", "red", on=True) == "\033[31mx\033[0m"
+        for color in (False, True):
+            blk = bootstrap_block(line, color).splitlines()
+            assert len(blk) == 3 and blk[1] == line, blk  # one-liner alone, column 0, never colored
+            assert "📋" in blk[0] and "│" not in "".join(blk) and ANSI_RE.sub("", blk[2]) == RULE
+        assert "\033" not in "".join(bootstrap_block(line, False))
+        b = box(["🛡️  Proxmox MCP Gateway  •  Container-Verwaltung", "🔑 SHA256:abc", "plain"], "cyan", on=False)
+        assert len({cells(l) for l in b.splitlines()}) == 1 and "\033" not in b, b
+        assert cells("\033[1m✔\033[0m 🔒") == 4 and cells("🛡️") == 2
+        ok_r = {"ok": True, "host": "198.51.100.10", "tcp22": "ok", "ssh": "ok", "broker": "ok"}
+        assert check_line("110", {"name": "web"}, ok_r, False) == \
+            "✔ CT 110 (web)  198.51.100.10  TCP:22 ✔  SSH ✔  Broker ✔"
+        bad_r = {"ok": False, "host": "198.51.100.11", "tcp22": "timeout", "ssh": "-", "broker": "-"}
+        assert check_line("111", {}, bad_r, False) == "✖ CT 111 (?)  198.51.100.11  TCP:22 ✖ timeout  SSH ·  Broker ·"
+        assert "\033[" in check_line("110", {"name": "web"}, ok_r, True)
+        print("[PASS] 8. Terminal-UI (NO_COLOR/TTY, kopierfreundlicher Bootstrap-Block, Boxen, check-Zeilen)")
+    finally:
+        CONFIG_DIR, STATE_DIR = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("\nALLE 8 PVE-MCP-SELBSTTESTS BESTANDEN!")
+    return 0
+
+
+def main(argv=None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv == ["--selftest"]:
+        return selftest()
+    p = argparse.ArgumentParser(prog="pve-mcp", description="Host-freies Enrollment für den Proxmox-MCP-Gateway")
+    p.add_argument("--selftest", action="store_true", help="Offline-Selbsttest")
+    sub = p.add_subparsers(dest="cmd")
+    s = sub.add_parser("status")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("add")
+    s.add_argument("vmid", type=int)
+    s.add_argument("--ops", action="store_true")
+    s.add_argument("--protect", action="append", default=[])
+    s.add_argument("--compose", action="append", default=[])
+    s.add_argument("--deny-logs", action="store_true")
+    s.add_argument("--ip")
+    s.add_argument("--yes", action="store_true", help="Mountpoint-Vorschläge ohne Rückfrage sperren")
+    s = sub.add_parser("check")
+    s.add_argument("vmid", type=int, nargs="?")
+    s.add_argument("--all", action="store_true")
+    s = sub.add_parser("remove")
+    s.add_argument("vmid", type=int)
+    s.add_argument("--keep-users", action="store_true")
+    a = p.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    if not a.cmd:
+        p.print_help()
+        return 2
+    if fcntl is None or (hasattr(os, "geteuid") and os.geteuid() != 0):
+        print("pve-mcp muss als root auf dem MCP-Gateway (Linux) laufen.", file=sys.stderr)
+        return 2
+    if getattr(a, "vmid", None) is not None and not (100 <= a.vmid <= 999999):
+        print("Ungültige VMID", file=sys.stderr)
+        return 2
+    global COLOR
+    COLOR = use_color()
+    err_on = use_color(sys.stderr)
+    if not getattr(a, "json", False):
+        banner()
+    try:
+        return {"status": cmd_status, "add": cmd_add, "check": cmd_check, "remove": cmd_remove}[a.cmd](a)
+    except (CliError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(paint(f"\n✖ FEHLER: {exc}", "red", "bold", on=err_on), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(paint("\n✖ Abgebrochen.", "red", on=err_on), file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

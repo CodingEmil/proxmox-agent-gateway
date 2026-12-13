@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+if [ -f /etc/proxmox-mcp/env ]; then
+    # shellcheck disable=SC1091
+    . /etc/proxmox-mcp/env
+fi
+PORT="${MCP_PORT:-8443}"
+case "$PORT" in
+    ''|*[!0-9]*) echo "Invalid MCP_PORT: $PORT" >&2; exit 1 ;;
+esac
+RAW_CLIENTS="${MCP_ALLOWED_CLIENTS:-127.0.0.1}"
+ALLOWED_IPS=""
+OLD_IFS="$IFS"
+IFS=","
+for raw in $RAW_CLIENTS; do
+    ip="$(printf '%s' "$raw" | tr -d ' \t\r\n')"
+    [ -z "$ip" ] && continue
+    [ "$ip" = "127.0.0.1" ] && continue
+    case "$ip" in
+        *[!0-9.]*|.*|*.) echo "Invalid IPv4 in MCP_ALLOWED_CLIENTS: $ip" >&2; exit 1 ;;
+    esac
+    if [ -n "$ALLOWED_IPS" ]; then
+        ALLOWED_IPS="$ALLOWED_IPS, $ip"
+    else
+        ALLOWED_IPS="$ip"
+    fi
+done
+IFS="$OLD_IFS"
+
+if [ -n "$ALLOWED_IPS" ]; then
+    RULE="iifname != \"lo\" tcp dport $PORT ip saddr != { $ALLOWED_IPS } counter drop"
+else
+    RULE="iifname != \"lo\" tcp dport $PORT counter drop"
+fi
+
+nft -f - <<EOF
+table inet proxmox_mcp
+delete table inet proxmox_mcp
+table inet proxmox_mcp {
+    chain input {
+        type filter hook input priority -5; policy accept;
+        $RULE
+    }
+}
+EOF

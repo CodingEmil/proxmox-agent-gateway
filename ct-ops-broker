@@ -1,0 +1,386 @@
+#!/usr/bin/python3 -I
+"""ct-ops-broker: Minimal in-container root broker for Proxmox AI ops (host-free architecture).
+
+Invoked ONLY via SSH forced command as 'ai-broker' with sudo:
+  ai-broker ALL=(root) NOPASSWD: /usr/local/sbin/ct-ops-broker ""
+
+Reads one JSON line from stdin, validates strictly against /etc/ct-ops-broker/config.json,
+executes safe maintenance verbs (diag_health, diag_updates, diag_errors, restart, update,
+compose ps|logs|pull|up|restart, check), and writes one JSON response line to stdout.
+"""
+import datetime
+import fcntl
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+CONFIG_PATH = Path("/etc/ct-ops-broker/config.json")
+AUDIT_LOG = Path("/var/log/ct-ops-broker-audit.jsonl")
+LOCK_FILE = Path("/run/ct-ops-broker.lock")
+
+AI_USER = "ai-ops"
+MAX_REQUEST_BYTES = 8_192
+MAX_CAPTURE_BYTES = 512 * 1024
+MAX_OUTPUT_CHARS = 32_768
+
+SERVICE_UNIT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9@_.:-]{0,127}$")
+COMPOSE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+COMPOSE_VERBS = ("ps", "logs", "pull", "up", "restart")
+DENIED_SERVICES = {
+    "ssh.service", "sshd.service",
+    "networking.service",
+    "systemd-networkd.service",
+    "systemd-resolved.service",
+    "dbus.service", "dbus-broker.service",
+    "systemd-journald.service",
+    "systemd-udevd.service",
+    "systemd-logind.service",
+    "getty.service", "console-getty.service",
+}
+
+REDACT_PATTERNS = [
+    (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)\bPVEAPIToken=\S+"), "PVEAPIToken=[REDACTED]"),
+    (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|session)(\s*[:=]\s*)\S+"), r"\1\2[REDACTED]"),
+    (re.compile(r"(?i)([?&](?:token|key|api_key|secret|password|auth)=)[^&\s]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9_/.-])[0-9a-fA-F]{32,}(?![A-Za-z0-9])"), "[REDACTED_HEX]"),
+]
+
+
+def sanitize_text(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+    truncated = len(text) > limit
+    chunk = text[:limit] if truncated else text
+    clean = re.sub(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]", " ", chunk)
+    for pattern, repl in REDACT_PATTERNS:
+        clean = pattern.sub(repl, clean)
+    if truncated:
+        clean += "\n... [truncated]"
+    return clean
+
+
+def sanitize_line(text: str, limit: int = 200) -> str:
+    return sanitize_text(text, limit=limit).replace("\r", " ").replace("\n", " ").strip()
+
+
+def run_cmd(args: list[str], timeout: int = 30, max_bytes: int = MAX_CAPTURE_BYTES) -> tuple[int, str, str]:
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
+    try:
+        proc = subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            shell=False, env=env,
+        )
+    except FileNotFoundError:
+        return 127, "", "not_found"
+
+    assert proc.stdout is not None and proc.stderr is not None
+    out_buf, err_buf = bytearray(), bytearray()
+    fd_map = {proc.stdout.fileno(): (proc.stdout, out_buf), proc.stderr.fileno(): (proc.stderr, err_buf)}
+    deadline = time.monotonic() + timeout
+    overflowed = False
+    timed_out = False
+    try:
+        while fd_map:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                proc.kill()
+                break
+            rlist, _, _ = select.select(list(fd_map.keys()), [], [], min(rem, 0.5))
+            for fd in rlist:
+                _, buf = fd_map[fd]
+                chunk = os.read(fd, 16384)
+                if not chunk:
+                    del fd_map[fd]
+                    continue
+                if len(buf) + len(chunk) > max_bytes:
+                    buf.extend(chunk[: max(0, max_bytes - len(buf))])
+                    overflowed = True
+                    proc.kill()
+                    fd_map.clear()
+                    break
+                buf.extend(chunk)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
+
+    out = out_buf.decode("utf-8", errors="replace")
+    err = err_buf.decode("utf-8", errors="replace")
+    if timed_out:
+        return 124, out, (err + "\ntimeout").strip()
+    if overflowed:
+        return 137, out + "\n... [output cap exceeded]", err
+    return proc.returncode, out, err
+
+
+def audit(verb: str, ok: bool, detail: dict | None = None) -> None:
+    entry = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "verb": verb,
+        "ok": ok,
+        "detail": detail or {},
+    }
+    try:
+        AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with AUDIT_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+@contextmanager
+def ops_lock():
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fh = LOCK_FILE.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        fh.close()
+        raise RuntimeError("Another broker write operation is already active in this container") from exc
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.is_file():
+        return {"ops_enabled": False, "deny_logs": True, "protect_paths": [], "compose": {}}
+    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def parent_chain(path: str) -> list[str]:
+    parents = []
+    cur = os.path.dirname(path)
+    while True:
+        parents.append(cur)
+        if cur == "/":
+            break
+        cur = os.path.dirname(cur)
+    return parents
+
+
+def check_dir_safe_for_ai_ops(target_path: str) -> tuple[bool, str]:
+    check_paths = [target_path] + parent_chain(target_path)
+    for p in check_paths:
+        if os.path.islink(p):
+            return False, f"symlink_in_chain: {p}"
+    if os.path.exists(target_path) and os.path.realpath(target_path) != target_path:
+        return False, f"realpath_mismatch: {target_path}"
+    for p in check_paths:
+        if not os.path.exists(p):
+            continue
+        r_w, _, _ = run_cmd(["runuser", "-u", AI_USER, "--", "test", "-w", p], timeout=5)
+        if r_w == 0:
+            return False, f"writable_by_ai_ops: {p}"
+        if r_w != 1:
+            return False, f"write_check_error (rc={r_w}) on {p}"
+    return True, "ok"
+
+
+def find_compose_file(compose_dir: str) -> str | None:
+    for fname in ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"):
+        fpath = os.path.join(compose_dir, fname)
+        if os.path.isfile(fpath):
+            return fpath
+    return None
+
+
+def check_compose_safety(compose_dir: str) -> tuple[bool, str]:
+    ok, reason = check_dir_safe_for_ai_ops(compose_dir)
+    if not ok:
+        return False, f"compose_dir_unsafe: {reason}"
+    if not os.path.isdir(compose_dir):
+        return False, f"compose_dir_missing: {compose_dir}"
+    if os.stat(compose_dir).st_uid != 0:
+        return False, f"compose_dir_not_root_owned: {compose_dir}"
+
+    rc_f, out_f, err_f = run_cmd(
+        ["runuser", "-u", AI_USER, "--", "find", compose_dir, "-xdev", "-writable", "-print", "-quit"], timeout=10
+    )
+    if rc_f != 0:
+        return False, f"compose_writable_scan_failed (rc={rc_f}): {err_f.strip()[:100]}"
+    if out_f.strip():
+        return False, f"writable_path_inside_compose_dir: {out_f.strip()}"
+
+    compose_file = find_compose_file(compose_dir)
+    if not compose_file:
+        return False, f"compose_file_missing_in: {compose_dir}"
+    for fpath in (compose_file, os.path.join(compose_dir, ".env")):
+        if os.path.exists(fpath):
+            if os.path.islink(fpath):
+                return False, f"compose_file_is_symlink: {fpath}"
+            if os.stat(fpath).st_uid != 0:
+                return False, f"compose_file_not_root_owned: {fpath}"
+
+    raw_compose = Path(compose_file).read_text(encoding="utf-8", errors="replace")
+    if re.search(r"(?m)^\s*(include|extends)\s*:", raw_compose):
+        return False, "compose_include_or_extends_blocked"
+    for line in raw_compose.splitlines():
+        if re.search(r"(?i)\b(env_file|dockerfile|context|file)\s*:", line) and (".." in line or re.search(r":\s*/", line)):
+            if compose_dir not in line:
+                return False, f"compose_external_ref_blocked: {sanitize_line(line, 80)}"
+    return True, "ok"
+
+
+def normalize_service_unit(service: str) -> str:
+    if not isinstance(service, str) or not SERVICE_UNIT_RE.fullmatch(service):
+        raise ValueError("Invalid service name")
+    if "." in service:
+        if not service.endswith(".service"):
+            raise ValueError(f"Only .service units are allowed (got '{service}')")
+        return service
+    return service + ".service"
+
+
+def handle_restart(cfg: dict, service: str) -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    unit = normalize_service_unit(service)
+    if unit.lower() in DENIED_SERVICES:
+        raise PermissionError(f"Service '{unit}' is protected")
+    rc_id, out_id, _ = run_cmd(["systemctl", "show", "-p", "Id", "--value", "--", unit], timeout=5)
+    canonical = out_id.strip() if rc_id == 0 and out_id.strip() else unit
+    if not canonical.endswith(".service") or canonical.lower() in DENIED_SERVICES:
+        raise PermissionError(f"Resolved service '{canonical}' is protected")
+    rc, _, err = run_cmd(["systemctl", "restart", "--", canonical], timeout=30)
+    _, st_out, _ = run_cmd(["systemctl", "is-active", "--", canonical], timeout=5)
+    audit("restart", rc == 0, {"service": canonical, "active": st_out.strip()})
+    return {"service": canonical, "exit_code": rc, "active_state": st_out.strip(), "stderr": sanitize_text(err, 2048)}
+
+
+def handle_update(cfg: dict) -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    with ops_lock():
+        rc, out, err = run_cmd(
+            ["env", "DEBIAN_FRONTEND=noninteractive", "sh", "-c",
+             "apt-get update -qq && apt-get -y -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' upgrade"],
+            timeout=300,
+        )
+        audit("update", rc == 0, {"exit_code": rc})
+        return {"exit_code": rc, "stdout": sanitize_text(out, 16384), "stderr": sanitize_text(err, 8192)}
+
+
+def handle_compose(cfg: dict, project: str, action: str, service: str = "") -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    if not isinstance(project, str) or project not in (cfg.get("compose") or {}):
+        raise PermissionError(f"Compose project '{project}' is not registered in container config")
+    if action not in COMPOSE_VERBS:
+        raise ValueError(f"Unsupported compose action '{action}'")
+    if action == "logs" and cfg.get("deny_logs", False):
+        raise PermissionError("Compose logs denied by container config (deny_logs=true)")
+    if service and (not isinstance(service, str) or not COMPOSE_NAME_RE.fullmatch(service)):
+        raise ValueError("Invalid compose service name")
+
+    compose_dir = cfg["compose"][project]
+    ok_safe, reason = check_compose_safety(compose_dir)
+    if not ok_safe:
+        raise PermissionError(f"Compose safety check failed (fail-closed): {reason}")
+    compose_file = find_compose_file(compose_dir)
+    if not compose_file:
+        raise RuntimeError(f"No compose file found in {compose_dir}")
+
+    base = ["docker", "compose", "--project-directory", compose_dir, "-f", compose_file]
+    tail = ["--", service] if service else []
+    if action == "ps":
+        cmd = base + ["ps"]
+    elif action == "logs":
+        cmd = base + ["logs", "--no-color", "--tail", "80"] + tail
+    elif action == "pull":
+        cmd = base + ["pull"] + tail
+    elif action == "up":
+        cmd = base + ["up", "-d"] + tail
+    elif action == "restart":
+        cmd = base + ["restart"] + tail
+    else:
+        raise ValueError("Unsupported action")
+
+    with ops_lock():
+        rc, out, err = run_cmd(cmd, timeout=180 if action in ("pull", "up") else 30)
+        audit(f"compose-{action}", rc == 0, {"project": project, "service": service, "exit_code": rc})
+        return {"project": project, "action": action, "exit_code": rc,
+                "stdout": sanitize_text(out, 16384), "stderr": sanitize_text(err, 8192)}
+
+
+def handle_check(cfg: dict) -> dict:
+    failures = []
+    rc_g, out_g, _ = run_cmd(["id", "-Gn", AI_USER], timeout=5)
+    if rc_g != 0 or len(out_g.split()) > 1:
+        failures.append(f"{AI_USER} missing or has extra groups: {out_g.strip()}")
+    for ppath in cfg.get("protect_paths", []):
+        if not os.path.exists(ppath):
+            failures.append(f"protect_path missing: {ppath}")
+            continue
+        r_acl, out_acl, _ = run_cmd(["getfacl", "-p", ppath], timeout=5)
+        if r_acl != 0 or f"user:{AI_USER}:---" not in out_acl:
+            failures.append(f"missing deny ACL on {ppath}")
+        ok_p, reason = check_dir_safe_for_ai_ops(os.path.dirname(ppath))
+        if not ok_p:
+            failures.append(f"unsafe parent for {ppath}: {reason}")
+    for proj, cdir in (cfg.get("compose") or {}).items():
+        ok_c, reason = check_compose_safety(cdir)
+        if not ok_c:
+            failures.append(f"compose '{proj}': {reason}")
+    return {"ok": len(failures) == 0, "failures": failures}
+
+
+def handle_request(req: dict, cfg: dict) -> dict:
+    if not isinstance(req, dict):
+        raise ValueError("Request must be a JSON object")
+    verb = req.get("verb")
+    if verb == "restart":
+        return handle_restart(cfg, req.get("service", ""))
+    if verb == "update":
+        return handle_update(cfg)
+    if verb == "compose":
+        return handle_compose(cfg, req.get("project", ""), req.get("action", ""), req.get("service", ""))
+    if verb == "check":
+        return handle_check(cfg)
+    raise ValueError(f"Unknown verb: {verb}")
+
+
+def main() -> int:
+    raw = sys.stdin.readline(MAX_REQUEST_BYTES + 1)
+    if not raw or len(raw) > MAX_REQUEST_BYTES:
+        sys.stdout.write(json.dumps({"error": "invalid_request_size"}) + "\n")
+        return 0
+    verb = "unknown"
+    try:
+        req = json.loads(raw)
+        if isinstance(req, dict):
+            verb = str(req.get("verb", "unknown"))[:40]
+        cfg = load_config()
+        res = handle_request(req, cfg)
+        sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+        return 0
+    except PermissionError as exc:
+        audit(f"denied:{verb}", False, {"reason": sanitize_line(str(exc), 200)})
+        sys.stdout.write(json.dumps({"error": "policy_denied", "detail": str(exc)}, ensure_ascii=False) + "\n")
+        return 0
+    except ValueError as exc:
+        audit(f"invalid:{verb}", False, {"reason": sanitize_line(str(exc), 200)})
+        sys.stdout.write(json.dumps({"error": "invalid_argument", "detail": str(exc)}, ensure_ascii=False) + "\n")
+        return 0
+    except Exception as exc:
+        audit(f"error:{verb}", False, {"reason": sanitize_line(str(exc), 200)})
+        sys.stdout.write(json.dumps({"error": "broker_failed", "detail": sanitize_line(str(exc), 200)}, ensure_ascii=False) + "\n")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
