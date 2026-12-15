@@ -54,7 +54,7 @@ _STRIP_RE = re.compile(
 )
 REDACT_PATTERNS = [
     (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer [REDACTED]"),
-    (re.compile(r"(?i)\bPVEAPIToken=\S+"), "PVEAPIToken=[REDACTED]"),
+    (re.compile(r"(?i)\b(PVE|PBS)APIToken=\S+"), r"\1APIToken=[REDACTED]"),
     (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|session)(\s*[:=]\s*)\S+"), r"\1\2[REDACTED]"),
     (re.compile(r"(?i)([?&](?:token|key|api_key|secret|password|auth)=)[^&\s]+"), r"\1[REDACTED]"),
     (re.compile(r"(?<![A-Za-z0-9_/.-])[0-9a-fA-F]{32,}(?![A-Za-z0-9])"), "[REDACTED_HEX]"),

@@ -9,7 +9,3 @@ ct_known_hosts
 *.crt
 .env
 env.local
-local.config.psd1
-agent/local.env
-agent/profile.yaml
-agent/mcp-ca.crt

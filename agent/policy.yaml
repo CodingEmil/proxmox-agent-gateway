@@ -1,8 +1,0 @@
-version: 1
-filesystem_policy:
-  include_workdir: false
-  read_only: [/bin, /boot, /etc, /lib, /lib64, /opt, /proc, /sbin, /srv, /usr, /var/lib, /dev/urandom]
-  read_write: [/tmp, /dev/null, /home/node, /home/agent, /workspace]
-landlock:
-  compatibility: hard_requirement
-network_policies: {}

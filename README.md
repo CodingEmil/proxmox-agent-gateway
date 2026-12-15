@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/Host_files-0-087F70" alt="Zero host files">
   <img src="https://img.shields.io/badge/Linux-POSIX_ACLs-087F70" alt="Linux POSIX ACLs">
   <img src="https://img.shields.io/badge/CLI_%2B_broker-Python_stdlib-3776AB" alt="Python standard library CLI and broker">
-  <img src="https://img.shields.io/badge/Offline_tests-12_%2B_11-6555A5" alt="12 broker and 11 CLI tests">
+  <img src="https://img.shields.io/badge/Offline_tests-12_%2B_14_%2B_15-6555A5" alt="12 broker, 14 CLI and 15 server, PBS and add-ct tests">
 </p>
 <p align="center">
   <a href="#why-this-exists">Why this exists</a> ·
@@ -49,32 +49,32 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 
 **Discovery never grants a shell.** The gateway can list every visible VM and LXC over TCP 8006. Only a matching VMID and access tier unlock direct SSH. Across VLANs, allow gateway → target TCP 22. The target needs no route back to fetch installation scripts. On a multihomed gateway, set `MCP_IP` to the source IP the target sees if it differs from the route to Proxmox.
 
-### How `pve-mcp add` enrolls a container
+### How a container is connected
 
 ```mermaid
 sequenceDiagram
     actor Admin as Operator
+    participant PVE as Proxmox host shell
     participant GW as Gateway LXC
-    participant API as Proxmox API
     participant CT as Target LXC
-    Admin->>GW: pve-mcp add 121
-    GW->>API: Discover LXC, IP, privilege flag and mounts
-    API-->>GW: Guest configuration
-    GW->>CT: Check TCP 22
-    GW-->>Admin: Print one-liner with a 15-minute Ed25519 key
-    Admin->>CT: Paste once in the root console
-    CT-->>Admin: Show host key fingerprint
-    GW->>CT: Scan SSH host key
-    GW-->>Admin: Show scanned fingerprint
-    Admin->>GW: Confirm only if both fingerprints match
-    GW->>CT: Push tar over SSH and run enroll-ct.sh --remove-enroll-key
-    CT-->>GW: Return policy and host key
-    GW->>GW: Verify key and atomically replace each file
-    Note over GW: ct_known_hosts and targets.json
+    Admin->>PVE: add-ct.sh, pick a container
+    PVE->>GW: pct exec: check guest, create 15-minute key
+    GW-->>PVE: Public key
+    PVE->>CT: pct exec: install key, read host key fingerprint
+    PVE->>GW: pct exec: start wizard with fingerprint
+    GW->>CT: Verify host key, scan folders and Compose projects (read-only)
+    GW-->>Admin: Suggest rights, projects and folders to lock
+    Admin->>GW: Adjust and confirm
+    GW->>CT: Run enroll-ct.sh, create users, set ACLs, remove key
+    GW->>GW: Save targets.json and ct_known_hosts
     GW->>CT: Test shell and optional broker
 ```
 
-The temporary root key is restricted to the gateway IP, with forwarding and PTY disabled. Its private half stays in a `0700` temporary directory on the gateway. The installer removes the public key on exit, including on errors. If setup stops before the installer runs, remove the `pve-mcp-enroll` line manually or let it expire.
+Without host access, `pve-mcp add` runs the same wizard on the gateway. You paste one line into the target console and compare its fingerprint yourself.
+
+The temporary root key is restricted to the gateway IP, with forwarding and PTY disabled. Its private half stays in a `0700` directory on the gateway. It is removed after setup, on errors and when you abort the wizard. If you paste the line but never confirm the fingerprint, it stays in `authorized_keys` and expires after 15 minutes.
+
+`add-ct.sh` stores nothing on the host and opens no access to it. It runs as root there, so read it first. Replies from the gateway are validated as data and never executed.
 
 ## Live CLI experience
 
@@ -83,21 +83,22 @@ Run `pve-mcp status` on the gateway. This example uses the CLI’s German labels
 ```text
 VMID  NAME         IP             PVE      ZUGANG        SSH  BROKER  SCHUTZ  LETZTER CHECK     LETZTES AUDIT
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-110   web          198.51.100.10  running  unprivileged  ✔    ·       🔒 1    2026-05-04 09:42  2026-05-04 09:40 exec ok
-121   app          198.51.100.20  running  ops           ✔    ✔       🔒 2    2026-05-04 09:42  -
+110   web          198.51.100.10  running  unprivileged  ✓    ·       1       2026-05-04 09:42  2026-05-04 09:40 exec ok
+121   app          198.51.100.20  running  ops           ✓    ✓       2       2026-05-04 09:42  -
 130   media        198.51.100.30  running  -             ·    ·       -       -                 -
 199   proxmox-mcp  192.0.2.157    running  none (self)   ·    ·       0       -                 -
 
-📊 4 LXCs gesamt  •  2 verbunden (1 ops, 1 unprivileged)  •  2 isoliert
+4 LXCs gesamt  •  2 verbunden (1 ops, 1 unprivileged)  •  2 isoliert
 ```
 
 **Zugang** shows the access tier, **Schutz** counts protected paths and **verbunden** counts enrolled targets. SSH and broker results come from the last check. Use `status --json` for automation.
 
 ```bash
-pve-mcp add 121 --ops --compose app=/opt/app --protect /opt/secret  # 1. Enroll
+pve-mcp add                                                         # 1. Connect a container (guided)
 pve-mcp status                                                      # 2. Inspect
 pve-mcp check --all                                                 # 3. Verify targets
 pve-mcp doctor                                                      # 4. Verify gateway trust spine
+pve-mcp pbs-init                                                    # Optional: connect Proxmox Backup Server (read-only)
 pve-mcp freeze --reason "incident"                                  # Emergency kill-switch (pve-mcp unfreeze to restore)
 pve-mcp client-config claude-code                                   # Safe client snippet (never prints bearer)
 pve-mcp token-help                                                  # Least-privilege pveum commands
@@ -120,6 +121,7 @@ python3 -m venv /opt/proxmox-mcp
 install -m 0644 server.py /opt/proxmox-mcp/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
+ln -sf /usr/local/sbin/pve-mcp /usr/bin/pve-mcp   # `pct enter` has no /usr/local/sbin in PATH
 install -m 0644 proxmox-mcp.service /etc/systemd/system/
 install -m 0640 env.example /etc/proxmox-mcp/env
 ```
@@ -157,17 +159,36 @@ systemctl status proxmox-mcp.service
 
 ### 2. Enroll a target LXC
 
-Start with an unprivileged Debian or Ubuntu container running OpenSSH. For push enrollment, allow root **public-key** login in the target and restrict SSH to the gateway IP. The installer leaves the SSH daemon’s root-login policy unchanged.
+Use an unprivileged Debian or Ubuntu container that allows root **public-key** login, which is the default. Run this in the **Proxmox host shell**:
 
 ```bash
-pve-mcp add 110 --protect /opt/secret
-pve-mcp check 110
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-pi-agent/master/add-ct.sh)"
 ```
 
-Choose an existing directory on an ACL-capable filesystem. Review the suggested `mpX` mounts, paste the generated line into the target’s Proxmox web console and confirm with `j` only after comparing both SHA256 fingerprints. The CLI rejects privileged LXCs, the gateway IP and entries marked `none`.
+It finds the gateway, lets you pick a container, installs OpenSSH if needed and starts the wizard:
 
-- Repeat `--protect` for each sensitive path. Use `--ip 198.51.100.10` if discovery fails.
-- Add `--ops` for maintenance, `--compose app=/opt/app` to register a project and `--deny-logs` to disable broker Compose logs.
+```text
+? Welche Ordner soll die KI NICHT lesen dürfen?
+  ↑↓ bewegen  •  Leertaste umschalten  •  a alle  •  Enter weiter  •  q Abbruch
+
+› ■ gesperrt /home/max    Benutzerdaten
+  ■ gesperrt /mnt/photos  eingebundener Speicher
+  ■ gesperrt /opt/vault   enthält Geheimnisse (.env, Schlüssel)
+  □ offen    /opt/web     App-Daten
+```
+
+Mounted storage, home directories and folders with readable secrets are preselected. Folders marked `□ offen` keep their normal Linux permissions. The wizard also asks for the access tier and finds Compose projects. Run it again for the same container to change or unlock something.
+
+| Situation | Command |
+|---|---|
+| Gateway and target on different nodes, or no host access | `pve-mcp add` on the gateway |
+| Several gateways on one host | Append `_ 121 --gateway 199` |
+| No questions about rights and folders | `pve-mcp add 121 --ops --compose app=/opt/app --protect /opt/secret --yes` |
+
+- A folder that overlaps a managed Compose project cannot be locked as a whole. Its `.env`, `*.key` and `*.pem` files are locked individually, up to two levels deep.
+- Bind mounts owned by a host user cannot be locked from inside the container. The wizard warns you. Use host permissions instead.
+- `--ip 198.51.100.10` helps if discovery fails, `--deny-logs` disables broker Compose logs.
+- Privileged LXCs, the gateway itself and entries marked `none` are rejected.
 - If the final check fails, the entry is already saved. Fix connectivity or policy and repeat `pve-mcp check 110`.
 
 <details>
@@ -197,33 +218,13 @@ On the gateway, verify and pin the reported key as `<target-ip> ssh-ed25519 <key
 
 Call `list_nodes()` to verify API access, then `list_enrolled_containers()` to inspect policy. Try `run_in_container(110, "id")` and verify the identity is `ai-ops`.
 
-<details>
-<summary>Optional local NVIDIA OpenShell + Pi sandbox and Windows launcher</summary>
-
-Use a local model endpoint for fully local inference. The PowerShell helpers expect a Linux agent host with an existing `proxmox-agent` sandbox, Pi, Node.js and `~/projekte/proxmox-agent/pi-config/` containing `models.json` and `extensions/auth-case.ts`.
-
-```powershell
-Copy-Item local.config.example.psd1 local.config.psd1
-Copy-Item agent/local.env.example agent/local.env
-Copy-Item agent/profile.example.yaml agent/profile.yaml
-```
-
-Set SSH aliases, keys and verified host pins in [local.config.psd1](local.config.example.psd1). Configure the model, gateway URL and TLS pins in [local.env](agent/local.env.example). Match the gateway host and port in [profile.yaml](agent/profile.example.yaml). Verify the sandbox trusts the gateway CA. The optional [trust helper](agent/trust.sh) expects the verified CA at `agent/mcp-ca.crt`.
-
-```powershell
-.\setup-agent.ps1
-.\proxmox-pi.ps1 "List nodes and report their status."
-```
-
-Setup uploads the agent files and probes TLS before fetching the bearer from the **gateway LXC** over SSH. The [Pi extension](agent/proxmox.ts) reads `PROXMOX_MCP_BEARER` from the OpenShell provider.
-
-</details>
+For Claude Code, Cursor, VS Code and Claude Desktop, `pve-mcp client-config <client>` prints a ready-made configuration.
 
 ## Tools
 
-All **18 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
+All **24 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
 
-### Cluster monitoring · 12
+### Cluster monitoring · 15
 
 | Signature | Result | Access |
 |---|---|---|
@@ -233,12 +234,35 @@ All **18 tools** require an authenticated MCP connection and carry standard MCP 
 | `recent_tasks()` | Up to 30 visible tasks (UPID included only for failed/warning tasks) | `PVEAuditor` |
 | `get_node_health()` | PVE version, kernel, load, RAM, swap, rootfs and cached pending updates (if permitted; `None` under stock `PVEAuditor`) | `PVEAuditor` |
 | `get_host_services()` | Host service states | `PVEAuditor` |
+| `get_host_diagnostics(node)` | Estimated boot time, missing CPU samples over 24 hours, up to six pre-boot RRD averages and up to 128 PCI devices | `PVEAuditor` |
+| `get_host_journal(node, window="pre_boot", max_lines=80)` | Selected kernel, storage and shutdown messages from the hour before estimated boot or the last hour (`recent`), up to 100 lines | Existing `Sys.Syslog` on that node, otherwise unavailable |
 | `get_disk_health()` | Disk health, wear and ZFS pools | `PVEAuditor` |
-| `get_backup_status()` | Jobs, uncovered guests, up to 30 recent backup runs and latest backup age/PBS verification per VMID | `PVEAuditor` |
+| `get_disk_smart(node, disk)` | SMART attributes or text for a physical `devpath` from `get_disk_health()` | `PVEAuditor` |
+| `get_backup_status()` | Jobs, uncovered guests, up to 30 recent backup runs, latest backup age/PBS verification per VMID, `partial`, `errors` and `storages_checked` | `PVEAuditor` |
 | `get_network_status()` | Interfaces and bridges | `PVEAuditor` |
-| `get_guest_details(vmid)` | Filtered configuration, metrics and snapshots | `PVEAuditor` |
+| `get_guest_details(vmid)` | Filtered configuration including numbered devices, mounts, disks and interfaces, metrics and snapshots | `PVEAuditor` |
 | `get_failed_task_log(node, upid, max_lines=100)` | Bounded, redacted tail log for a stopped task with `exitstatus != OK` (marked untrusted) | `PVEAuditor` |
 | `get_guest_metrics(vmid, timeframe="day")` | Server-aggregated RRD trends (`min`/`avg`/`max`/`last`) for `hour`, `day` or `week` | `PVEAuditor` |
+
+#### Investigating a reboot without host changes
+
+Start with `list_nodes()` and `get_host_diagnostics(node)`. The boot estimate uses the node clock and uptime. RRD timestamps are Unix seconds. Missing CPU samples can also indicate a monitoring gap. They cannot distinguish power loss from a lockup. For GPU issues, compare PCI inventory with `devN`, `mpN` and `hostpciN` in `get_guest_details(vmid)`. These fields describe configuration. They cannot confirm host device files or their permissions.
+
+The gateway uses the existing monitoring token for GET requests. Keep its audit-only scope. If the [Proxmox syslog API](https://github.com/proxmox/pve-manager/blob/master/PVE/API2/Nodes.pm) denies access, `get_host_journal` returns `available=false`. There is no SSH or privileged fallback. Where already permitted, the gateway filters the last 500 journal rows by source and applies best-effort redaction. Treat returned logs as sensitive. The time window can miss a previous boot, especially after extended downtime or when the journal is volatile.
+
+If `get_backup_status()` reports `partial=true`, review `errors` and `storages_checked` before assessing coverage. An empty inventory does not rule out backups on inaccessible storage. Cross-check with `get_pbs_backups()` when available.
+
+### Proxmox Backup Server monitoring (optional) · 3
+
+Enabled when configured via `pve-mcp pbs-init` (returns `{"configured": false}` on PVE-only deployments). Structurally GET-only in `server.py` and verified by `pve-mcp doctor` to hold only `*.Audit` privileges (never `Datastore.Read`, `Datastore.Prune` or `Sys.Modify`).
+
+| Signature | Result | Access |
+|---|---|---|
+| `get_pbs_status()` | PBS version, resources, cached pending updates (GET-only), datastores, GC/verify/prune/sync jobs, failed tasks (7d) and disks/ZFS | PBS `Audit` |
+| `get_pbs_backups(vmid=None)` | Server-summarized backup coverage, verification issues and uncovered PVE guests across stores/namespaces, or latest 10 snapshots for one `vmid` | PBS `Audit` |
+| `get_pbs_task_log(upid, max_lines=100)` | Bounded, redacted tail log for a stopped PBS task with `exitstatus != OK` (marked untrusted) | PBS `Audit` |
+
+To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.d/pbs.conf /etc/proxmox-mcp/pbs_token /etc/proxmox-mcp/pbs.pem`, remove `PBS_*` from `/etc/proxmox-mcp/env`, then run `systemctl daemon-reload && systemctl restart proxmox-mcp.service`.
 
 ### Enrollment overview · 1
 
@@ -302,16 +326,18 @@ Fresh enrollments default to `snapshot_before_change: false`. Enable it per VMID
 Run from the checkout on Linux or WSL. The standalone CLI check also works without a live cluster.
 
 ```bash
-python3 tests/selfcheck.py          # 12 broker checks + 11 CLI checks + UPID check
-pve-mcp --selftest                  # Installed CLI only (11 checks)
-python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (18 tools, 3 prompts, 2 resources)
+python3 tests/selfcheck.py          # 12 broker, 14 CLI, 14 server and 1 add-ct checks
+pve-mcp --selftest                  # Installed CLI only (14 checks)
+python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (24 tools, 3 prompts, 2 resources)
 ```
 
 | Suite | Coverage |
 |---|---|
 | **Broker · 12** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff` |
-| **CLI · 11** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak) & `token-help` |
-| **Live** | Missing bearer rejection, MCP initialization, exact 18-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
+| **CLI · 14** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup and wizard suggestions |
+| **Server · 14** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial |
+| **add-ct · 1** | Forged gateway replies never reach another container, temporary key is always removed (Linux only) |
+| **Live** | Missing bearer rejection, MCP initialization, exact 24-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
 
 Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses loopback port 8443, expects at least one visible guest and assumes VMID `999999` is unenrolled.
 
@@ -322,5 +348,9 @@ Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses lo
 | [server.py](server.py) · [service](proxmox-mcp.service) · [filter](proxmox-mcp-filter) | HTTPS gateway, systemd credentials and nftables |
 | [pve-mcp](pve-mcp) · [enroll-ct.sh](enroll-ct.sh) · [ct-ops-broker](ct-ops-broker) | Gateway CLI, target installer and privileged maintenance |
 | [env.example](env.example) · [targets.example.json](targets.example.json) | Gateway configuration and per-VMID policy |
-| [agent/](agent/) · [setup-agent.ps1](setup-agent.ps1) · [proxmox-pi.ps1](proxmox-pi.ps1) | Optional OpenShell and Pi integration |
+| [add-ct.sh](add-ct.sh) | One-command onboarding from the Proxmox host shell |
 | [tests/selfcheck.py](tests/selfcheck.py) | Offline and live verification |
+
+## License
+
+[MIT](LICENSE)

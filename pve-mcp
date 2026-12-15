@@ -2,12 +2,14 @@
 """pve-mcp: admin CLI on the MCP gateway LXC to enroll/check/remove target LXCs host-free.
 
   pve-mcp status [--json]
+  pve-mcp add                      (Assistent: Container wählen, Ordner und Rechte festlegen)
   pve-mcp add <vmid> [--ops] [--protect /path ...] [--compose proj=/dir ...] [--deny-logs] [--ip IP] [--yes]
   pve-mcp check [<vmid> | --all]
   pve-mcp remove <vmid> [--keep-users]
   pve-mcp freeze [--reason "..."]
   pve-mcp unfreeze
   pve-mcp doctor [--json]
+  pve-mcp pbs-init
   pve-mcp client-config <claude-code|cursor|vscode|desktop>
   pve-mcp token-help
   pve-mcp --selftest
@@ -18,6 +20,7 @@ import argparse
 import base64
 import contextlib
 import datetime
+import getpass
 import hashlib
 import http.client
 import io
@@ -26,6 +29,7 @@ import json
 import os
 import re
 import shlex
+import select
 import shutil
 import socket
 import ssl
@@ -33,17 +37,21 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unicodedata
 from pathlib import Path
 
 try:
     import fcntl
+    import termios
+    import tty
 except ImportError:  # Windows: only --selftest is meant to run there
     fcntl = None
 
 CONFIG_DIR = Path("/etc/proxmox-mcp")
 STATE_DIR = Path("/var/lib/proxmox-mcp")
 OPT_DIR = Path("/opt/proxmox-mcp")
+RUN_DIR = Path("/run/pve-mcp")
 
 
 def _load_env_file(path: Path) -> None:
@@ -65,15 +73,27 @@ def _load_env_file(path: Path) -> None:
 _load_env_file(CONFIG_DIR / "env")
 
 PVE_HOST = os.environ.get("PVE_HOST", "192.0.2.10")
-PVE_PORT = int(os.environ.get("PVE_PORT", "8006"))
+PVE_PORT = int((os.environ.get("PVE_PORT") or "8006").strip() or "8006")
 PVE_TOKEN_ID = os.environ.get("PVE_TOKEN_ID", "ai-agent@pve!monitoring")
 PVE_SERVER_HOSTNAME = os.environ.get("PVE_SERVER_HOSTNAME", "pve.example.lan")
+PBS_HOST = os.environ.get("PBS_HOST", "").strip()
+PBS_PORT = int((os.environ.get("PBS_PORT") or "8007").strip() or "8007")
+PBS_TOKEN_ID = os.environ.get("PBS_TOKEN_ID", "ai-audit@pbs!monitoring").strip()
+PBS_SERVER_HOSTNAME = os.environ.get("PBS_SERVER_HOSTNAME", "").strip()
+PBS_DROPIN = Path("/etc/systemd/system/proxmox-mcp.service.d/pbs.conf")
+PBS_DROPIN_CONTENT = "[Service]\nLoadCredential=pbs_token:/etc/proxmox-mcp/pbs_token\n"
 DEFAULT_MCP_IP = os.environ.get("MCP_HOST_IP", "192.0.2.157")
 ENROLL_COMMENT = "pve-mcp-enroll"
 BOOTSTRAP_TTL_MIN = 15
 
 HOST_KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]+={0,3}$")
+FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
+# Same limits as enroll-ct.sh: absolute, no control characters, quotes or backslashes
+SAFE_PATH_RE = re.compile(r'^/[^\x00-\x1f\x7f-\x9f"\\]+$')
 COMPOSE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}=/[^\s]*$")
+PBS_TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+![A-Za-z0-9._-]+$")
+PBS_SNI_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 COLS = ("VMID", "NAME", "IP", "PVE", "ZUGANG", "SSH", "BROKER", "SCHUTZ", "LETZTER CHECK", "LETZTES AUDIT")
 
 
@@ -86,7 +106,6 @@ class CliError(Exception):
 ANSI = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "cyan": "36"}
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 COLOR = False  # set in main() from use_color(); pure functions take an explicit color flag
-RULE = "─" * 60
 
 
 def use_color(stream=None) -> bool:
@@ -104,7 +123,7 @@ def cells(text: str) -> int:
     """Terminal cell width (wide emoji = 2, VS16 widens the previous symbol), ANSI ignored."""
     n, last = 0, 0
     for ch in ANSI_RE.sub("", text):
-        if ch == "️":
+        if ch == "\ufe0f":
             n, last = n + (1 if last == 1 else 0), 2
         elif unicodedata.combining(ch) or ch == "‍":
             last = 0
@@ -123,30 +142,115 @@ def box(lines: list[str], *styles: str, on: bool | None = None) -> str:
 
 
 def ok(msg: str) -> None:
-    print(f"{paint('✔', 'green', 'bold')} {msg}")
+    print(f"{paint('✓', 'green', 'bold')} {msg}")
 
 
 def warn(msg: str) -> None:
-    print(f"{paint('⚠', 'yellow', 'bold')} {paint(msg, 'yellow')}")
+    print(f"{paint('!', 'yellow', 'bold')} {paint(msg, 'yellow')}")
 
 
 def info(msg: str) -> None:
-    print(f"{paint('➜', 'cyan')} {msg}")
+    print(f"{paint('→', 'cyan')} {msg}")
 
 
 def step(i: int, n: int, msg: str) -> None:
-    print(f"\n{paint('➜', 'cyan', 'bold')} {paint(f'[{i}/{n}]', 'cyan', 'bold')} {paint(msg, 'bold')}")
+    print(f"\n{paint('→', 'cyan', 'bold')} {paint(f'[{i}/{n}]', 'cyan', 'bold')} {paint(msg, 'bold')}")
 
 
 def banner() -> None:
     if sys.stdout.isatty():
-        print(box(["🛡️  " + paint("Proxmox MCP Gateway", "bold") + "  •  Container-Verwaltung"], "cyan", "bold"))
+        print(box(["" + paint("Proxmox MCP Gateway", "bold") + "  •  Container-Verwaltung"], "cyan", "bold"))
 
 
-def bootstrap_block(oneliner: str, color: bool = False) -> str:
+def bootstrap_block(oneliner: str, target: str, color: bool = False) -> str:
     """Copy-friendly: command alone on its own line at column 0, no side borders, no ANSI on that line."""
-    head = f"── 📋 Im Ziel-CT (Proxmox-Konsole) einfügen (gültig {BOOTSTRAP_TTL_MIN} min) ──"
-    return "\n".join([paint(head, "yellow", "bold", on=color), oneliner, paint(RULE, "yellow", on=color)])
+    width = shutil.get_terminal_size().columns
+    head = f"── In {target} einfügen (gültig {BOOTSTRAP_TTL_MIN} min) "
+    return "\n".join([paint(head.ljust(width, "─"), "yellow", "bold", on=color), oneliner,
+                      paint("─" * width, "yellow", on=color)])
+
+
+# ==================== Interactive menus (arrow keys on a TTY) ====================
+
+def clip(text: str, width: int) -> str:
+    if cells(text) <= width:
+        return text
+    while text and cells(text) > width - 1:
+        text = text[:-1]
+    return text + "…"
+
+
+def menu_lines(title: str, items: list[tuple[str, str]], cur: int, chosen: set[int],
+               marks: tuple[str, str] | None, width: int, height: int, color: bool) -> list[str]:
+    """items = [(label, detail)]. marks=None: pick one, marks=(on, off): checkboxes."""
+    rows = max(3, height - 7)
+    top = min(max(0, cur - rows + 1), max(0, len(items) - rows))
+    label_w = min(max(cells(label) for label, _ in items), max(10, width - 30))
+    keys = "↑↓ bewegen  •  " + ("Leertaste umschalten  •  a alle  •  " if marks else "") + "Enter weiter  •  q Abbruch"
+    out = [f"{paint('?', 'yellow', 'bold', on=color)} {paint(clip(title, width - 3), 'bold', on=color)}",
+           "  " + paint(clip(keys, width - 3), "dim", on=color), ""]
+    for i in range(top, min(top + rows, len(items))):
+        label = clip(items[i][0], label_w)
+        mark = f"{marks[0] if i in chosen else marks[1]} " if marks else ""
+        pad = " " * (label_w - cells(label))
+        detail = clip(items[i][1], max(1, width - 8 - label_w - cells(mark)))
+        here = i == cur
+        out.append(f"{paint('›', 'cyan', 'bold', on=color) if here else ' '} {mark}"
+                   f"{paint(label, *(('cyan', 'bold') if here else ()), on=color)}{pad}  {paint(detail, 'dim', on=color)}".rstrip())
+    if len(items) > rows:
+        out.append(paint(f"  {cur + 1} von {len(items)}", "dim", on=color))
+    return out
+
+
+def menu_key(key: str, cur: int, chosen: set[int], n: int, multi: bool) -> tuple[int, set[int]]:
+    if key in ("up", "k"):
+        return (cur - 1) % n, chosen
+    if key in ("down", "j"):
+        return (cur + 1) % n, chosen
+    if multi and key == " ":
+        return cur, chosen ^ {cur}
+    if multi and key == "a":
+        return cur, set() if len(chosen) == n else set(range(n))
+    return cur, chosen
+
+
+def read_key(fd: int) -> str:
+    ch = os.read(fd, 1)
+    if ch in (b"", b"q", b"\x03", b"\x04"):
+        raise KeyboardInterrupt
+    if ch in (b"\r", b"\n"):
+        return "enter"
+    if ch == b"\x1b":
+        seq = b""
+        while len(seq) < 2 and select.select([fd], [], [], 0.1)[0]:
+            seq += os.read(fd, 1)
+        return {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down"}.get(seq, "")
+    return ch.decode("ascii", "replace")
+
+
+def menu(title: str, items: list[tuple[str, str]], chosen=frozenset(),
+         marks: tuple[str, str] | None = None, start: int = 0):
+    """Returns the picked index, or with marks the set of checked indices."""
+    fd, cur, chosen, drawn = sys.stdin.fileno(), start, set(chosen), 0
+    saved = termios.tcgetattr(fd)
+    print()
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write("\033[?25l")
+        while True:
+            size = shutil.get_terminal_size()
+            lines = menu_lines(title, items, cur, chosen, marks, size.columns, size.lines, COLOR)
+            sys.stdout.write((f"\033[{drawn}A" if drawn else "") + "\r\033[J" + "\n".join(lines) + "\n")
+            sys.stdout.flush()
+            drawn = len(lines)
+            key = read_key(fd)
+            if key == "enter":
+                return chosen if marks else cur
+            cur, chosen = menu_key(key, cur, chosen, len(items), bool(marks))
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        sys.stdout.write((f"\033[{drawn + 1}A" if drawn else "") + "\r\033[J\033[?25h")
+        sys.stdout.flush()
 
 
 # ==================== Files: atomic writes under flock ====================
@@ -274,6 +378,117 @@ def pve_get(path: str):
         conn.close()
 
 
+def pbs_get(path: str, *, host: str | None = None, port: int | None = None,
+            token_id: str | None = None, server_hostname: str | None = None,
+            token: str | None = None, pem_path: Path | None = None):
+    """GET-only PBS API helper for pve-mcp doctor and pbs-init."""
+    h = PBS_HOST if host is None else host
+    p = PBS_PORT if port is None else port
+    tid = PBS_TOKEN_ID if token_id is None else token_id
+    sni = (PBS_SERVER_HOSTNAME if server_hostname is None else server_hostname) or h
+    tok = (CONFIG_DIR / "pbs_token").read_text(encoding="utf-8").strip() if token is None else token.strip()
+    pem = (CONFIG_DIR / "pbs.pem") if pem_path is None else pem_path
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_verify_locations(cafile=str(pem))
+    tls.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    conn = http.client.HTTPConnection(h, p, timeout=10)
+    try:
+        conn.connect()
+        conn.sock = tls.wrap_socket(conn.sock, server_hostname=sni)
+        conn.request("GET", "/api2/json/" + path, headers={"Authorization": f"PBSAPIToken={tid}:{tok}"})
+        resp = conn.getresponse()
+        raw = resp.read(4_000_000)
+        if resp.status != 200:
+            raise CliError(f"PBS-API HTTP {resp.status} für {path}")
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or "data" not in payload:
+            raise CliError(f"PBS-API ungültige Antwort für {path}")
+        return payload["data"]
+    finally:
+        conn.close()
+
+
+def non_audit_privs(perms) -> list[str]:
+    """Return sorted list of 'path:priv' entries for every granted privilege not ending with '.Audit'.
+
+    Fail-closed: raises ValueError if perms is not a non-empty dict or contains no Audit privileges.
+    Note: In both PVE and PBS /access/permissions responses, the dict value is the *propagate* flag
+    (0/1 or False/True). Key presence itself means the privilege is granted.
+    """
+    if not isinstance(perms, dict) or not perms:
+        raise ValueError("Unerwartete oder leere Permissions-Antwort (fail-closed)")
+    bad: set[str] = set()
+    audit_count = 0
+    for path, priv_map in perms.items():
+        if not isinstance(priv_map, dict):
+            raise ValueError(f"Unerwartetes Permissions-Format unter Pfad '{path}' (fail-closed)")
+        for priv in priv_map:
+            if str(priv).endswith(".Audit"):
+                audit_count += 1
+            else:
+                bad.add(f"{path}:{priv}")
+    if not bad and audit_count == 0:
+        raise ValueError("Keine Audit-Rechte in Permissions-Antwort gefunden (fail-closed)")
+    return sorted(bad)
+
+
+def upsert_env(path: Path, updates: dict[str, str]) -> None:
+    """Atomically upsert KEY=VALUE entries in an env file while keeping comments and other keys."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    seen: set[str] = set()
+    out: list[str] = []
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k in updates:
+                if k not in seen:
+                    out.append(f"{k}={updates[k]}")
+                    seen.add(k)
+                continue
+        out.append(line)
+    for k, v in updates.items():
+        if k not in seen:
+            out.append(f"{k}={v}")
+    atomic_write(path, "".join(l + "\n" for l in out), default_mode=0o640)
+
+
+def pbs_config_state(config_dir: Path | None = None, dropin: Path | None = None,
+                     env: dict[str, str] | None = None) -> tuple[str, list[str]]:
+    """Inspect PBS configuration completeness: ('none'|'partial'|'complete', issues)."""
+    cfg = CONFIG_DIR if config_dir is None else config_dir
+    dp = PBS_DROPIN if dropin is None else dropin
+    e = os.environ if env is None else env
+    host = str(e.get("PBS_HOST", "")).strip()
+    tid = str(e.get("PBS_TOKEN_ID", "")).strip()
+    has_pem = (cfg / "pbs.pem").is_file()
+    has_tok = (cfg / "pbs_token").is_file()
+    has_dropin = dp.is_file()
+    if not any((host, has_pem, has_tok, has_dropin)):
+        return "none", []
+    issues: list[str] = []
+    if not host:
+        issues.append("PBS_HOST fehlt in env")
+    else:
+        try:
+            addr = ipaddress.IPv4Address(host)
+            if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved:
+                issues.append(f"PBS_HOST ({host}) im gesperrten IPv4-Bereich")
+        except ValueError:
+            issues.append(f"PBS_HOST ({host}) ist keine literale IPv4-Adresse")
+    if not tid or not PBS_TOKEN_ID_RE.fullmatch(tid):
+        issues.append("PBS_TOKEN_ID fehlt oder ungültig")
+    elif tid.lower().startswith("root@pam!"):
+        issues.append("PBS_TOKEN_ID darf nicht root@pam! sein")
+    if not has_pem:
+        issues.append("pbs.pem fehlt")
+    if not has_tok:
+        issues.append("pbs_token fehlt")
+    if not has_dropin:
+        issues.append(f"systemd Drop-in fehlt ({dp})")
+    return ("complete" if not issues else "partial"), issues
+
+
 def lxc_ipv4(node: str, vmid: int) -> str | None:
     try:
         for iface in pve_get(f"nodes/{node}/lxc/{vmid}/interfaces") or []:
@@ -315,10 +530,12 @@ def mcp_ip() -> str:
 
 def cluster_blocked_ips() -> frozenset[str]:
     ips: set[str] = set()
-    try:
-        ips.add(str(ipaddress.IPv4Address(PVE_HOST)))
-    except ValueError:
-        pass
+    for raw_host in (PVE_HOST, PBS_HOST):
+        if raw_host:
+            try:
+                ips.add(str(ipaddress.IPv4Address(raw_host)))
+            except ValueError:
+                pass
     try:
         for row in pve_get("cluster/status") or []:
             if row.get("type") == "node" and row.get("ip"):
@@ -375,8 +592,8 @@ def refuse_reason(vmid: int, ip: str | None, config: dict, targets: dict, own_ip
             return f"CT {vmid} hat keine gültige IPv4-Adresse ({ip})."
         if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved:
             return f"CT {vmid}: IP {ip} liegt in einem gesperrten Bereich (Anti-SSRF)."
-        if str(addr) in blocked or str(addr) == PVE_HOST:
-            return f"CT {vmid}: IP {ip} gehört zu einem Proxmox-Host/Cluster-Node (Anti-SSRF)."
+        if str(addr) in blocked or str(addr) == PVE_HOST or (PBS_HOST and str(addr) == PBS_HOST):
+            return f"CT {vmid}: IP {ip} gehört zu einem Proxmox-/PBS-Host oder Cluster-Node (Anti-SSRF)."
     if entry.get("access") == "none":
         return f"CT {vmid} ist in targets.json mit access=none gesperrt (z. B. Gateway selbst)."
     if str(config.get("unprivileged", "0")) != "1":
@@ -386,9 +603,9 @@ def refuse_reason(vmid: int, ip: str | None, config: dict, targets: dict, own_ip
 
 # ==================== SSH helpers ====================
 
-def tcp22(ip: str, timeout: float = 4.0) -> str:
+def tcp22(ip: str, timeout: float = 4.0, port: int = 22) -> str:
     try:
-        with socket.create_connection((ip, 22), timeout=timeout):
+        with socket.create_connection((ip, port), timeout=timeout):
             return "ok"
     except ConnectionRefusedError:
         return "refused"
@@ -430,7 +647,8 @@ def bootstrap_oneliner(pubkey: str, own_ip: str, now: datetime.datetime | None =
     # expiry-time is rendered via the CT's own `date` (local TZ); a 'Z' suffix needs OpenSSH >= 9.1
     opts = (f'from=\\"{own_ip}\\",expiry-time=\\"$(date -d @{epoch} +%Y%m%d%H%M)\\",'
             "no-pty,no-agent-forwarding,no-port-forwarding,no-X11-forwarding")
-    return (f'install -d -m700 /root/.ssh && echo "{opts} {pubkey}" >> /root/.ssh/authorized_keys'
+    # Leading newline: never glue the key onto an existing last line that lacks one
+    return (f'install -d -m700 /root/.ssh && printf "\\n%s\\n" "{opts} {pubkey}" >> /root/.ssh/authorized_keys'
             " && ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub")
 
 
@@ -442,52 +660,216 @@ def ask(prompt: str, default_yes: bool = False) -> bool:
     return ans in ("j", "ja", "y", "yes") or (default_yes and ans == "")
 
 
-def push_and_run(ip: str, enroll_args: list[str], with_broker: bool) -> tuple[str, str]:
-    """Bootstrap flow: throwaway key -> one-liner -> confirmed host key -> push enroll-ct.sh and run it."""
-    own_ip = mcp_ip()
-    tmp = Path(tempfile.mkdtemp(prefix="pve-mcp-"))
-    try:
-        os.chmod(tmp, 0o700)
-        key = tmp / "enroll_key"
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", ENROLL_COMMENT, "-f", str(key)],
-                       check=True)
-        pub = " ".join((tmp / "enroll_key.pub").read_text().split()[:3])
-        info(f"Einmal-Schlüssel erzeugt – im Ziel-CT als root (Proxmox-Konsole / pct enter) ausführen:\n")
-        print(bootstrap_block(bootstrap_oneliner(pub, own_ip), COLOR))
-        print(paint("Die letzte Zeile der Ausgabe zeigt den Hostkey-Fingerprint (SHA256:...).", "dim"))
-        input(f"\n{paint('⏎', 'cyan', 'bold')} Danach Enter drücken ... ")
+def new_enroll_key(folder: Path) -> str:
+    """Create the throwaway root key in folder and return its public half."""
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", ENROLL_COMMENT, "-f", str(folder / "enroll_key")],
+                   check=True)
+    return " ".join((folder / "enroll_key.pub").read_text().split()[:3])
 
-        host_key = keyscan(ip)
-        print("\n" + box([f"🔑 Hostkey-Fingerprint von {ip}:",
-                          "   " + paint(fingerprint(host_key), "bold"),
-                          paint("   Muss mit der letzten Zeile der Ausgabe im CT übereinstimmen.", "dim")], "yellow"))
-        if not ask(f"{paint('?', 'yellow', 'bold')} Stimmt der Fingerprint überein? [j/N] "):
-            raise CliError("Abgebrochen: Hostkey nicht bestätigt (kein TOFU).")
-        ok("Hostkey bestätigt – übertrage enroll-ct.sh ...")
+
+def enroll_dir(vmid: int) -> Path:
+    return RUN_DIR / f"enroll-{vmid}"
+
+
+@contextlib.contextmanager
+def root_session(ip: str, vmid: int, name: str, trusted_fp: str | None = None):
+    """Yield (remote, host_key): temporary root SSH into the target CT via a 15-minute throwaway key.
+
+    trusted_fp: add-ct.sh on the Proxmox host already installed the key made by `add --prepare`
+    and read the host key fingerprint through `pct exec`, so nobody has to paste or compare.
+    """
+    tmp = enroll_dir(vmid) if trusted_fp else Path(tempfile.mkdtemp(prefix="pve-mcp-"))
+    try:
+        if trusted_fp:
+            if not (tmp / "enroll_key").is_file():
+                raise CliError(f"Kein vorbereiteter Einmal-Schlüssel für CT {vmid} – add-ct.sh erneut starten")
+            host_key = keyscan(ip)
+            if fingerprint(host_key) != trusted_fp:
+                raise CliError(f"Hostkey von {ip} passt nicht zu CT {vmid} – Abbruch (falsche IP oder Angriff im Netz).")
+            ok("Verbindung über den Proxmox-Host vorbereitet, Hostkey geprüft")
+        else:
+            pub = new_enroll_key(tmp)
+            target = f"CT {vmid} ({name})"
+            info(f"Öffne die Konsole von {paint(target, 'bold')} in einem zweiten Fenster und füge dort als root ein:\n")
+            print(bootstrap_block(bootstrap_oneliner(pub, mcp_ip()), target, COLOR))
+            print(paint("Die letzte Zeile der Ausgabe dort zeigt den Hostkey-Fingerprint (SHA256:...).", "dim"))
+            input(f"\n{paint('↵', 'cyan', 'bold')} Danach Enter drücken ... ")
+            host_key = keyscan(ip)
+            print("\n" + box([f"Hostkey-Fingerprint von {target}, {ip}:",
+                              "   " + paint(fingerprint(host_key), "bold"),
+                              paint(f"   Muss mit der letzten Zeile der Ausgabe in CT {vmid} übereinstimmen.", "dim")], "yellow"))
+            if not ask(f"{paint('?', 'yellow', 'bold')} Stimmt der Fingerprint überein? [j/N] "):
+                raise CliError("Abgebrochen: Hostkey nicht bestätigt (kein TOFU). Der Einmal-Schlüssel verfällt von selbst.")
         kh = tmp / "known_hosts"
         kh.write_text(f"{ip} {host_key}\n")
 
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w") as tar:
-            for name in ["enroll-ct.sh"] + (["ct-ops-broker"] if with_broker else []):
-                src = OPT_DIR / name
-                ti = tar.gettarinfo(str(src), arcname=name)
-                ti.mode, ti.uid, ti.gid, ti.uname, ti.gname = 0o755, 0, 0, "root", "root"
-                with src.open("rb") as fh:
-                    tar.addfile(ti, fh)
-        remote = ('d=$(mktemp -d) && tar -xf - -C "$d" && "$d"/enroll-ct.sh '
-                  + " ".join(shlex.quote(a) for a in enroll_args)
-                  + '; rc=$?; rm -rf "$d"; exit $rc')
-        proc = subprocess.run(ssh_args(key, "root", ip, kh) + [remote], input=buf.getvalue(),
-                              capture_output=True, timeout=1200)
-        out = proc.stdout.decode("utf-8", errors="replace")
-        sys.stdout.write("".join(l for l in out.splitlines(True) if not l.startswith("ENROLL_JSON:")))
-        sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
-        if proc.returncode != 0:
-            raise CliError(f"enroll-ct.sh im CT fehlgeschlagen (rc={proc.returncode})")
-        return out, host_key
+        def remote(cmd: str, data: bytes = b"", timeout: int = 60, show=None) -> tuple[int, str]:
+            """Run cmd as root in the CT. stderr is merged, show(line) sees each line live."""
+            proc = subprocess.Popen(ssh_args(tmp / "enroll_key", "root", ip, kh) + [cmd],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            timer = threading.Timer(timeout, proc.kill)
+            timer.start()
+            lines = []
+            try:
+                with contextlib.suppress(BrokenPipeError):  # ssh failed early: rc and output tell why
+                    proc.stdin.write(data)
+                with contextlib.suppress(BrokenPipeError):
+                    proc.stdin.close()
+                for raw in proc.stdout:
+                    line = printable(raw.decode("utf-8", errors="replace"))
+                    lines.append(line)
+                    if show:
+                        show(line)
+                return proc.wait(), "\n".join(lines)
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+        try:
+            yield remote, host_key
+        except BaseException:
+            # enroll-ct.sh removes the key itself, this covers an abort before it runs
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                remote(f"sed -i '/{ENROLL_COMMENT}/d' /root/.ssh/authorized_keys", timeout=15)
+            raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def printable(text: str) -> str:
+    """Output of a target CT must not control the admin's terminal. Keeps tabs (scan format)."""
+    return re.sub(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]", "", ANSI_RE.sub("", text))
+
+
+def run_enroll_script(remote, enroll_args: list[str], with_broker: bool) -> str:
+    """Push enroll-ct.sh (and the broker) over SSH and run it. Shows only results, on failure the tail."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name in ["enroll-ct.sh"] + (["ct-ops-broker"] if with_broker else []):
+            src = OPT_DIR / name
+            ti = tar.gettarinfo(str(src), arcname=name)
+            ti.mode, ti.uid, ti.gid, ti.uname, ti.gname = 0o755, 0, 0, "root", "root"
+            with src.open("rb") as fh:
+                tar.addfile(ti, fh)
+    cmd = ('d=$(mktemp -d) && tar -xf - -C "$d" && "$d"/enroll-ct.sh '
+           + " ".join(shlex.quote(a) for a in enroll_args)
+           + '; rc=$?; rm -rf "$d"; exit $rc')
+
+    def show(line: str) -> None:
+        s = line.strip()
+        if s.startswith("✓"):
+            print(f"  {paint('✓', 'green')} {s[1:].strip()}", flush=True)
+        elif s.startswith("!"):
+            print(f"  {paint(s, 'yellow')}", flush=True)
+
+    rc, out = remote(cmd, buf.getvalue(), 1200, show)
+    if rc != 0:
+        tail = "\n".join("   " + line for line in out.splitlines()[-15:] if not line.startswith("ENROLL_JSON:"))
+        raise CliError(f"enroll-ct.sh im CT fehlgeschlagen (rc={rc}):\n{tail}")
+    return out
+
+
+# ==================== Container scan: suggestions for folders and Compose projects ====================
+
+# Read-only. Prints "D<TAB>uid<TAB>mode<TAB>secret<TAB>path" and "C<TAB>usable<TAB>path".
+SCAN_SH = r"""
+for d in /home/* /opt/* /srv/* /mnt/* /media/* /var/www/* /var/lib/* /* "$@"; do
+  [ -d "$d" ] && [ "$(readlink -f "$d")" = "$d" ] || continue
+  case "$d" in
+    /bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/libx32|/lost+found|/media|/mnt|/opt|/proc|/run|/sbin|/srv|/sys|/tmp|/usr|/var) continue ;;
+    /home/ai-ops|/home/ai-broker|/opt/containerd) continue ;;
+  esac
+  hit=$(timeout 5 find "$d" -xdev -maxdepth 3 -type f -perm -004 ! -name '*.example' \( -name .env -o -name '.env.*' \
+    -o -name '*.key' -o -name '*.pem' -o -name 'id_rsa' -o -name 'id_ed25519' -o -name '*.kdbx' \) -print -quit 2>/dev/null)
+  case "$d" in /var/lib/*) [ -n "$hit" ] || continue ;; esac  # system folders only if they hold readable secrets
+  printf 'D\t%s\t%s\t%s\n' "$(stat --printf '%u\t%a' "$d")" "${hit:+1}" "$d"
+done
+command -v docker >/dev/null 2>&1 || exit 0
+for r in /opt /srv /home /root /docker /data /mnt; do
+  [ -d "$r" ] && timeout 10 find "$r" -xdev -maxdepth 3 -type f \( -name compose.yaml -o -name compose.yml \
+    -o -name docker-compose.yaml -o -name docker-compose.yml \) -print 2>/dev/null
+done | while IFS= read -r f; do dirname "$f"; done | sort -u | while IFS= read -r d; do
+  # Same conditions the broker checks later: root-owned, readable for ai-ops, writable only for root
+  usable=1
+  [ "$(stat -c %u "$d")" = 0 ] || usable=
+  p=$d
+  while [ "$p" != / ]; do [ -n "$(find "$p" -maxdepth 0 -perm -005)" ] || usable=; p=$(dirname "$p"); done
+  [ -z "$(timeout 10 find "$d" -xdev \( -type d ! -perm -005 -o ! -type l -perm -002 \) -print -quit 2>/dev/null)" ] || usable=
+  printf 'C\t%s\t%s\n' "$usable" "$d"
+done
+exit 0
+"""
+
+
+def parse_scan(out: str) -> tuple[dict[str, dict], dict[str, bool]]:
+    folders, compose = {}, {}
+    for line in out.splitlines():
+        f = line.split("\t")
+        if not SAFE_PATH_RE.fullmatch(f[-1]):
+            continue
+        if f[0] == "D" and len(f) == 5 and f[1].isdigit() and re.fullmatch(r"[0-7]{1,4}", f[2]):
+            folders[f[4]] = {"uid": int(f[1]), "open": bool(int(f[2], 8) & 5), "secret": f[3] == "1"}
+        elif f[0] == "C" and len(f) == 3:
+            compose[f[2]] = f[1] == "1"
+    return folders, compose
+
+
+def scan_ct(remote, paths: list[str]) -> tuple[dict[str, dict], dict[str, bool]]:
+    rc, out = remote("sh -s -- " + " ".join(shlex.quote(p) for p in paths), SCAN_SH.encode(), 180)
+    if rc == 255:
+        raise CliError("Root-Zugang zum CT abgelehnt. Wurde der Befehl eingefügt und ist er noch keine "
+                       f"{BOOTSTRAP_TTL_MIN} min alt? Erlaubt sshd Root-Login per Schlüssel (PermitRootLogin)?")
+    if rc != 0:
+        raise CliError(f"Container-Scan fehlgeschlagen (rc={rc})")
+    return parse_scan(out)
+
+
+def overlaps(a: str, b: str) -> bool:
+    return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
+
+
+def folder_choices(folders: dict[str, dict], mounts: list[str], old: list[str],
+                   compose: list[str]) -> tuple[list[tuple[str, str]], set[int], list[str]]:
+    """Returns (menu items, preselected = suggested locks, warnings)."""
+    items, locked, warnings = [], set(), []
+    for path in dict.fromkeys(mounts + old):
+        if path not in folders:
+            warnings.append(f"{path} nicht gefunden (fehlt im CT oder ist ein Symlink) – wird nicht gesperrt")
+    for path in sorted(folders):
+        f = folders[path]
+        if any(overlaps(path, c) for c in compose):
+            if path in mounts or path in old or f["secret"]:
+                warnings.append(f"{path} bleibt offen: gehört zu einem Compose-Projekt"
+                                " (.env, *.key und *.pem darin werden einzeln gesperrt)")
+            continue
+        if f["uid"] == 65534:  # owner not mapped into the unprivileged CT: setfacl is impossible
+            if f["open"]:
+                warnings.append(f"{path} ist im CT nicht sperrbar (Besitzer liegt auf dem Host) und bleibt lesbar")
+            continue
+        why = ("bisher gesperrt" if path in old else "eingebundener Speicher" if path in mounts
+               else "enthält Geheimnisse (.env, Schlüssel)" if f["secret"]
+               else "Benutzerdaten" if path == "/root" or path.startswith("/home/") else "")
+        if why:
+            locked.add(len(items))
+        # still worth an ACL: it survives a later chmod
+        items.append((path, (why or "App-Daten") + ("" if f["open"] else ", schon durch Linux-Rechte geschützt")))
+    return items, locked, warnings
+
+
+def compose_names(dirs: list[str], old: dict[str, str]) -> dict[str, str]:
+    """Project name -> folder. Keeps registered names, otherwise derives unique ones from the folder."""
+    names = {n: d for n, d in old.items() if d in dirs}
+    for d in dirs:
+        if d in names.values():
+            continue
+        base = re.sub(r"[^A-Za-z0-9_.-]", "-", d.rsplit("/", 1)[-1]).lstrip("_.-")[:56] or "app"
+        name, i = base, 2
+        while name in names:
+            name, i = f"{base}-{i}", i + 1
+        names[name] = d
+    return names
 
 
 def parse_enroll_json(output: str) -> dict:
@@ -511,92 +893,196 @@ def firewall_help(state: str, own_ip: str, ip: str) -> str:
             f"   {own_ip} -> {ip} TCP 22")
 
 
-def cmd_add(a) -> int:
-    vmid = a.vmid
-    step(1, 5, f"CT {vmid} in Proxmox prüfen")
-    targets = load_targets()
-    own_ip = mcp_ip()
+def pick_vmid(targets: dict) -> int:
+    cts = targets["containers"]
+    guests = sorted((g for g in pve_get("cluster/resources?type=vm")
+                     if g.get("type") == "lxc" and (cts.get(str(g["vmid"])) or {}).get("access") != "none"),
+                    key=lambda g: g["vmid"])
+    running = [g for g in guests if g.get("status") == "running"]
+    if not running:
+        raise CliError("Kein laufender LXC gefunden – Container starten und erneut versuchen")
+    title = "Welchen Container möchtest du verbinden?"
+    if len(running) < len(guests):
+        title += f" ({len(guests) - len(running)} gestoppte ausgeblendet)"
+    items = []
+    for g in running:
+        access = (cts.get(str(g["vmid"])) or {}).get("access")
+        items.append((f"{g['vmid']}  {printable(str(g.get('name') or '?'))}",
+                      f"bereits verbunden ({access}) – ändern" if access else "noch nicht verbunden"))
+    first_new = next((i for i, g in enumerate(running) if str(g["vmid"]) not in cts), 0)
+    return int(running[menu(title, items, start=first_new)]["vmid"])
+
+
+def inspect_ct(vmid: int, ip_override: str | None, targets: dict) -> tuple[str, str, dict]:
+    """Returns (ip, name, config) or raises if this guest must not be enrolled."""
     guest = next((g for g in pve_get("cluster/resources?type=vm") if g.get("vmid") == vmid), None)
     if not guest or guest.get("type") != "lxc":
         raise CliError(f"VMID {vmid} ist kein LXC in Proxmox")
     node = guest["node"]
     config = pve_get(f"nodes/{node}/lxc/{vmid}/config")
-    ip = a.ip or (lxc_ipv4(node, vmid) if guest.get("status") == "running" else None) \
+    ip = ip_override or (lxc_ipv4(node, vmid) if guest.get("status") == "running" else None) \
         or (targets["containers"].get(str(vmid)) or {}).get("host")
     if not ip:
         raise CliError("IP nicht ermittelbar – CT starten oder --ip angeben")
     ipaddress.IPv4Address(ip)
-    blocked = cluster_blocked_ips()
-    reason = refuse_reason(vmid, ip, config, targets, own_ip, blocked=blocked)
+    reason = refuse_reason(vmid, ip, config, targets, mcp_ip(), blocked=cluster_blocked_ips())
     if reason:
         raise CliError(reason)
+    return ip, config.get("hostname") or guest.get("name") or "", config
+
+
+def prepare_key(vmid: int) -> int:
+    """Machine interface for add-ct.sh: create the throwaway key and print only its public half."""
+    folder = enroll_dir(vmid)
+    shutil.rmtree(folder, ignore_errors=True)
+    RUN_DIR.mkdir(mode=0o700, exist_ok=True)
+    folder.mkdir(mode=0o700)
+    print(f"PUBKEY {' '.join(new_enroll_key(folder).split()[:2])}\nFROM {mcp_ip()}")
+    return 0
+
+
+def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> tuple[bool, dict[str, str], list[str]]:
+    """Returns (ops, compose projects, protected paths)."""
+    old_protect = [p for p in old.get("protect_paths") or [] if SAFE_PATH_RE.fullmatch(str(p))]
+    mounts = mount_paths(config)
+    info("Container wird untersucht (nur lesend) ...")
+    folders, found = scan_ct(remote, mounts + old_protect)
+    ok(f"Untersucht: {len(folders)} Ordner, {len(found)} Compose-Projekte")
+
+    ops = a.ops
+    if interactive and not ops:
+        ops = menu("Was darf die KI in diesem Container?", [
+            ("Diagnose", "Befehle als normaler Benutzer, ohne root"),
+            ("Wartung", "zusätzlich Dienste neu starten, Updates, Docker Compose"),
+        ], start=int(old.get("access") == "ops")) == 1
+    ok("Rechte: " + paint("Wartung (ops)" if ops else "Diagnose (unprivileged)", "bold"))
+
+    compose = dict(c.split("=", 1) for c in a.compose)
+    if ops and not compose and interactive:
+        usable = [d for d, good in sorted(found.items()) if good and not re.search(r"\s", d)]
+        if len(usable) < len(found):
+            warn("Nicht als Compose-Projekt nutzbar: " + ", ".join(d for d in sorted(found) if d not in usable))
+            print(paint("  Der Ordner muss root gehören, für alle lesbar und nur für root beschreibbar sein.", "dim"))
+        if usable:
+            old_compose = old.get("compose") or {}
+            rows = list(compose_names(usable, old_compose).items())
+            pre = {i for i, (n, _) in enumerate(rows) if not old_compose or n in old_compose}
+            compose = dict(rows[i] for i in menu("Welche Compose-Projekte darf die KI verwalten?", rows, pre, ("■", "□")))
+    for name, folder in compose.items():
+        print(f"  ■ {paint(name, 'bold')}  {paint(folder, 'dim')}")
+
+    for p in a.protect:
+        if any(overlaps(p, c) for c in compose.values()):
+            raise CliError(f"{p} überschneidet sich mit einem Compose-Projekt und kann nicht gesperrt werden")
+    items, locked, warnings = folder_choices(folders, mounts, old_protect, list(compose.values()))
+    for w in warnings:
+        warn(w)
+    if interactive and items:
+        locked = menu("Welche Ordner soll die KI NICHT lesen dürfen?", items, locked, ("■ gesperrt", "□ offen   "))
+    protect = list(dict.fromkeys(a.protect + [items[i][0] for i in sorted(locked)]))
+    for p in protect:
+        print(f"  ■ gesperrt  {paint(p, 'yellow', 'bold')}")
+    while interactive:
+        p = input(f"{paint('?', 'yellow', 'bold')} Weiteren Ordner sperren? Pfad eingeben {paint('(leer = weiter)', 'dim')} ").strip()
+        if not p:
+            break
+        p = p.rstrip("/")
+        if not SAFE_PATH_RE.fullmatch(p):
+            warn("Bitte einen absoluten Pfad ohne Anführungszeichen eingeben, z. B. /opt/geheim")
+        elif any(overlaps(p, c) for c in compose.values()):
+            warn("Überschneidet sich mit einem Compose-Projekt und kann nicht gesperrt werden")
+        elif remote(f'p={shlex.quote(p)}; [ -e "$p" ] && [ "$(readlink -f "$p")" = "$p" ]')[0] != 0:
+            warn(f"{p} gibt es im Container nicht (oder der Pfad enthält einen Symlink)")
+        elif p not in protect:
+            protect.append(p)
+            print(f"  ■ gesperrt  {paint(p, 'yellow', 'bold')}")
+    if not protect:
+        print(paint("  · keine gesperrten Ordner", "dim"))
+    return ops, compose, protect
+
+
+def cmd_add(a) -> int:
     for c in a.compose:
         if not COMPOSE_RE.fullmatch(c):
             raise CliError(f"Ungültiges --compose '{c}' (erwartet projekt=/pfad)")
-    name = config.get("hostname") or guest.get("name") or ""
-    mode = "ops" if a.ops else "unprivileged"
-    ok(f"CT {vmid} ({name})  {ip}  unprivilegierter LXC  •  Modus: {paint(mode, 'bold')}")
+    if a.compose and not a.ops:
+        raise CliError("--compose benötigt --ops")
+    if a.resume and not FINGERPRINT_RE.fullmatch(a.resume):
+        raise CliError("--resume erwartet einen SHA256-Fingerprint")
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.yes
+    targets = load_targets()
+    if a.vmid is None and (not interactive or a.prepare or a.resume):
+        raise CliError("VMID fehlt: pve-mcp add <vmid>")
+    if a.prepare:
+        inspect_ct(a.vmid, a.ip, targets)
+        return prepare_key(a.vmid)
 
-    step(2, 5, "Geschützte Ordner festlegen")
-    protect = list(a.protect)
-    mps = [p for p in mount_paths(config) if p not in protect]
-    if mps:
-        info(f"Mountpoints von CT {vmid}: {', '.join(mps)}")
-        if a.yes or not sys.stdin.isatty() or ask(f"{paint('?', 'yellow', 'bold')} Als protect_paths sperren? [J/n] ",
-                                                  default_yes=True):
-            protect += mps
-    for p in protect:
-        print(f"  🔒 {paint(p, 'yellow', 'bold')}")
-    if not protect:
-        print(paint("  · keine geschützten Ordner", "dim"))
+    step(1, 5, "Container auswählen")
+    vmid = pick_vmid(targets) if a.vmid is None else a.vmid
+    ip, name, config = inspect_ct(vmid, a.ip, targets)
+    ok(f"CT {vmid} ({name})  {ip}  unprivilegierter LXC")
+    old = targets["containers"].get(str(vmid)) or {}
 
-    step(3, 5, f"SSH-Erreichbarkeit von {ip} prüfen")
+    step(2, 5, "Verbindung herstellen")
     state = tcp22(ip)
     if state != "ok":
-        raise CliError(firewall_help(state, own_ip, ip))
-    ok(f"TCP 22 auf {ip} erreichbar")
+        raise CliError(firewall_help(state, mcp_ip(), ip))
+    with root_session(ip, vmid, name, a.resume) as (remote, scanned):
+        step(3, 5, "Zugriff festlegen")
+        ops, compose, protect = choose_access(a, remote, config, old, interactive)
+        deny_logs = a.deny_logs or (interactive and bool(old.get("deny_logs")))
+        if interactive:
+            print("\n" + box([
+                paint(f"CT {vmid} ({name})", "bold"),
+                "  Rechte     " + ("Wartung" if ops else "Diagnose"),
+                *([f"  Compose    {', '.join(compose) or '–'}"] if ops else []),
+                *(["  Logs       Compose-Logs gesperrt"] if ops and deny_logs else []),
+                *[f"  {'Gesperrt' if i == 0 else '        '}   {p}" for i, p in enumerate(protect)],
+                *([] if protect else ["  Gesperrt   –"]),
+                paint("  Angelegt   " + ("Benutzer ai-ops und ai-broker" if ops else "Benutzer ai-ops"), "dim"),
+            ], "cyan"))
+            if not ask(f"{paint('?', 'yellow', 'bold')} So einrichten? [J/n] ", default_yes=True):
+                raise CliError("Abgebrochen – nichts eingerichtet.")
 
-    args = ["--remove-enroll-key", "--mcp-ip", own_ip,
-            "--pubkey", (CONFIG_DIR / "ai_ops_key.pub").read_text().strip()]
-    for p in protect:
-        args += ["--protect", p]
-    if a.ops:
-        args += ["--ops", "--broker-pubkey", (CONFIG_DIR / "broker_key.pub").read_text().strip()]
-        for c in a.compose:
-            args += ["--compose", c]
-    if a.deny_logs:
-        args.append("--deny-logs")
-
-    step(4, 5, "Bootstrap & Einrichtung im Ziel-CT")
-    out, scanned = push_and_run(ip, args, a.ops)
-    res = parse_enroll_json(out)
+        args = ["--remove-enroll-key", "--mcp-ip", mcp_ip(),
+                "--pubkey", (CONFIG_DIR / "ai_ops_key.pub").read_text().strip()]
+        for p in protect:
+            args += ["--protect", p]
+        for p in old.get("protect_paths") or []:
+            if p not in protect:
+                args += ["--unprotect", p]
+        if ops:
+            args += ["--ops", "--broker-pubkey", (CONFIG_DIR / "broker_key.pub").read_text().strip()]
+            for n, d in compose.items():
+                args += ["--compose", f"{n}={d}"]
+        if deny_logs:
+            args.append("--deny-logs")
+        step(4, 5, "Container einrichten")
+        res = parse_enroll_json(run_enroll_script(remote, args, ops))
     if res["host_key"] != scanned:
         raise CliError("Hostkey aus ENROLL_JSON weicht vom bestätigten Hostkey ab – nichts gespeichert!")
 
+    step(5, 5, "Speichern und prüfen")
     set_known_host(ip, res["host_key"])
-
-    def put(t):
-        old = t["containers"].get(str(vmid)) or {}
-        t["containers"][str(vmid)] = {
-            "name": name,
-            "host": ip,
-            "access": res.get("access", "ops" if a.ops else "unprivileged"),
-            "deny_logs": bool(res.get("deny_logs", a.deny_logs)),
-            "snapshot_before_change": bool(old.get("snapshot_before_change", False)),
-            "compose": res.get("compose") or {},
-            "protect_paths": res.get("protect_paths") or protect,
-        }
-    step(5, 5, "Gateway-Einträge schreiben & Verbindung prüfen")
-    update_targets(put)
-    ok("targets.json + ct_known_hosts aktualisiert")
+    update_targets(lambda t: t["containers"].update({str(vmid): {
+        "name": name,
+        "host": ip,
+        "access": res.get("access", "ops" if ops else "unprivileged"),
+        "deny_logs": bool(res.get("deny_logs", deny_logs)),
+        "snapshot_before_change": bool(old.get("snapshot_before_change", False)),
+        "compose": res.get("compose") or {},
+        "protect_paths": res.get("protect_paths") or protect,
+    }}))
+    ok("Freigabe auf dem Gateway gespeichert")
     rc = cmd_check(argparse.Namespace(vmid=vmid, all=False))
-    saved = load_targets()["containers"].get(str(vmid)) or {}
     print("\n" + box([
-        paint(f"✔ CT {vmid} ({name}) verbunden", "green", "bold") if rc == 0
-        else paint(f"⚠ CT {vmid} ({name}) eingetragen, Check fehlgeschlagen", "yellow", "bold"),
-        f"  Modus      {saved.get('access', mode)}",
-        f"  Geschützt  {', '.join(saved.get('protect_paths') or []) or '–'}",
-        "  Check      " + (paint("✔ OK", "green") if rc == 0 else paint("✖ FEHLER (siehe oben)", "red", "bold")),
+        paint(f"✓ CT {vmid} ({name}) ist verbunden", "green", "bold") if rc == 0
+        else paint(f"! CT {vmid} ({name}) eingetragen, Prüfung fehlgeschlagen", "yellow", "bold"),
+        "  Rechte     " + ("Wartung" if ops else "Diagnose"),
+        f"  Gesperrt   {len(protect)} Ordner",
+        "",
+        paint(f"  Ändern     pve-mcp add {vmid}", "dim"),
+        paint(f"  Entfernen  pve-mcp remove {vmid}", "dim"),
     ], "green" if rc == 0 else "red"))
     return rc
 
@@ -643,25 +1129,25 @@ def cmd_check(a) -> int:
         print(check_line(vmid, containers[vmid], r, COLOR))
     good = sum(r["ok"] for r in results.values())
     if len(results) > 1:
-        print(paint(f"\n📋 {good}/{len(results)} Container OK", "bold"))
+        print(paint(f"\n{good}/{len(results)} Container OK", "bold"))
     return 0 if good == len(results) else 1
 
 
 def mark(v: str, color: bool) -> str:
-    """Status badge: ok -> ✔, '-' -> ·, anything else -> ✖ <detail>."""
+    """Status badge: ok -> ✓, '-' -> ·, anything else -> ✗ <detail>."""
     if v == "ok":
-        return paint("✔", "green", on=color)
+        return paint("✓", "green", on=color)
     if v == "-":
         return paint("·", "dim", on=color)
-    return paint(f"✖ {v}", "red", "bold", on=color)
+    return paint(f"✗ {v}", "red", "bold", on=color)
 
 
 def check_line(vmid: str, entry: dict, r: dict, color: bool) -> str:
-    head = paint("✔", "green", "bold", on=color) if r["ok"] else paint("✖", "red", "bold", on=color)
+    head = paint("✓", "green", "bold", on=color) if r["ok"] else paint("✗", "red", "bold", on=color)
     line = (f"{head} CT {vmid} ({entry.get('name') or '?'})  {r['host']}  "
             f"TCP:22 {mark(r['tcp22'], color)}  SSH {mark(r['ssh'], color)}  Broker {mark(r['broker'], color)}")
     if r.get("broker_failures"):
-        line += "\n    " + paint(f"⚠ {r['broker_failures']}", "yellow", on=color)
+        line += "\n    " + paint(f"! {r['broker_failures']}", "yellow", on=color)
     return line
 
 
@@ -675,18 +1161,19 @@ def cmd_remove(a) -> int:
     ip = str(entry.get("host", ""))
     name = entry.get("name") or "?"
     step(1, 3, f"CT {key} ({name}) {ip} gefunden")
-    step(2, 3, "Deinstallation im Ziel-CT")
+    step(2, 3, f"Deinstallation in CT {key} ({name})")
     if a.keep_users:
         warn(f"--keep-users: ai-ops/ai-broker, Wrapper und authorized_keys bleiben in CT {key} bestehen!")
         warn("Der Zugriff wird nur gateway-seitig entzogen (targets.json/ct_known_hosts/status.json).")
-        in_ct = paint("⚠ belassen (--keep-users)", "yellow")
-    elif ask(f"{paint('?', 'yellow', 'bold')} 🧹 ai-ops/ai-broker in CT {key} ({ip}) per Einmal-Key deinstallieren? [J/n] ",
+        in_ct = paint("! belassen (--keep-users)", "yellow")
+    elif ask(f"{paint('?', 'yellow', 'bold')} ai-ops/ai-broker in CT {key} ({ip}) per Einmal-Key deinstallieren? [J/n] ",
              default_yes=True):
         state = tcp22(ip)
         if state != "ok":
             raise CliError(firewall_help(state, mcp_ip(), ip) + "\n   (oder: pve-mcp remove --keep-users)")
-        push_and_run(ip, ["--uninstall", "--remove-enroll-key"], False)
-        in_ct = paint("✔ ai-ops/ai-broker deinstalliert", "green")
+        with root_session(ip, a.vmid, name) as (remote, _):
+            run_enroll_script(remote, ["--uninstall", "--remove-enroll-key"], False)
+        in_ct = paint("✓ ai-ops/ai-broker deinstalliert", "green")
     else:
         in_ct = paint("· übersprungen (nicht bestätigt)", "dim")
     step(3, 3, "Gateway-Einträge entfernen")
@@ -695,9 +1182,9 @@ def cmd_remove(a) -> int:
         set_known_host(ip, None)
     update_status(lambda s: s["containers"].pop(key, None))
     ok("targets.json, ct_known_hosts und status.json bereinigt")
-    print("\n" + box([paint(f"🧹 CT {key} ({name}) entfernt", "green", "bold"),
+    print("\n" + box([paint(f"CT {key} ({name}) entfernt", "green", "bold"),
                       f"  Im CT     {in_ct}",
-                      "  Gateway   " + paint("✔ kein Zugriff mehr", "green")], "green"))
+                      "  Gateway   " + paint("✓ kein Zugriff mehr", "green")], "green"))
     return 0
 
 
@@ -734,7 +1221,7 @@ def render_table(rows: list[dict], color: bool) -> str:
     def cell(r):
         """[(text, styles)] per column; styles only take effect with color=True."""
         au, prot = r["last_audit"], r["protect"]
-        badge = lambda v: ("·", ("dim",)) if v == "-" else ("✔", ("green",)) if v == "ok" else (f"✖ {v}", ("red", "bold"))
+        badge = lambda v: ("·", ("dim",)) if v == "-" else ("✓", ("green",)) if v == "ok" else (f"✗ {v}", ("red", "bold"))
         return [
             (str(r["vmid"]), ("bold",)),
             (r["name"], ()),
@@ -743,7 +1230,7 @@ def render_table(rows: list[dict], color: bool) -> str:
             (r["access"], {"ops": ("green", "bold"), "unprivileged": ("cyan",)}.get(r["access"], ("dim",))),
             badge(r["ssh"]),
             badge(r["broker"]),
-            ("-", ("dim",)) if prot is None else (f"🔒 {prot}", ("yellow", "bold")) if prot else ("0", ("dim",)),
+            ("-", ("dim",)) if prot is None else (str(prot), ("yellow", "bold")) if prot else ("0", ("dim",)),
             (short_ts(r["last_check"]), () if r["last_check"] else ("dim",)),
             (f"{short_ts(au['ts'])} {au['verb']} {'ok' if au['ok'] else 'FAIL'}", () if au["ok"] else ("red",))
             if au else ("-", ("dim",)),
@@ -762,7 +1249,7 @@ def status_footer(rows: list[dict], color: bool) -> str:
     n_ops = sum(r["access"] == "ops" for r in rows)
     n_unpriv = sum(r["access"] == "unprivileged" for r in rows)
     connected = n_ops + n_unpriv
-    return (f"📊 {paint(str(len(rows)), 'bold', on=color)} LXCs gesamt  •  "
+    return (f"{paint(str(len(rows)), 'bold', on=color)} LXCs gesamt  •  "
             f"{paint(str(connected), 'green', 'bold', on=color)} verbunden ({n_ops} ops, {n_unpriv} unprivileged)  •  "
             f"{paint(str(len(rows) - connected), 'dim', on=color)} isoliert")
 
@@ -786,12 +1273,12 @@ def cmd_status(a) -> int:
         print(json.dumps({"mcp_ip": own_ip, "freeze": frz, "error": err, "containers": rows}, indent=2, ensure_ascii=False))
     else:
         if frz["frozen"]:
-            msg = f"🧊 GATEWAY EINGEFROREN (FREEZE aktiv)" + (f" — {frz['reason']}" if frz["reason"] else "")
+            msg = f"GATEWAY EINGEFROREN (FREEZE aktiv)" + (f" — {frz['reason']}" if frz["reason"] else "")
             print(box([paint(msg, "yellow", "bold"),
                        "   Alle CT-SSH- und Broker-Aufrufe sind gesperrt (Monitoring läuft weiter).",
                        "   Aufheben: pve-mcp unfreeze"], "yellow") + "\n")
         if err:
-            print(paint(f"⚠ {err}", "yellow", on=use_color(sys.stderr)), file=sys.stderr)
+            print(paint(f"! {err}", "yellow", on=use_color(sys.stderr)), file=sys.stderr)
         print(render_table(rows, COLOR))
         print("\n" + status_footer(rows, COLOR))
     return 0
@@ -811,7 +1298,7 @@ def cmd_freeze(a) -> int:
     atomic_write(CONFIG_DIR / "FREEZE", json.dumps(payload, indent=2, ensure_ascii=False) + "\n", 0o644)
     _syslog(f"FREEZE enabled reason={reason or '-'}")
     print(box([
-        paint("🧊 Gateway eingefroren (FREEZE aktiv)", "yellow", "bold"),
+        paint("Gateway eingefroren (FREEZE aktiv)", "yellow", "bold"),
         f"  Zeitstempel  {payload['ts']}",
         f"  Grund        {reason or '–'}",
         "  Wirkung      Alle CT-SSH- & Broker-Tools blockiert; API-Monitoring bleibt aktiv.",
@@ -874,16 +1361,74 @@ def cmd_doctor(a) -> int:
 
     if api_ok:
         try:
-            perms = pve_get("access/permissions?path=/")
-            root_perms = perms.get("/", {}) if isinstance(perms, dict) else {}
-            non_audit = sorted(k for k, v in root_perms.items() if v and not k.endswith(".Audit"))
+            perms = pve_get("access/permissions")
+            non_audit = non_audit_privs(perms)
             if non_audit:
-                add_check("token_least_privilege", "FAIL", f"Nicht-Audit-Rechte auf /: {', '.join(non_audit)}")
+                add_check("token_least_privilege", "FAIL", f"Nicht-Audit-Rechte gefunden: {', '.join(non_audit[:8])}")
             else:
-                add_check("token_least_privilege", "OK", f"nur Audit-Rechte auf / ({len(root_perms)} Rechte)")
+                root_cnt = len(perms.get("/", {})) if isinstance(perms, dict) and isinstance(perms.get("/"), dict) else 0
+                add_check("token_least_privilege", "OK", f"nur Audit-Rechte über alle Pfade ({root_cnt} Rechte auf /)")
         except (CliError, OSError, ValueError) as exc:
             add_check("token_least_privilege", "WARN", f"nicht prüfbar: {exc}")
         blocked_ips = cluster_blocked_ips()
+
+    # 3b. Optional Proxmox Backup Server (PBS) checks
+    pbs_st, pbs_issues = pbs_config_state()
+    if pbs_st == "none":
+        add_check("pbs", "OK", "nicht konfiguriert (optional)")
+    else:
+        cfg_errs = list(pbs_issues)
+        tok_path = CONFIG_DIR / "pbs_token"
+        if tok_path.is_file():
+            st = tok_path.stat()
+            if st.st_uid != 0 or (st.st_mode & 0o077):
+                cfg_errs.append(f"pbs_token: uid={st.st_uid} mode={oct(st.st_mode & 0o777)}")
+        try:
+            p_lc = subprocess.run(
+                ["systemctl", "show", "proxmox-mcp.service", "-p", "LoadCredential", "--value"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+            )
+            if p_lc.returncode == 0 and "pbs_token:" not in p_lc.stdout:
+                cfg_errs.append("proxmox-mcp.service lädt pbs_token noch nicht (daemon-reload + restart?)")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        add_check("pbs_config", "FAIL" if cfg_errs else "OK",
+                  "; ".join(cfg_errs) if cfg_errs else f"PBS {PBS_HOST}:{PBS_PORT} ({PBS_TOKEN_ID}), pbs_token 0600, Drop-in aktiv")
+
+        pbs_api_ok = False
+        if not pbs_issues:
+            try:
+                pver = pbs_get("version") or {}
+                pbs_api_ok = True
+                add_check("pbs_api", "OK", f"PBS {pver.get('version', '?')} (TLS gepinnt)")
+            except ssl.SSLCertVerificationError as exc:
+                add_check("pbs_api", "FAIL",
+                          f"TLS/SAN-Fehler ({exc}) – prüfe: openssl x509 -in {CONFIG_DIR / 'pbs.pem'} -noout -ext subjectAltName")
+            except (CliError, OSError, ValueError) as exc:
+                add_check("pbs_api", "FAIL", str(exc))
+
+        if pbs_api_ok:
+            try:
+                pperms = pbs_get("access/permissions")
+                p_bad = non_audit_privs(pperms)
+                if p_bad:
+                    add_check("pbs_token_least_privilege", "FAIL",
+                              f"Nicht-Audit-Rechte auf PBS (z. B. Datastore.Read/Modify/Prune!): {', '.join(p_bad[:8])}")
+                else:
+                    root_cnt = len(pperms.get("/", {})) if isinstance(pperms, dict) and isinstance(pperms.get("/"), dict) else 0
+                    add_check("pbs_token_least_privilege", "OK", f"nur *.Audit-Rechte auf PBS ({root_cnt} Rechte auf /)")
+            except (CliError, OSError, ValueError) as exc:
+                add_check("pbs_token_least_privilege", "WARN", f"nicht prüfbar: {exc}")
+
+        if (CONFIG_DIR / "pbs.pem").is_file():
+            days = _cert_days_left(CONFIG_DIR / "pbs.pem")
+            if days is None:
+                add_check("pbs_cert_expiry", "WARN", "Ablaufdatum von pbs.pem nicht lesbar")
+            elif days < 21:
+                add_check("pbs_cert_expiry", "WARN",
+                          f"pbs.pem läuft in {days} Tagen ab (bei ACME besser die ausstellende CA pinnen)")
+            else:
+                add_check("pbs_cert_expiry", "OK", f"pbs.pem noch {days} Tage gültig")
 
     # 4. targets.json + ct_known_hosts + snap_token
     own_ip = mcp_ip()
@@ -983,11 +1528,11 @@ def cmd_doctor(a) -> int:
     else:
         for c in checks:
             if c["status"] == "OK":
-                tag = paint("✔ OK  ", "green", "bold")
+                tag = paint("✓ OK  ", "green", "bold")
             elif c["status"] == "WARN":
-                tag = paint("⚠ WARN", "yellow", "bold")
+                tag = paint("! WARN", "yellow", "bold")
             else:
-                tag = paint("✖ FAIL", "red", "bold")
+                tag = paint("✗ FAIL", "red", "bold")
             print(f" {tag}  {c['check']:<24}  {c['detail']}")
         summary = f"Doctor: {len(checks) - fails - warns} OK, {warns} WARN, {fails} FAIL"
         print("\n" + box([paint(summary, "green" if fails == 0 else "red", "bold"),
@@ -1003,7 +1548,7 @@ def render_client_config(client: str, host_ip: str, port: int = 8443,
     host_port = f"{host_ip}:{port}"
     warnings = []
     if allowed_hosts and host_port not in {h.strip() for h in allowed_hosts.split(",")}:
-        warnings.append(f"⚠ '{host_port}' steht nicht in MCP_ALLOWED_HOSTS (sonst HTTP 421)!")
+        warnings.append(f"! '{host_port}' steht nicht in MCP_ALLOWED_HOSTS (sonst HTTP 421)!")
     if allowed_clients and allowed_clients.strip() != "*":
         warnings.append(f"ℹ Client-IP muss in MCP_ALLOWED_CLIENTS ({allowed_clients}) & nftables freigegeben sein.")
 
@@ -1088,6 +1633,192 @@ def cmd_client_config(a) -> int:
     return 0
 
 
+def _cert_sha256_and_sans(pem_text: str) -> tuple[str, list[str]]:
+    """Extract SHA256 fingerprint and SAN DNS/IP entries from a PEM certificate via openssl."""
+    proc = subprocess.run(
+        ["openssl", "x509", "-noout", "-fingerprint", "-sha256", "-ext", "subjectAltName"],
+        input=pem_text, capture_output=True, text=True, timeout=10,
+    )
+    if proc.returncode != 0:
+        raise CliError(f"openssl konnte PBS-Zertifikat nicht lesen: {proc.stderr.strip()}")
+    fp = ""
+    sans: list[str] = []
+    for line in proc.stdout.splitlines():
+        s = line.strip()
+        if s.upper().startswith("SHA256 FINGERPRINT="):
+            fp = s.split("=", 1)[1].strip()
+        elif "DNS:" in s or "IP Address:" in s:
+            for part in s.split(","):
+                part = part.strip()
+                if part.startswith("IP Address:"):
+                    val = part[len("IP Address:"):].strip()
+                    if val and val not in sans:
+                        sans.append(val)
+                elif part.startswith("DNS:"):
+                    val = part[len("DNS:"):].strip()
+                    if val and val not in sans:
+                        sans.append(val)
+    return fp, sans
+
+
+def _cert_days_left(pem_path: Path) -> int | None:
+    try:
+        proc = subprocess.run(
+            ["openssl", "x509", "-enddate", "-noout", "-in", str(pem_path)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+        )
+        if proc.returncode != 0:
+            return None
+        for line in proc.stdout.splitlines():
+            if line.startswith("notAfter="):
+                raw_dt = line.split("=", 1)[1].strip()
+                dt = datetime.datetime.strptime(raw_dt, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+                return int((dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds() // 86400)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return None
+
+
+def _fetch_server_cert_pem(host: str, port: int, timeout: float = 10.0) -> str:
+    """Fetch peer leaf certificate PEM with an explicit socket timeout (verified manually via fingerprint)."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, port), timeout=timeout) as raw_sock:
+        with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+            der = tls_sock.getpeercert(binary_form=True)
+    if not der:
+        raise CliError(f"Kein TLS-Zertifikat von {host}:{port} erhalten")
+    return ssl.DER_cert_to_PEM_cert(der)
+
+
+def _prompt_default(label: str, default: str) -> str:
+    suffix = f" [{default}]" if default else ""
+    val = input(f"{paint('?', 'cyan', 'bold')} {label}{suffix}: ").strip()
+    return val or default
+
+
+def cmd_pbs_init(_a) -> int:
+    own_ip = mcp_ip()
+    step(1, 7, "PBS-Ziel & Erreichbarkeit prüfen")
+    host = _prompt_default("PBS IPv4-Adresse (PBS_HOST)", PBS_HOST)
+    try:
+        addr = ipaddress.IPv4Address(host)
+    except ValueError as exc:
+        raise CliError(f"Ungültige IPv4-Adresse: '{host}'") from exc
+    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved:
+        raise CliError(f"PBS_HOST {host} liegt in einem gesperrten IPv4-Bereich")
+    port_s = _prompt_default("PBS Port (PBS_PORT)", str(PBS_PORT or 8007))
+    if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+        raise CliError(f"Ungültiger Port: '{port_s}'")
+    port = int(port_s)
+    token_id = _prompt_default("PBS Token-ID (PBS_TOKEN_ID)", PBS_TOKEN_ID or "ai-audit@pbs!monitoring")
+    if not PBS_TOKEN_ID_RE.fullmatch(token_id) or token_id.lower().startswith("root@pam!"):
+        raise CliError(f"Ungültige oder verbotene PBS_TOKEN_ID: '{token_id}' (niemals root@pam!)")
+
+    st = tcp22(host, timeout=5.0, port=port)
+    if st != "ok":
+        raise CliError(
+            f"TCP {port} auf PBS {host} nicht erreichbar ({st}). Benötigte Firewall-Regel (z. B. UniFi):\n"
+            f"   {own_ip} -> {host} TCP {port}"
+        )
+    ok(f"TCP {port} auf {host} erreichbar")
+
+    step(2, 7, "PBS-TLS-Zertifikat laden & Fingerprint bestätigen (kein TOFU)")
+    pem_text = _fetch_server_cert_pem(host, port, timeout=10.0)
+    fp, sans = _cert_sha256_and_sans(pem_text)
+    print("\n" + box([
+        f"PBS-Zertifikat-Fingerprint ({host}:{port}):",
+        "   " + paint(fp or "(unbekannt)", "bold"),
+        paint("   Vergleichen mit: PBS-Dashboard -> Show Fingerprint (Groß-/Kleinschreibung egal)", "dim"),
+        paint("   oder auf dem PBS: proxmox-backup-manager cert info", "dim"),
+    ], "yellow"))
+    if not ask(f"{paint('?', 'yellow', 'bold')} Stimmt der SHA256-Fingerprint überein? [j/N] "):
+        raise CliError("Abgebrochen: PBS-Zertifikat nicht bestätigt (kein TOFU).")
+    ok("PBS-Zertifikat bestätigt")
+
+    step(3, 7, "Read-Only-Token auf dem PBS anlegen & Secret eingeben")
+    print(paint("\nAuf dem PBS als root ausführen (falls noch nicht geschehen):", "dim"))
+    for l in _pbs_token_help_lines():
+        print("  " + l)
+    print()
+    secret = getpass.getpass("PBS API-Token Secret (UUID, Eingabe unsichtbar): ").strip()
+    if not UUID_RE.fullmatch(secret):
+        raise CliError("Ungültiges PBS-Token-Secret (erwartet UUID im Format xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)")
+
+    step(4, 7, "TLS-Hostname (SAN) & API-Verbindung prüfen")
+    suggested_sni = PBS_SERVER_HOSTNAME or (host if host in sans else (next((s for s in sans if s not in ("localhost", "127.0.0.1")), host)))
+    if sans:
+        info(f"Gefundene SANs im Zertifikat: {', '.join(sans)}")
+    server_hostname = _prompt_default("PBS Zertifikat-Hostname / IP (PBS_SERVER_HOSTNAME)", suggested_sni)
+    if not PBS_SNI_RE.fullmatch(server_hostname):
+        raise CliError(f"Ungültiger PBS_SERVER_HOSTNAME: '{server_hostname}' (nur Hostname/IP erlaubt)")
+
+    tmp = Path(tempfile.mkdtemp(prefix="pve-mcp-pbs-"))
+    try:
+        os.chmod(tmp, 0o700)
+        tmp_pem = tmp / "pbs.pem"
+        tmp_pem.write_text(pem_text, encoding="utf-8")
+        try:
+            ver = pbs_get("version", host=host, port=port, token_id=token_id,
+                          server_hostname=server_hostname, token=secret, pem_path=tmp_pem) or {}
+        except ssl.SSLCertVerificationError as exc:
+            raise CliError(
+                f"TLS/SAN-Prüfung fehlgeschlagen: {exc}\n"
+                f"   Verfügbare SANs im Zertifikat: {', '.join(sans) or '(keine)'}"
+            ) from exc
+        ok(f"PBS-API verbunden: PBS {ver.get('version', '?')} (TLS gepinnt)")
+
+        step(5, 7, "Least-Privilege-Prüfung (nur *.Audit erlaubt)")
+        perms = pbs_get("access/permissions", host=host, port=port, token_id=token_id,
+                        server_hostname=server_hostname, token=secret, pem_path=tmp_pem)
+        bad_privs = non_audit_privs(perms)
+        if bad_privs:
+            raise CliError(
+                "Abgebrochen! PBS-Token ist überprivilegiert (nur *.Audit erlaubt, KEIN Datastore.Read/Modify/Prune!):\n"
+                f"   Gefunden: {', '.join(bad_privs[:10])}\n"
+                "   Nichts gespeichert — bitte erst auf Rolle 'Audit' beschränken."
+            )
+        ok("Least-Privilege bestätigt (ausschließlich *.Audit-Rechte)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    step(6, 7, "Konfiguration, Secret & systemd Drop-in atomar schreiben")
+    atomic_write(CONFIG_DIR / "pbs.pem", pem_text, default_mode=0o644)
+    atomic_write(CONFIG_DIR / "pbs_token", secret + "\n", default_mode=0o600)
+    upsert_env(CONFIG_DIR / "env", {
+        "PBS_HOST": host,
+        "PBS_PORT": str(port),
+        "PBS_TOKEN_ID": token_id,
+        "PBS_SERVER_HOSTNAME": server_hostname,
+    })
+    PBS_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(PBS_DROPIN, PBS_DROPIN_CONTENT, default_mode=0o644)
+    ok(f"pbs.pem (0644), pbs_token (0600), env und {PBS_DROPIN} geschrieben")
+
+    step(7, 7, "systemd neu laden & proxmox-mcp.service neu starten")
+    subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=30)
+    subprocess.run(["systemctl", "restart", "proxmox-mcp.service"], check=True, timeout=30)
+    ok("proxmox-mcp.service neu gestartet")
+    print("\n" + box([
+        paint(f"✓ PBS {host}:{port} strikt Read-Only verbunden", "green", "bold"),
+        f"  Token-ID   {token_id}",
+        f"  SAN / SNI  {server_hostname}",
+        "  Nächster Schritt: pve-mcp doctor  &  python3 tests/selfcheck.py --live",
+    ], "green"))
+    return 0
+
+
+def _pbs_token_help_lines() -> list[str]:
+    return [
+        'proxmox-backup-manager user create ai-audit@pbs --comment "MCP read-only (proxmox-pi-agent)"',
+        "proxmox-backup-manager user generate-token ai-audit@pbs monitoring",
+        "proxmox-backup-manager acl update / Audit --auth-id ai-audit@pbs",
+        "proxmox-backup-manager acl update / Audit --auth-id 'ai-audit@pbs!monitoring'",
+        "proxmox-backup-manager user permissions 'ai-audit@pbs!monitoring' --path /",
+    ]
+
+
 def render_token_help(targets: dict) -> str:
     snap_vmids = sorted(
         int(v) for v, e in (targets.get("containers") or {}).items()
@@ -1114,6 +1845,9 @@ def render_token_help(targets: dict) -> str:
         "# 3. Rechte prüfen (Selbsttest auf dem PVE-Host):",
         "pveum user token permissions ai-agent@pve monitoring --path /",
         "pveum user token permissions ai-snap@pve snap",
+        "",
+        "# 4. Optional: Proxmox Backup Server (PBS) — auf dem PBS als root ausführen:",
+        *_pbs_token_help_lines(),
     ]
     return "\n".join(lines)
 
@@ -1188,13 +1922,13 @@ def selftest() -> int:
             assert col in lines[0], col
         ip_col = lines[0].index("IP  ")
         assert all(l[ip_col:].startswith(("192.", "198.", "-")) for l in lines[2:]), plain
-        assert "2026-12-13 09:59 exec ok" in plain and "🔒 1" in plain and "✖ fail" in plain
+        assert "2026-12-13 09:59 exec ok" in plain and "✗ fail" in plain
         ssh_col = lines[0].index("SSH")
-        assert lines[2][ssh_col] == "✔" and lines[5][ssh_col] == "·", plain
+        assert lines[2][ssh_col] == "✓" and lines[5][ssh_col] == "·", plain
         colored = render_table(rows, color=True)
         assert "\033[" in colored and ANSI_RE.sub("", colored) == plain
         foot = status_footer(rows, color=False)
-        assert foot == "📊 4 LXCs gesamt  •  2 verbunden (1 ops, 1 unprivileged)  •  2 isoliert", foot
+        assert foot == "4 LXCs gesamt  •  2 verbunden (1 ops, 1 unprivileged)  •  2 isoliert", foot
         assert "\033" not in foot and "\033[" in status_footer(rows, color=True)
         print("[PASS] 4. status-Tabelle + Fußzeile (ausgerichtet, ANSI nur mit color=True)")
 
@@ -1244,18 +1978,21 @@ def selftest() -> int:
                 os.environ["NO_COLOR"] = saved_nc
         assert paint("x", "red", on=False) == "x" and paint("x", "red", on=True) == "\033[31mx\033[0m"
         for color in (False, True):
-            blk = bootstrap_block(line, color).splitlines()
+            blk = bootstrap_block(line, "CT 122 (web)", color).splitlines()
             assert len(blk) == 3 and blk[1] == line, blk  # one-liner alone, column 0, never colored
-            assert "📋" in blk[0] and "│" not in "".join(blk) and ANSI_RE.sub("", blk[2]) == RULE
-        assert "\033" not in "".join(bootstrap_block(line, False))
-        b = box(["🛡️  Proxmox MCP Gateway  •  Container-Verwaltung", "🔑 SHA256:abc", "plain"], "cyan", on=False)
+            assert "In CT 122 (web) einfügen" in blk[0] and "│" not in "".join(blk) and cells(blk[0]) == cells(blk[2]) == shutil.get_terminal_size().columns, blk
+        assert "\033" not in "".join(bootstrap_block(line, "CT 122 (web)", False))
+        plain_ui = Path(__file__).read_text(encoding="utf-8")
+        b = box(["\U0001f6e1\ufe0f  Proxmox MCP Gateway  •  Container-Verwaltung", "\U0001f511 SHA256:abc", "plain"], "cyan", on=False)
         assert len({cells(l) for l in b.splitlines()}) == 1 and "\033" not in b, b
-        assert cells("\033[1m✔\033[0m 🔒") == 4 and cells("🛡️") == 2
+        assert cells("\033[1m✓\033[0m \U0001f512") == 4 and cells("\U0001f6e1\ufe0f") == 2
+        # The Proxmox console draws emoji narrower than other terminals, which breaks every box and table
+        assert not re.findall("[\u2600-\u27bf\ufe0f\U0001f000-\U0001faff]", plain_ui.replace("\u2713", "").replace("\u2717", ""))
         ok_r = {"ok": True, "host": "198.51.100.10", "tcp22": "ok", "ssh": "ok", "broker": "ok"}
         assert check_line("110", {"name": "web"}, ok_r, False) == \
-            "✔ CT 110 (web)  198.51.100.10  TCP:22 ✔  SSH ✔  Broker ✔"
+            "✓ CT 110 (web)  198.51.100.10  TCP:22 ✓  SSH ✓  Broker ✓"
         bad_r = {"ok": False, "host": "198.51.100.11", "tcp22": "timeout", "ssh": "-", "broker": "-"}
-        assert check_line("111", {}, bad_r, False) == "✖ CT 111 (?)  198.51.100.11  TCP:22 ✖ timeout  SSH ·  Broker ·"
+        assert check_line("111", {}, bad_r, False) == "✗ CT 111 (?)  198.51.100.11  TCP:22 ✗ timeout  SSH ·  Broker ·"
         assert "\033[" in check_line("110", {"name": "web"}, ok_r, True)
         print("[PASS] 8. Terminal-UI (NO_COLOR/TTY, kopierfreundlicher Bootstrap-Block, Boxen, check-Zeilen)")
 
@@ -1286,11 +2023,127 @@ def selftest() -> int:
         th = render_token_help({"containers": {"140": {"snapshot_before_change": True}}})
         assert "PVEAuditor" in th and "/vms/140" in th and "VM.Snapshot.Rollback" in th
         print("[PASS] 11. client-config (alle 4 Clients, kein Bearer-Leak) & token-help")
+
+        # 12. non_audit_privs (catches propagate=False/0 on subpaths, fail-closed on empty/non-dict)
+        assert non_audit_privs({"/": {"Sys.Audit": 1, "Datastore.Audit": 0}, "/vms/110": {"VM.Audit": False}}) == []
+        bad_pbs = non_audit_privs({
+            "/": {"Sys.Audit": True, "Datastore.Audit": True},
+            "/datastore/store1": {"Datastore.Read": False},
+        })
+        assert bad_pbs == ["/datastore/store1:Datastore.Read"], bad_pbs
+        bad_pve = non_audit_privs({"/": {"Sys.Audit": 1, "Sys.Modify": 0}, "/vms/110": {"VM.Console": 0}})
+        assert bad_pve == ["/:Sys.Modify", "/vms/110:VM.Console"], bad_pve
+        for bad_shape in (None, [], {}, {"/": {}}, {"/": ["Sys.Audit"]}):
+            try:
+                non_audit_privs(bad_shape)
+                raise AssertionError(f"Must fail-closed on {bad_shape!r}")
+            except ValueError:
+                pass
+        print("[PASS] 12. non_audit_privs (propagate=False/0, Subpfade & fail-closed bei leer/ungültig)")
+
+        # 13. upsert_env, PBS drop-in, token-help PBS section, pbs_config_state & Anti-SSRF PBS_HOST
+        env_p = CONFIG_DIR / "env"
+        env_p.write_text("# comment\nPVE_HOST=192.0.2.10\nPBS_HOST=198.51.100.1\nPBS_HOST=dup\n", encoding="utf-8")
+        upsert_env(env_p, {"PBS_HOST": "198.51.100.2", "PBS_PORT": "8007"})
+        env_lines = env_p.read_text(encoding="utf-8").splitlines()
+        assert env_lines == ["# comment", "PVE_HOST=192.0.2.10", "PBS_HOST=198.51.100.2", "PBS_PORT=8007"], env_lines
+        assert "LoadCredential=pbs_token:/etc/proxmox-mcp/pbs_token" in PBS_DROPIN_CONTENT
+        assert "acl update / Audit --auth-id ai-audit@pbs" in th and "acl update / Audit --auth-id 'ai-audit@pbs!monitoring'" in th
+        dp = tmp / "pbs.conf"
+        assert pbs_config_state(CONFIG_DIR, dp, {}) == ("none", [])
+        st_p, iss_p = pbs_config_state(CONFIG_DIR, dp, {"PBS_HOST": "198.51.100.2", "PBS_TOKEN_ID": "root@pam!bad"})
+        assert st_p == "partial" and any("root@pam!" in x for x in iss_p) and any("pbs.pem" in x for x in iss_p), (st_p, iss_p)
+        (CONFIG_DIR / "pbs.pem").write_text("cert", encoding="utf-8")
+        (CONFIG_DIR / "pbs_token").write_text("00000000-0000-0000-0000-000000000000\n", encoding="utf-8")
+        dp.write_text(PBS_DROPIN_CONTENT, encoding="utf-8")
+        assert pbs_config_state(CONFIG_DIR, dp, {"PBS_HOST": "198.51.100.2", "PBS_TOKEN_ID": "ai-audit@pbs!monitoring"}) == ("complete", [])
+        saved_pbs_host = globals()["PBS_HOST"]
+        try:
+            globals()["PBS_HOST"] = "198.51.100.99"
+            assert "Anti-SSRF" in (refuse_reason(130, "198.51.100.99", cfg_ok, targets, "192.0.2.157") or "")
+        finally:
+            globals()["PBS_HOST"] = saved_pbs_host
+        print("[PASS] 13. upsert_env, PBS-Drop-in, token-help (PBS), pbs_config_state & Anti-SSRF (PBS_HOST)")
+
+        # 14. Wizard: scan parsing, lock suggestions, Compose conflicts, menu
+        scan = ("D\t0\t755\t1\t/opt/vault\nD\t0\t755\t\t/opt/web\nD\t0\t700\t1\t/opt/private\nD\t1000\t755\t\t/home/max\n"
+                "D\t0\t755\t\t/mnt/My Photos\nD\t65534\t755\t\t/mnt/nas\nD\t0\t755\t1\t/opt/app\nD\t0\t755\t\t/opt/old\n"
+                'D\t0\t755\t\t/opt/bad"x\nD\tx\t755\t\t/opt/bad2\nC\t1\t/opt/app\nC\t\t/root/x\nssh: noise\n')
+        fo, co = parse_scan(scan)
+        assert len(fo) == 8 and co == {"/opt/app": True, "/root/x": False}, (fo, co)
+        items, locked, warns = folder_choices(fo, ["/mnt/My Photos", "/mnt/nas", "/mnt/gone"], ["/opt/old"], ["/opt/app"])
+        assert [p for p, _ in items] == ["/home/max", "/mnt/My Photos", "/opt/old", "/opt/private", "/opt/vault", "/opt/web"], items
+        assert dict(items)["/opt/private"].endswith("schon durch Linux-Rechte geschützt"), items
+        assert {items[i][0] for i in locked} == {"/home/max", "/mnt/My Photos", "/opt/old", "/opt/private", "/opt/vault"}, locked
+        assert len(warns) == 3 and all(any(p in w for w in warns) for p in ("/mnt/nas", "/mnt/gone", "/opt/app")), warns
+        assert overlaps("/opt", "/opt/app") and overlaps("/opt/app/x", "/opt/app") and not overlaps("/opt/app2", "/opt/app")
+        assert compose_names(["/opt/app", "/srv/app", "/srv/x y"], {"main": "/srv/app", "gone": "/z"}) == \
+            {"main": "/srv/app", "app": "/opt/app", "x-y": "/srv/x y"}
+        assert menu_key("up", 0, set(), 3, True) == (2, set()) and menu_key("down", 2, set(), 3, True) == (0, set())
+        assert menu_key(" ", 1, {1}, 3, True) == (1, set()) and menu_key("a", 0, {1}, 3, True) == (0, {0, 1, 2})
+        assert menu_key(" ", 1, set(), 3, False) == (1, set())
+        many = [(f"/opt/{'x' * 70}{i}", "enthält Geheimnisse") for i in range(40)]
+        for cur in (0, 20, 39):
+            ml = menu_lines("Frage " * 20, many, cur, {cur}, ("■", "□"), 60, 20, False)
+            assert len(ml) < 20 and all(cells(l) < 60 for l in ml), [cells(l) for l in ml]  # a wrapped line breaks the redraw
+            assert sum(l.startswith("› ■") for l in ml) == 1, ml
+        assert printable("a\033[2Jb\033]0;x\007\tc\r\n") == "a[2Jb]0;x\tc" and "\033" not in printable("\033[31mx")
+        # Overview: aligned, plain without color, every command has working --help
+        ov = overview(False)
+        rows = [l for l in ov.splitlines() if any(l.startswith(f"  {n} ") for g in COMMANDS.values() for n in g)]
+        assert len(rows) == 10 and all(l[20] == " " and l[21] != " " for l in rows), ov
+        assert max(map(len, ov.splitlines())) <= 100 and ANSI_RE.sub("", overview(True)) == ov
+        for name in (n for g in COMMANDS.values() for n in g):
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as h:
+                    main([name, "--help"])
+            except SystemExit as exc:
+                assert exc.code == 0 and f"pve-mcp {name}" in h.getvalue(), h.getvalue()
+        print("[PASS] 14. Assistent (Scan, Sperr-Vorschläge, Compose-Konflikte, Menü, Terminal-Schutz)")
     finally:
         CONFIG_DIR, STATE_DIR = saved
         shutil.rmtree(tmp, ignore_errors=True)
-    print("\nALLE 11 PVE-MCP-SELBSTTESTS BESTANDEN!")
+    print("\nALLE 14 PVE-MCP-SELBSTTESTS BESTANDEN!")
     return 0
+
+
+# Single source for the overview and for `pve-mcp <befehl> --help`: name -> (arguments, explanation)
+COMMANDS = {
+    "Container": {
+        "add": ("[VMID]", "Container verbinden oder Rechte und gesperrte Ordner ändern"),
+        "status": ("", "Alle Container mit Rechten, Verbindung und letzter KI-Aktion anzeigen"),
+        "check": ("VMID", "Verbindung zu einem Container testen (--all für alle)"),
+        "remove": ("VMID", "Container trennen und die KI-Benutzer darin löschen"),
+    },
+    "Notfall": {
+        "freeze": ("", "KI sofort aus allen Containern aussperren, Überwachung läuft weiter"),
+        "unfreeze": ("", "Sperre wieder aufheben"),
+    },
+    "Gateway einrichten": {
+        "doctor": ("", "Das ganze Gateway prüfen: Schlüssel, Zertifikate, Dienst, Rechte"),
+        "client-config": ("APP", "Konfiguration für claude-code, cursor, vscode oder desktop ausgeben"),
+        "token-help": ("", "Befehle für einen Proxmox-API-Token mit minimalen Rechten anzeigen"),
+        "pbs-init": ("", "Proxmox Backup Server anbinden (optional, nur lesend)"),
+    },
+}
+
+
+def overview(color: bool) -> str:
+    out = ["", f"{paint('Proxmox MCP Gateway', 'bold', on=color)}  •  legt fest, was die KI in deinen Containern darf", "",
+           f"  Neu hier? Starte mit {paint('pve-mcp add', 'cyan', 'bold', on=color)}. Der Assistent führt dich durch alles."]
+    for title, cmds in COMMANDS.items():
+        out += ["", paint(title, "bold", on=color)]
+        for name, (args, text) in cmds.items():
+            out.append(f"  {paint(name, 'cyan', on=color)} {args}".ljust(21 + len(paint(name, 'cyan', on=color)) - len(name)) + text)
+    out += ["", paint("Rechte für Container", "bold", on=color),
+            "  Diagnose           Befehle als normaler Benutzer, ohne root",
+            "  Wartung            zusätzlich Dienste neu starten, Updates, Docker Compose",
+            "", paint("Beispiele", "bold", on=color),
+            "  pve-mcp add 121              Container 121 verbinden oder ändern",
+            "  pve-mcp check --all          alle verbundenen Container testen",
+            '  pve-mcp freeze --reason "Verdacht"',
+            "", paint("Alle Optionen eines Befehls: pve-mcp add --help", "dim", on=color), ""]
+    return "\n".join(out)
 
 
 def main(argv=None) -> int:
@@ -1298,33 +2151,37 @@ def main(argv=None) -> int:
         argv = sys.argv[1:]
     if argv == ["--selftest"]:
         return selftest()
-    p = argparse.ArgumentParser(prog="pve-mcp", description="Host-freies Enrollment für den Proxmox-MCP-Gateway")
+    p = argparse.ArgumentParser(prog="pve-mcp", usage="pve-mcp <befehl> [optionen]")
+    p.format_help = lambda: overview(use_color())
     p.add_argument("--selftest", action="store_true", help="Offline-Selbsttest")
-    sub = p.add_subparsers(dest="cmd")
-    s = sub.add_parser("status")
-    s.add_argument("--json", action="store_true")
-    s = sub.add_parser("add")
-    s.add_argument("vmid", type=int)
-    s.add_argument("--ops", action="store_true")
-    s.add_argument("--protect", action="append", default=[])
-    s.add_argument("--compose", action="append", default=[])
-    s.add_argument("--deny-logs", action="store_true")
-    s.add_argument("--ip")
-    s.add_argument("--yes", action="store_true", help="Mountpoint-Vorschläge ohne Rückfrage sperren")
-    s = sub.add_parser("check")
-    s.add_argument("vmid", type=int, nargs="?")
-    s.add_argument("--all", action="store_true")
-    s = sub.add_parser("remove")
-    s.add_argument("vmid", type=int)
-    s.add_argument("--keep-users", action="store_true")
-    s = sub.add_parser("freeze", help="Sofortiger Kill-Switch für alle CT-SSH- & Broker-Aufrufe")
-    s.add_argument("--reason", default="", help="Optionaler Grund für FREEZE")
-    sub.add_parser("unfreeze", help="FREEZE-Kill-Switch wieder aufheben")
-    s = sub.add_parser("doctor", help="Prüft die komplette Vertrauenskette auf dem Gateway")
-    s.add_argument("--json", action="store_true")
-    s = sub.add_parser("client-config", help="Gibt fertige MCP-Client-Konfiguration ohne Bearer-Leak aus")
-    s.add_argument("client", choices=("claude-code", "cursor", "vscode", "desktop"))
-    sub.add_parser("token-help", help="Zeigt minimale pveum-Befehle für den Proxmox-Host")
+    sub = p.add_subparsers(dest="cmd", prog="pve-mcp")
+    cmds = {name: sub.add_parser(name, description=text) for group in COMMANDS.values() for name, (_, text) in group.items()}
+    vmid_help = "Nummer des Containers in Proxmox, z. B. 121"
+    s = cmds["status"]
+    s.add_argument("--json", action="store_true", help="Ausgabe als JSON für Skripte")
+    s = cmds["add"]
+    s.add_argument("vmid", type=int, nargs="?", metavar="VMID", help=vmid_help + " (ohne Angabe: Auswahlliste)")
+    s.add_argument("--ops", action="store_true", help="Wartung erlauben: Dienste neu starten, Updates, Docker Compose")
+    s.add_argument("--protect", action="append", default=[], metavar="ORDNER", help="Ordner für die KI sperren (mehrfach möglich)")
+    s.add_argument("--compose", action="append", default=[], metavar="NAME=ORDNER",
+                   help="Compose-Projekt freigeben, nur mit --ops (mehrfach möglich)")
+    s.add_argument("--deny-logs", action="store_true", help="Compose-Logs für die KI sperren")
+    s.add_argument("--ip", help="IP des Containers, falls sie nicht erkannt wird")
+    s.add_argument("--yes", action="store_true", help="Keine Fragen zu Rechten und Ordnern: Vorschläge sperren")
+    s.add_argument("--prepare", action="store_true", help=argparse.SUPPRESS)  # used by add-ct.sh
+    s.add_argument("--resume", metavar="FINGERPRINT", help=argparse.SUPPRESS)  # used by add-ct.sh
+    s = cmds["check"]
+    s.add_argument("vmid", type=int, nargs="?", metavar="VMID", help=vmid_help)
+    s.add_argument("--all", action="store_true", help="Alle verbundenen Container prüfen")
+    s = cmds["remove"]
+    s.add_argument("vmid", type=int, metavar="VMID", help=vmid_help)
+    s.add_argument("--keep-users", action="store_true", help="Nur auf dem Gateway entfernen, Benutzer im Container behalten")
+    s = cmds["freeze"]
+    s.add_argument("--reason", default="", metavar="TEXT", help="Grund, wird in status angezeigt")
+    s = cmds["doctor"]
+    s.add_argument("--json", action="store_true", help="Ausgabe als JSON für Skripte")
+    s = cmds["client-config"]
+    s.add_argument("client", choices=("claude-code", "cursor", "vscode", "desktop"), help="Programm, das sich verbinden soll")
     a = p.parse_args(argv)
     if a.selftest:
         return selftest()
@@ -1340,7 +2197,7 @@ def main(argv=None) -> int:
     global COLOR
     COLOR = use_color()
     err_on = use_color(sys.stderr)
-    if not getattr(a, "json", False) and a.cmd not in ("client-config", "token-help"):
+    if not getattr(a, "json", False) and not getattr(a, "prepare", False) and a.cmd not in ("client-config", "token-help"):
         banner()
     handlers = {
         "status": cmd_status,
@@ -1350,16 +2207,17 @@ def main(argv=None) -> int:
         "freeze": cmd_freeze,
         "unfreeze": cmd_unfreeze,
         "doctor": cmd_doctor,
+        "pbs-init": cmd_pbs_init,
         "client-config": cmd_client_config,
         "token-help": cmd_token_help,
     }
     try:
         return handlers[a.cmd](a)
     except (CliError, ValueError, OSError, subprocess.SubprocessError) as exc:
-        print(paint(f"\n✖ FEHLER: {exc}", "red", "bold", on=err_on), file=sys.stderr)
+        print(paint(f"\n✗ FEHLER: {exc}", "red", "bold", on=err_on), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print(paint("\n✖ Abgebrochen.", "red", on=err_on), file=sys.stderr)
+        print(paint("\n✗ Abgebrochen.", "red", on=err_on), file=sys.stderr)
         return 130
 
 

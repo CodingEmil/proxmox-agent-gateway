@@ -18,6 +18,7 @@ DENY_LOGS=0
 UNINSTALL=0
 REMOVE_ENROLL_KEY=0
 PROTECT_PATHS=()
+UNPROTECT_PATHS=()
 COMPOSE_ENTRIES=()
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -28,12 +29,12 @@ else
   BL="" GN="" RD="" YW="" BD="" DM="" CL=""
 fi
 RULE="──────────────────────────────────────────────────────────"
-banner() { printf '\n%s╭%s╮%s\n   %s  %sProxmox MCP%s  •  %s\n%s╰%s╯%s\n\n' \
-  "$BL" "$RULE" "$CL" "$1" "$BD" "$CL" "$2" "$BL" "$RULE" "$CL"; }
-msg_info()  { printf ' %s➜%s %s\n' "$BL" "$CL" "$1"; }
-msg_ok()    { printf ' %s✔%s %s\n' "$GN" "$CL" "$1"; }
-msg_warn()  { printf ' %s⚠ %s%s\n' "$YW" "$1" "$CL"; }
-msg_error() { printf ' %s✖ FEHLER:%s %s\n' "$RD$BD" "$CL" "$1" >&2; }
+banner() { printf '\n%s╭%s╮%s\n   %sProxmox MCP%s  •  %s\n%s╰%s╯%s\n\n' \
+  "$BL" "$RULE" "$CL" "$BD" "$CL" "$1" "$BL" "$RULE" "$CL"; }
+msg_info()  { printf ' %s→%s %s\n' "$BL" "$CL" "$1"; }
+msg_ok()    { printf ' %s✓%s %s\n' "$GN" "$CL" "$1"; }
+msg_warn()  { printf ' %s! %s%s\n' "$YW" "$1" "$CL"; }
+msg_error() { printf ' %s✗ FEHLER:%s %s\n' "$RD$BD" "$CL" "$1" >&2; }
 die() { msg_error "$1"; exit 1; }
 
 while [[ $# -gt 0 ]]; do
@@ -42,6 +43,7 @@ while [[ $# -gt 0 ]]; do
     --pubkey) AI_PUBKEY="$2"; shift 2 ;;
     --broker-pubkey) BROKER_PUBKEY="$2"; shift 2 ;;
     --protect) PROTECT_PATHS+=("$2"); shift 2 ;;
+    --unprotect) UNPROTECT_PATHS+=("$2"); shift 2 ;;
     --compose) COMPOSE_ENTRIES+=("$2"); shift 2 ;;
     --ops) ENABLE_OPS=1; shift ;;
     --deny-logs) DENY_LOGS=1; shift ;;
@@ -64,31 +66,37 @@ remove_enroll_key() {
 # EXIT trap: the bootstrap key is removed even if enrollment fails halfway.
 [[ "$REMOVE_ENROLL_KEY" -eq 1 ]] && trap remove_enroll_key EXIT
 
+remove_user() {
+  if id "$1" >/dev/null 2>&1; then
+    [[ "$(id -u "$1")" == "0" ]] && die "$1 hat UID 0 – Löschen verweigert!"
+    pkill -KILL -u "$1" 2>/dev/null || true
+    userdel -r "$1" 2>/dev/null || userdel "$1"
+    rm -rf "/home/$1"
+    msg_ok "Benutzer $1 entfernt"
+  fi
+}
+remove_broker() {
+  remove_user ai-broker
+  rm -rf /usr/local/sbin/ct-ops-broker /etc/ct-ops-broker /etc/sudoers.d/ai-broker
+}
+
 if [[ "$UNINSTALL" -eq 1 ]]; then
-  banner "🧹" "Container-Deinstallation"
+  banner "Container-Deinstallation"
   msg_info "Entferne Zugänge ai-ops / ai-broker ..."
-  for u in ai-ops ai-broker; do
-    if id "$u" >/dev/null 2>&1; then
-      [[ "$(id -u "$u")" == "0" ]] && die "$u hat UID 0 – Löschen verweigert!"
-      pkill -KILL -u "$u" 2>/dev/null || true
-      userdel -r "$u" 2>/dev/null || userdel "$u"
-      rm -rf "/home/$u"
-      msg_ok "Benutzer $u entfernt"
-    fi
-  done
-  rm -rf /usr/local/sbin/ai-ops-exec /usr/local/sbin/ct-ops-broker /etc/ct-ops-broker \
-    /etc/sudoers.d/ai-broker /etc/security/limits.d/ai-ops.conf /etc/systemd/logind.conf.d/ai-ops.conf
+  remove_user ai-ops
+  remove_broker
+  rm -rf /usr/local/sbin/ai-ops-exec /etc/security/limits.d/ai-ops.conf /etc/systemd/logind.conf.d/ai-ops.conf
   msg_ok "Wrapper, Broker, sudoers, Limits und logind-Konfiguration entfernt"
   for deny_file in /etc/cron.deny /etc/at.deny; do
     if [[ -f "$deny_file" ]]; then sed -i '/^ai-ops$/d' "$deny_file"; fi
   done
   msg_ok "cron/at-Sperreinträge bereinigt"
   msg_info "${DM}Hinweis: verbliebene ACL-Einträge für die gelöschte UID 49150 sind wirkungslos.${CL}"
-  printf '\n %s✔ Deinstallation abgeschlossen.%s\n' "$GN$BD" "$CL"
+  printf '\n %s✓ Deinstallation abgeschlossen.%s\n' "$GN$BD" "$CL"
   exit 0
 fi
 
-for p in "${PROTECT_PATHS[@]}" "${COMPOSE_ENTRIES[@]}"; do
+for p in "${PROTECT_PATHS[@]}" "${UNPROTECT_PATHS[@]}" "${COMPOSE_ENTRIES[@]}"; do
   if [[ "$p" == *[[:cntrl:]]* || "$p" == *'"'* || "$p" == *'\'* ]]; then
     die "Ungültige Zeichen in Pfad-Argument"
   fi
@@ -99,7 +107,7 @@ if [[ -z "$MCP_IP" || -z "$AI_PUBKEY" ]]; then
   exit 1
 fi
 
-banner "🛡️" "Container-Einrichtung"
+banner "Container-Einrichtung"
 msg_info "Prüfe Pakete (openssh-server, acl, procps) ..."
 MISSING=()
 command -v sshd >/dev/null 2>&1 || MISSING+=(openssh-server)
@@ -182,7 +190,7 @@ chown root:root /home/ai-ops/.ssh/authorized_keys
 chmod 0644 /home/ai-ops/.ssh/authorized_keys
 msg_ok "ai-ops-exec + authorized_keys (from=$MCP_IP, restrict) installiert"
 
-msg_info "🔒 Setze ACL-Ordnerschutz ..."
+msg_info "Setze ACL-Ordnerschutz ..."
 for ppath in "${PROTECT_PATHS[@]}"; do
   if [[ ! -e "$ppath" ]]; then
     die "Geschützter Pfad existiert nicht: $ppath"
@@ -205,15 +213,25 @@ for ppath in "${PROTECT_PATHS[@]}"; do
     [[ "$cur" == "/" ]] && break
     cur="$(dirname "$cur")"
   done
-  setfacl -m u:ai-ops:--- "$ppath"
+  setfacl -m u:ai-ops:--- "$ppath" \
+    || die "$ppath kann nicht gesperrt werden (Dateisystem ohne ACLs oder Besitzer liegt auf dem Proxmox-Host)"
   if runuser -u ai-ops -- test -r "$ppath"; then
     die "ai-ops kann $ppath nach setfacl noch lesen!"
   fi
-  msg_ok "🔒 Gesperrt: $ppath (EACCES für ai-ops geprüft)"
+  msg_ok "Gesperrt: $ppath (EACCES für ai-ops geprüft)"
 done
 [[ ${#PROTECT_PATHS[@]} -eq 0 ]] && msg_info "${DM}Keine geschützten Ordner angegeben${CL}"
 
-if [[ "$ENABLE_OPS" -eq 1 ]]; then
+for ppath in "${UNPROTECT_PATHS[@]}"; do
+  if [[ -e "$ppath" && ! -L "$ppath" ]]; then
+    setfacl -x u:ai-ops "$ppath"
+    msg_ok "Sperre aufgehoben: $ppath"
+  fi
+done
+
+if [[ "$ENABLE_OPS" -eq 0 ]]; then
+  remove_broker  # also revokes maintenance rights when a CT goes from ops back to unprivileged
+else
   if [[ -z "$BROKER_PUBKEY" ]]; then
     die "--ops benötigt --broker-pubkey '<BROKER_ED25519_PUBKEY>'"
   fi
@@ -240,13 +258,13 @@ EOF
 
   # Secret-sweep compose dirs + write /etc/ct-ops-broker/config.json
   install -d -m 0755 -o root -g root /etc/ct-ops-broker
-  python3 - "$ENABLE_OPS" "$DENY_LOGS" "${PROTECT_PATHS[*]:-}" "${COMPOSE_ENTRIES[*]:-}" <<'PY'
+  python3 - "$ENABLE_OPS" "$DENY_LOGS" "$(printf '%s\n' "${PROTECT_PATHS[@]}")" "$(printf '%s\n' "${COMPOSE_ENTRIES[@]}")" <<'PY'
 import json, os, subprocess, sys
 ops_enabled = sys.argv[1] == "1"
 deny_logs = sys.argv[2] == "1"
-protect = [p for p in sys.argv[3].split() if p]
+protect = [p for p in sys.argv[3].split("\n") if p]
 compose = {}
-for item in sys.argv[4].split():
+for item in sys.argv[4].split("\n"):
     if "=" in item:
         k, v = item.split("=", 1)
         compose[k] = v
@@ -271,11 +289,11 @@ CT_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="
 ACCESS=unprivileged
 [[ "$ENABLE_OPS" -eq 1 ]] && ACCESS=ops
 printf '\n%s╭%s╮%s\n' "$GN" "$RULE" "$CL"
-printf '   %s✔ Container eingerichtet%s  %s(0 Änderungen am Proxmox-Host)%s\n' "$GN$BD" "$CL" "$DM" "$CL"
+printf '   %s✓ Container eingerichtet%s  %s(0 Änderungen am Proxmox-Host)%s\n' "$GN$BD" "$CL" "$DM" "$CL"
 printf '   Container-IP : %s\n' "${CT_IP:-<unbekannt>}"
 printf '   Modus        : %s\n' "$ACCESS"
 printf '   Geschützt    : %s\n' "${PROTECT_PATHS[*]:-–}"
-printf '   🔑 SSH-Hostkey (in Gateway ct_known_hosts pinnen):\n'
+printf '   SSH-Hostkey (in Gateway ct_known_hosts pinnen):\n'
 awk -v ip="${CT_IP:-<CT_IP>}" '{print "   " ip, $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub
 printf '%s╰%s╯%s\n' "$GN" "$RULE" "$CL"
 
