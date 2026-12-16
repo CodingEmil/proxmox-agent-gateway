@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" role="img" aria-label="How AI client, gateway, Proxmox and containers are connected" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif">
+  <defs>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" fill="#58a6ff"/></marker>
+    <marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" fill="#f0883e"/></marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" fill="#3fb950"/></marker>
+  </defs>
+  <rect x=".5" y=".5" width="1199" height="559" rx="14" fill="#0d1117" stroke="#30363d"/>
+
+  <g fill="none" stroke-width="2.5">
+    <path d="M270 280H408" stroke="#58a6ff" marker-end="url(#b)"/>
+    <path d="M690 225H745Q765 225 765 205V97Q765 77 785 77H828" stroke="#f0883e" marker-end="url(#o)"/>
+    <path d="M765 197Q765 187 785 187H828" stroke="#f0883e" stroke-dasharray="7 5" marker-end="url(#o)"/>
+    <path d="M690 297H828" stroke="#3fb950" marker-end="url(#g)"/>
+    <path d="M690 335H745Q765 335 765 355V387Q765 407 785 407H828" stroke="#3fb950" marker-end="url(#g)"/>
+    <path d="M620 380V487Q620 507 640 507H828" stroke="#f85149" stroke-dasharray="7 5"/>
+  </g>
+  <path d="m712 498 18 18m0-18-18 18" stroke="#f85149" stroke-width="3.5"/>
+
+  <g fill="#161b22" stroke-width="2">
+    <rect x="40" y="225" width="230" height="110" rx="12" stroke="#58a6ff"/>
+    <rect x="410" y="180" width="280" height="200" rx="12" stroke="#f0883e"/>
+    <rect x="830" y="32" width="330" height="90" rx="12" stroke="#f0883e"/>
+    <rect x="830" y="142" width="330" height="90" rx="12" stroke="#f0883e" stroke-dasharray="7 5"/>
+    <rect x="830" y="252" width="330" height="90" rx="12" stroke="#3fb950"/>
+    <rect x="830" y="362" width="330" height="90" rx="12" stroke="#3fb950"/>
+    <rect x="830" y="472" width="330" height="70" rx="12" stroke="#f85149" stroke-dasharray="7 5"/>
+  </g>
+
+  <g fill="#f0f6fc" font-size="20" font-weight="600">
+    <text x="62" y="272">AI client</text>
+    <text x="432" y="220">Gateway LXC</text>
+    <text x="852" y="70">Proxmox VE host</text>
+    <text x="852" y="180">Proxmox Backup Server</text>
+    <text x="852" y="290">Diagnosis LXC (unprivileged)</text>
+    <text x="852" y="400">Maintenance LXC (ops)</text>
+    <text x="852" y="503">Every other LXC</text>
+  </g>
+  <g fill="#9da7b3" font-size="15.5">
+    <text x="62" y="300">Claude Code, Cursor,</text><text x="62" y="320">VS Code, Desktop</text>
+    <text x="432" y="252">server.py  answers the AI</text>
+    <text x="432" y="278">pve-mcp  is run by you</text>
+    <text x="432" y="304">targets.json  holds the rules</text>
+    <text x="432" y="330">audit.jsonl  logs container calls</text>
+    <text x="432" y="356">FREEZE  stops container access</text>
+    <text x="852" y="98">Audit token, no SSH, no files</text>
+    <text x="852" y="208">Optional, audit token only</text>
+    <text x="852" y="318">Shell as ai-ops, locked folders by ACL</text>
+    <text x="852" y="428">Plus ai-broker: restart, update, Compose</text>
+    <text x="852" y="527">Visible in lists, shell refused</text>
+  </g>
+  <g font-size="14" text-anchor="middle">
+    <text x="339" y="266" fill="#58a6ff">HTTPS :8443</text>
+    <text x="339" y="304" fill="#58a6ff">+ bearer</text>
+    <text x="796" y="64" fill="#f0883e">:8006</text>
+    <text x="796" y="174" fill="#f0883e">:8007</text>
+    <text x="728" y="287" fill="#3fb950">SSH</text>
+    <text x="728" y="325" fill="#3fb950">SSH</text>
+  </g>
+</svg>
