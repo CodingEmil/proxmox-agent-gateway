@@ -1,0 +1,2 @@
+# Scripts run on Linux: CRLF breaks them when copied from a Windows checkout
+* text=auto eol=lf

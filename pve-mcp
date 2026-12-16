@@ -51,7 +51,6 @@ except ImportError:  # Windows: only --selftest is meant to run there
 CONFIG_DIR = Path("/etc/proxmox-mcp")
 STATE_DIR = Path("/var/lib/proxmox-mcp")
 OPT_DIR = Path("/opt/proxmox-mcp")
-RUN_DIR = Path("/run/pve-mcp")
 
 
 def _load_env_file(path: Path) -> None:
@@ -87,7 +86,6 @@ ENROLL_COMMENT = "pve-mcp-enroll"
 BOOTSTRAP_TTL_MIN = 15
 
 HOST_KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]+={0,3}$")
-FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
 # Same limits as enroll-ct.sh: absolute, no control characters, quotes or backslashes
 SAFE_PATH_RE = re.compile(r'^/[^\x00-\x1f\x7f-\x9f"\\]+$')
 COMPOSE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}=/[^\s]*$")
@@ -667,39 +665,23 @@ def new_enroll_key(folder: Path) -> str:
     return " ".join((folder / "enroll_key.pub").read_text().split()[:3])
 
 
-def enroll_dir(vmid: int) -> Path:
-    return RUN_DIR / f"enroll-{vmid}"
-
-
 @contextlib.contextmanager
-def root_session(ip: str, vmid: int, name: str, trusted_fp: str | None = None):
-    """Yield (remote, host_key): temporary root SSH into the target CT via a 15-minute throwaway key.
-
-    trusted_fp: add-ct.sh on the Proxmox host already installed the key made by `add --prepare`
-    and read the host key fingerprint through `pct exec`, so nobody has to paste or compare.
-    """
-    tmp = enroll_dir(vmid) if trusted_fp else Path(tempfile.mkdtemp(prefix="pve-mcp-"))
+def root_session(ip: str, vmid: int, name: str):
+    """Yield (remote, host_key): temporary root SSH into the target CT via a 15-minute throwaway key."""
+    tmp = Path(tempfile.mkdtemp(prefix="pve-mcp-"))
     try:
-        if trusted_fp:
-            if not (tmp / "enroll_key").is_file():
-                raise CliError(f"Kein vorbereiteter Einmal-Schlüssel für CT {vmid} – add-ct.sh erneut starten")
-            host_key = keyscan(ip)
-            if fingerprint(host_key) != trusted_fp:
-                raise CliError(f"Hostkey von {ip} passt nicht zu CT {vmid} – Abbruch (falsche IP oder Angriff im Netz).")
-            ok("Verbindung über den Proxmox-Host vorbereitet, Hostkey geprüft")
-        else:
-            pub = new_enroll_key(tmp)
-            target = f"CT {vmid} ({name})"
-            info(f"Öffne die Konsole von {paint(target, 'bold')} in einem zweiten Fenster und füge dort als root ein:\n")
-            print(bootstrap_block(bootstrap_oneliner(pub, mcp_ip()), target, COLOR))
-            print(paint("Die letzte Zeile der Ausgabe dort zeigt den Hostkey-Fingerprint (SHA256:...).", "dim"))
-            input(f"\n{paint('↵', 'cyan', 'bold')} Danach Enter drücken ... ")
-            host_key = keyscan(ip)
-            print("\n" + box([f"Hostkey-Fingerprint von {target}, {ip}:",
-                              "   " + paint(fingerprint(host_key), "bold"),
-                              paint(f"   Muss mit der letzten Zeile der Ausgabe in CT {vmid} übereinstimmen.", "dim")], "yellow"))
-            if not ask(f"{paint('?', 'yellow', 'bold')} Stimmt der Fingerprint überein? [j/N] "):
-                raise CliError("Abgebrochen: Hostkey nicht bestätigt (kein TOFU). Der Einmal-Schlüssel verfällt von selbst.")
+        pub = new_enroll_key(tmp)
+        target = f"CT {vmid} ({name})"
+        info(f"Öffne die Konsole von {paint(target, 'bold')} in einem zweiten Fenster und füge dort als root ein:\n")
+        print(bootstrap_block(bootstrap_oneliner(pub, mcp_ip()), target, COLOR))
+        print(paint("Die letzte Zeile der Ausgabe dort zeigt den Hostkey-Fingerprint (SHA256:...).", "dim"))
+        input(f"\n{paint('↵', 'cyan', 'bold')} Danach Enter drücken ... ")
+        host_key = keyscan(ip)
+        print("\n" + box([f"Hostkey-Fingerprint von {target}, {ip}:",
+                          "   " + paint(fingerprint(host_key), "bold"),
+                          paint(f"   Muss mit der letzten Zeile der Ausgabe in CT {vmid} übereinstimmen.", "dim")], "yellow"))
+        if not ask(f"{paint('?', 'yellow', 'bold')} Stimmt der Fingerprint überein? [j/N] "):
+            raise CliError("Abgebrochen: Hostkey nicht bestätigt (kein TOFU). Der Einmal-Schlüssel verfällt von selbst.")
         kh = tmp / "known_hosts"
         kh.write_text(f"{ip} {host_key}\n")
 
@@ -931,16 +913,6 @@ def inspect_ct(vmid: int, ip_override: str | None, targets: dict) -> tuple[str, 
     return ip, config.get("hostname") or guest.get("name") or "", config
 
 
-def prepare_key(vmid: int) -> int:
-    """Machine interface for add-ct.sh: create the throwaway key and print only its public half."""
-    folder = enroll_dir(vmid)
-    shutil.rmtree(folder, ignore_errors=True)
-    RUN_DIR.mkdir(mode=0o700, exist_ok=True)
-    folder.mkdir(mode=0o700)
-    print(f"PUBKEY {' '.join(new_enroll_key(folder).split()[:2])}\nFROM {mcp_ip()}")
-    return 0
-
-
 def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> tuple[bool, dict[str, str], list[str]]:
     """Returns (ops, compose projects, protected paths)."""
     old_protect = [p for p in old.get("protect_paths") or [] if SAFE_PATH_RE.fullmatch(str(p))]
@@ -1007,15 +979,10 @@ def cmd_add(a) -> int:
             raise CliError(f"Ungültiges --compose '{c}' (erwartet projekt=/pfad)")
     if a.compose and not a.ops:
         raise CliError("--compose benötigt --ops")
-    if a.resume and not FINGERPRINT_RE.fullmatch(a.resume):
-        raise CliError("--resume erwartet einen SHA256-Fingerprint")
     interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.yes
     targets = load_targets()
-    if a.vmid is None and (not interactive or a.prepare or a.resume):
+    if a.vmid is None and not interactive:
         raise CliError("VMID fehlt: pve-mcp add <vmid>")
-    if a.prepare:
-        inspect_ct(a.vmid, a.ip, targets)
-        return prepare_key(a.vmid)
 
     step(1, 5, "Container auswählen")
     vmid = pick_vmid(targets) if a.vmid is None else a.vmid
@@ -1027,7 +994,7 @@ def cmd_add(a) -> int:
     state = tcp22(ip)
     if state != "ok":
         raise CliError(firewall_help(state, mcp_ip(), ip))
-    with root_session(ip, vmid, name, a.resume) as (remote, scanned):
+    with root_session(ip, vmid, name) as (remote, scanned):
         step(3, 5, "Zugriff festlegen")
         ops, compose, protect = choose_access(a, remote, config, old, interactive)
         deny_logs = a.deny_logs or (interactive and bool(old.get("deny_logs")))
@@ -2168,8 +2135,6 @@ def main(argv=None) -> int:
     s.add_argument("--deny-logs", action="store_true", help="Compose-Logs für die KI sperren")
     s.add_argument("--ip", help="IP des Containers, falls sie nicht erkannt wird")
     s.add_argument("--yes", action="store_true", help="Keine Fragen zu Rechten und Ordnern: Vorschläge sperren")
-    s.add_argument("--prepare", action="store_true", help=argparse.SUPPRESS)  # used by add-ct.sh
-    s.add_argument("--resume", metavar="FINGERPRINT", help=argparse.SUPPRESS)  # used by add-ct.sh
     s = cmds["check"]
     s.add_argument("vmid", type=int, nargs="?", metavar="VMID", help=vmid_help)
     s.add_argument("--all", action="store_true", help="Alle verbundenen Container prüfen")
@@ -2197,7 +2162,7 @@ def main(argv=None) -> int:
     global COLOR
     COLOR = use_color()
     err_on = use_color(sys.stderr)
-    if not getattr(a, "json", False) and not getattr(a, "prepare", False) and a.cmd not in ("client-config", "token-help"):
+    if not getattr(a, "json", False) and a.cmd not in ("client-config", "token-help"):
         banner()
     handlers = {
         "status": cmd_status,

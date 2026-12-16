@@ -274,44 +274,6 @@ def run_pve_mcp_selftest():
     print("[PASS] 13. pve-mcp --selftest (14 CLI tests)")
 
 
-def run_add_ct_test():
-    """add-ct.sh runs as root on the Proxmox host: replies from the gateway CT must never be trusted."""
-    import os
-    import subprocess
-    key = "ssh-ed25519 " + "A" * 68
-    fp = "SHA256:" + "b" * 43
-    stub = """#!/bin/bash
-[ "$1" = list ] && { printf 'VMID Status Lock Name\\n121 running app\\n199 running gw\\n'; exit; }
-echo "$*" | tr '\\n' ' ' >> "$LOG"; echo >> "$LOG"
-case "$*" in
-  *--prepare*) printf '%b' "$REPLY_GW" ;;
-  "exec 121 -- sh"*) echo "256 $FP root@app (ED25519)" ;;
-esac
-"""
-    with tempfile.TemporaryDirectory() as tmp:
-        for name, text in (("pct", stub), ("id", "#!/bin/sh\necho 0\n")):
-            (Path(tmp) / name).write_text(text)
-            (Path(tmp) / name).chmod(0o755)
-        log = Path(tmp) / "log"
-
-        def run(reply):
-            log.write_text("")
-            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "LOG": str(log), "REPLY_GW": reply, "FP": fp}
-            proc = subprocess.run(["bash", str(ROOT / "add-ct.sh"), "121", "--gateway", "199", "--ops", "--protect", "/a b"],
-                                  env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
-            return proc.returncode, log.read_text()
-
-        for bad in ("", f"PUBKEY {key}\\nFROM 1.2.3.4\\\" x", f"PUBKEY {key} $(id)\\nFROM 192.0.2.1", f"PUBKEY {key}\\n",
-                    f"PUBKEY {key}\\nPUBKEY {key}\\nFROM 192.0.2.1", "PUBKEY ssh-rsa AAAA\\nFROM 192.0.2.1"):
-            rc, calls = run(bad)
-            assert rc == 1 and "exec 121" not in calls, (bad, calls)
-        rc, calls = run(f"PUBKEY {key}\\r\\nFROM 192.0.2.1\\r\\n")
-        assert rc == 0 and f"add 121 --resume {fp} --ops --protect /a b" in calls, calls
-        assert 'from="192.0.2.1",no-pty' in calls and calls.count("exec 121 -- sed -i /pve-mcp-enroll/d") == 1, calls
-        assert "exec 199 -- rm -rf /run/pve-mcp/enroll-121" in calls, calls
-    print("[PASS] 28. add-ct.sh rejects forged gateway replies and always removes the temporary key")
-
-
 def run_upid_regex_test():
     tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
     pattern = None
@@ -847,9 +809,8 @@ if __name__ == "__main__":
     try:
         import fcntl  # noqa: F401  (ct-ops-broker is Linux-only)
         run_offline_tests()
-        run_add_ct_test()
     except ImportError:
-        print("[SKIP] 1-12, 28. Broker and add-ct.sh tests need Linux (fcntl/select on pipes); run them on Linux/WSL")
+        print("[SKIP] 1-12. Broker tests need Linux (fcntl/select on pipes); run them on Linux/WSL")
     run_pve_mcp_selftest()
     run_upid_regex_test()
     run_pbs_offline_tests()

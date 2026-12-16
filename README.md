@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/Host_files-0-087F70" alt="Zero host files">
   <img src="https://img.shields.io/badge/Linux-POSIX_ACLs-087F70" alt="Linux POSIX ACLs">
   <img src="https://img.shields.io/badge/CLI_%2B_broker-Python_stdlib-3776AB" alt="Python standard library CLI and broker">
-  <img src="https://img.shields.io/badge/Offline_tests-12_%2B_14_%2B_15-6555A5" alt="12 broker, 14 CLI and 15 server, PBS and add-ct tests">
+  <img src="https://img.shields.io/badge/Offline_tests-12_%2B_14_%2B_14-6555A5" alt="12 broker, 14 CLI and 14 server and PBS tests">
 </p>
 <p align="center">
   <a href="#why-this-exists">Why this exists</a> ·
@@ -54,15 +54,17 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 ```mermaid
 sequenceDiagram
     actor Admin as Operator
-    participant PVE as Proxmox host shell
     participant GW as Gateway LXC
     participant CT as Target LXC
-    Admin->>PVE: add-ct.sh, pick a container
-    PVE->>GW: pct exec: check guest, create 15-minute key
-    GW-->>PVE: Public key
-    PVE->>CT: pct exec: install key, read host key fingerprint
-    PVE->>GW: pct exec: start wizard with fingerprint
-    GW->>CT: Verify host key, scan folders and Compose projects (read-only)
+    Admin->>GW: pve-mcp add, pick a container
+    GW->>GW: Check guest, create 15-minute key
+    GW-->>Admin: Print one line to paste
+    Admin->>CT: Paste once in the root console
+    CT-->>Admin: Show host key fingerprint
+    GW->>CT: Scan SSH host key
+    GW-->>Admin: Show scanned fingerprint
+    Admin->>GW: Confirm only if both fingerprints match
+    GW->>CT: Scan folders and Compose projects (read-only)
     GW-->>Admin: Suggest rights, projects and folders to lock
     Admin->>GW: Adjust and confirm
     GW->>CT: Run enroll-ct.sh, create users, set ACLs, remove key
@@ -70,11 +72,7 @@ sequenceDiagram
     GW->>CT: Test shell and optional broker
 ```
 
-Without host access, `pve-mcp add` runs the same wizard on the gateway. You paste one line into the target console and compare its fingerprint yourself.
-
 The temporary root key is restricted to the gateway IP, with forwarding and PTY disabled. Its private half stays in a `0700` directory on the gateway. It is removed after setup, on errors and when you abort the wizard. If you paste the line but never confirm the fingerprint, it stays in `authorized_keys` and expires after 15 minutes.
-
-`add-ct.sh` stores nothing on the host and opens no access to it. It runs as root there, so read it first. Replies from the gateway are validated as data and never executed.
 
 ## Live CLI experience
 
@@ -159,13 +157,13 @@ systemctl status proxmox-mcp.service
 
 ### 2. Enroll a target LXC
 
-Use an unprivileged Debian or Ubuntu container that allows root **public-key** login, which is the default. Run this in the **Proxmox host shell**:
+Use an unprivileged Debian or Ubuntu container with `openssh-server` that allows root **public-key** login, which is the default. Run this on the **gateway**:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-pi-agent/master/add-ct.sh)"
+pve-mcp add
 ```
 
-It finds the gateway, lets you pick a container, installs OpenSSH if needed and starts the wizard:
+Pick a container, paste the printed line into its root console and compare the fingerprint. The wizard then suggests what to lock:
 
 ```text
 ? Welche Ordner soll die KI NICHT lesen dürfen?
@@ -179,11 +177,11 @@ It finds the gateway, lets you pick a container, installs OpenSSH if needed and 
 
 Mounted storage, home directories and folders with readable secrets are preselected. Folders marked `□ offen` keep their normal Linux permissions. The wizard also asks for the access tier and finds Compose projects. Run it again for the same container to change or unlock something.
 
-| Situation | Command |
-|---|---|
-| Gateway and target on different nodes, or no host access | `pve-mcp add` on the gateway |
-| Several gateways on one host | Append `_ 121 --gateway 199` |
-| No questions about rights and folders | `pve-mcp add 121 --ops --compose app=/opt/app --protect /opt/secret --yes` |
+To skip the questions about rights and folders, pass them as options:
+
+```bash
+pve-mcp add 121 --ops --compose app=/opt/app --protect /opt/secret --yes
+```
 
 - A folder that overlaps a managed Compose project cannot be locked as a whole. Its `.env`, `*.key` and `*.pem` files are locked individually, up to two levels deep.
 - Bind mounts owned by a host user cannot be locked from inside the container. The wizard warns you. Use host permissions instead.
@@ -326,7 +324,7 @@ Fresh enrollments default to `snapshot_before_change: false`. Enable it per VMID
 Run from the checkout on Linux or WSL. The standalone CLI check also works without a live cluster.
 
 ```bash
-python3 tests/selfcheck.py          # 12 broker, 14 CLI, 14 server and 1 add-ct checks
+python3 tests/selfcheck.py          # 12 broker, 14 CLI and 14 server checks
 pve-mcp --selftest                  # Installed CLI only (14 checks)
 python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (24 tools, 3 prompts, 2 resources)
 ```
@@ -336,7 +334,6 @@ python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (24 t
 | **Broker · 12** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff` |
 | **CLI · 14** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup and wizard suggestions |
 | **Server · 14** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial |
-| **add-ct · 1** | Forged gateway replies never reach another container, temporary key is always removed (Linux only) |
 | **Live** | Missing bearer rejection, MCP initialization, exact 24-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
 
 Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses loopback port 8443, expects at least one visible guest and assumes VMID `999999` is unenrolled.
@@ -348,7 +345,6 @@ Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses lo
 | [server.py](server.py) · [service](proxmox-mcp.service) · [filter](proxmox-mcp-filter) | HTTPS gateway, systemd credentials and nftables |
 | [pve-mcp](pve-mcp) · [enroll-ct.sh](enroll-ct.sh) · [ct-ops-broker](ct-ops-broker) | Gateway CLI, target installer and privileged maintenance |
 | [env.example](env.example) · [targets.example.json](targets.example.json) | Gateway configuration and per-VMID policy |
-| [add-ct.sh](add-ct.sh) | One-command onboarding from the Proxmox host shell |
 | [tests/selfcheck.py](tests/selfcheck.py) | Offline and live verification |
 
 ## License
