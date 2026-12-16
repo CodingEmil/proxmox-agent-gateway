@@ -106,6 +106,10 @@ def run_offline_tests():
         {"verb": "plan-update"},
         {"verb": "plan-compose", "project": "app"},
         {"verb": "compose", "project": "app", "action": "ps"},
+        {"verb": "repair"},
+        {"verb": "cleanup", "target": "apt", "dry_run": False},
+        {"verb": "disk-usage", "path": "/"},
+        {"verb": "docker-status"},
     ):
         try:
             br.handle_request(req, disabled_cfg)
@@ -199,6 +203,7 @@ def run_offline_tests():
          mock.patch.object(br, "run_cmd", return_value=(127, "", "runuser not found")):
         ok_p, reason = br.check_dir_safe_for_ai_ops("/opt/app")
         assert not ok_p and "rc=127" in reason, (ok_p, reason)
+    assert br.run_cmd(["pwd"])[1].strip() == "/", "ai-ops cannot enter /home/ai-broker, the cwd of the SSH session"
     print("[PASS] 5. Parent-dir check fails closed on missing runuser")
 
     # 6. Destructive/rollback verbs do not exist
@@ -287,7 +292,93 @@ def run_offline_tests():
     assert changes["web"]["recreated"] is True and changes["db"]["after"] == "exited/unhealthy", changes
     print("[PASS] 12. compose ps (NDJSON + JSON array) & pre/post service_diff")
 
-    print("\nALL 12 HOST-FREE BROKER SECURITY TESTS PASSED!")
+    run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg)
+    print("\nALL 16 HOST-FREE BROKER SECURITY TESTS PASSED!")
+
+
+def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
+    def rejected(req, cfg, exc):
+        try:
+            br.handle_request(req, cfg)
+        except exc:
+            return True
+        return False
+
+    # 12a. Tail truncation keeps the newest lines and never cuts a secret loose from its keyword
+    log = "old\n" + "x" * 500 + " password=hunter2hunter2 newest"
+    for limit in range(1, 60):
+        assert "hunter2" not in br.sanitize_text(log, limit, tail=True), limit
+    assert br.sanitize_text(log, 40, tail=True).endswith("newest") and "old" in br.sanitize_text(log, 40)
+    with mock.patch.object(br, "_resolve_compose", return_value=("/opt/app", "f", ["docker", "compose"])), \
+         mock.patch.object(br, "run_cmd", return_value=(0, "first\n" + "y" * 40_000 + "\nlast", "")) as run:
+        res = br.handle_request({"verb": "compose", "project": "app", "action": "logs", "service": "web", "since": "30m", "lines": 200}, ops_cfg)
+        assert res["stdout"].endswith("last") and "first" not in res["stdout"], res["stdout"][:40]
+        assert run.call_args.args[0][2:] == ["logs", "--no-color", "--timestamps", "--tail", "200", "--since", "30m", "--", "web"]
+    for bad in ({"since": "--follow"}, {"since": "1d"}, {"since": 5}, {"lines": 0}, {"lines": 501}, {"lines": "80"}, {"lines": True}):
+        assert rejected({"verb": "compose", "project": "app", "action": "logs", **bad}, ops_cfg, ValueError), bad
+    print("[PASS] 12a. Log tail keeps the newest lines, redacts before cutting, validates since/lines")
+
+    # 12b. A crash loop is unhealthy although systemctl restart succeeded. deny_logs also covers these log lines
+    def fake_systemctl(state):
+        def run(args, **_kw):
+            if args[0] == "journalctl":
+                return 0, "boom token=abc", ""
+            return 0, "demo.service\n" if "Id" in args else state, ""
+        return run
+
+    for state, healthy in (
+        ("ActiveState=active\nSubState=running\nResult=success\nNRestarts=0", True),
+        ("ActiveState=inactive\nSubState=dead\nResult=success\nNRestarts=0", True),
+        ("ActiveState=active\nSubState=running\nResult=success\nNRestarts=3", False),
+        ("ActiveState=failed\nSubState=failed\nResult=exit-code\nNRestarts=0", False), ("", False),
+    ):
+        for cfg in (ops_cfg, deny_logs_cfg):
+            with mock.patch.object(br, "run_cmd", side_effect=fake_systemctl(state)), mock.patch.object(br.time, "sleep"):
+                res = br.handle_request({"verb": "restart", "service": "demo"}, cfg)
+            assert res["healthy"] is healthy, (state, res)
+            assert ("logs" in res) is (not healthy and cfg is ops_cfg) and "abc" not in str(res), res
+    print("[PASS] 12b. Restart detects crash loops, logs only without deny_logs")
+
+    # 12c. disk-usage: locked folders stay out, no path tricks. docker-status: broken containers first
+    for bad in ("relative", "/opt/../etc", "/opt/", "-x", "", None, "/a\x00b"):
+        assert rejected({"verb": "disk-usage", "path": bad}, ops_cfg, ValueError), bad
+    for locked in ("/opt/protected-demo", "/opt/protected-demo/sub"):
+        assert rejected({"verb": "disk-usage", "path": locked}, ops_cfg, PermissionError), locked
+    with mock.patch.object(br, "check_dir_safe_for_ai_ops", return_value=(False, "symlink_in_chain")):
+        assert rejected({"verb": "disk-usage", "path": "/"}, ops_cfg, PermissionError)
+    du = (1, "2048\t/opt/a\x009000\t/opt/b\nc\x00", "")
+    with mock.patch.object(br, "check_dir_safe_for_ai_ops", return_value=(True, "ok")), \
+         mock.patch.object(br, "run_cmd", side_effect=[du, (0, "journal", ""), (127, "", "")]) as run:
+        res = br.handle_request({"verb": "disk-usage", "path": "/"}, {**ops_cfg, "protect_paths": ["/opt/a*[1]"]})
+        assert res["largest"] == [{"mib": 8, "path": "/opt/b c"}, {"mib": 2, "path": "/opt/a"}] and res["complete"], res
+        assert "--exclude=/opt/a\\*\\[1\\]" in run.call_args_list[0].args[0], run.call_args_list[0]
+        assert res["docker"] is None and res["skipped_protected"] == ["/opt/a*[1]"], res
+    assert "Env" not in br.DOCKER_FORMAT and "Cmd" not in br.DOCKER_FORMAT
+    row = ["/ok", "img", "running", 0, False, "", 0, "t", "t", "always", 0, "app", None]
+    out = "\n".join(map(json.dumps, (row, ["/bad", "img", "exited", 137, True, "", 4, "t", "t", "no", 0, "", None])))
+    with mock.patch.object(br, "run_cmd", side_effect=[(0, "a" * 64 + "\n" + "b" * 64, ""), (0, out, "")]):
+        res = br.handle_request({"verb": "docker-status"}, ops_cfg)
+        assert [c["name"] for c in res["containers"]] == ["/bad", "/ok"] and res["containers"][0]["oom_killed"], res
+    with mock.patch.object(br, "run_cmd", return_value=(127, "", "not_found")):
+        assert br.handle_request({"verb": "docker-status"}, ops_cfg)["installed"] is False
+    print("[PASS] 12c. disk-usage path policy and parser, docker-status fields and order")
+
+    # 12d. Cleanup previews unless dry_run is exactly False and has no way to reach volumes. Journal group vs deny_logs
+    for dry in ({}, {"dry_run": None}, {"dry_run": 0}, {"dry_run": "false"}, {"dry_run": True}):
+        with mock.patch.object(br, "run_cmd", return_value=(0, "", "")) as run:
+            assert br.handle_request({"verb": "cleanup", "target": "docker", **dry}, ops_cfg)["dry_run"] is True
+            assert all("prune" not in c.args[0] for c in run.call_args_list), dry
+    with mock.patch.object(br, "run_cmd", return_value=(0, "", "")) as run:
+        res = br.handle_request({"verb": "cleanup", "target": "docker", "dry_run": False}, ops_cfg)
+        assert [c.args[0] for c in run.call_args_list] == br.CLEANUP["docker"][2] and res["freed_mib"] is not None
+    assert rejected({"verb": "cleanup", "target": "volumes", "dry_run": False}, ops_cfg, ValueError)
+    assert not any(w in str(br.CLEANUP) for w in ("volume", "-a'", "--all", "system', 'prune"))
+    assert "--no-remove" in br.REPAIR_SH
+    for groups, cfg, good in (("ai-ops", deny_logs_cfg, True), ("ai-ops systemd-journal", {}, True),
+                              ("ai-ops systemd-journal", deny_logs_cfg, False), ("ai-ops adm", {}, False)):
+        with mock.patch.object(br, "run_cmd", return_value=(0, groups, "")):
+            assert br.handle_check({**cfg, "compose": {}})["ok"] is good, (groups, cfg)
+    print("[PASS] 12d. Cleanup previews by default, never volumes. Policy check accepts the journal group only without deny_logs")
 
 
 def run_pve_mcp_selftest():
@@ -296,6 +387,47 @@ def run_pve_mcp_selftest():
                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     print("[PASS] 13. pve-mcp --selftest (14 CLI tests)")
+
+
+def run_log_consent_test():
+    import argparse
+    import contextlib
+    loader = importlib.machinery.SourceFileLoader("pve_mcp_mod", str(ROOT / "pve-mcp"))
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader("pve_mcp_mod", loader))
+    loader.exec_module(cli)
+
+    class Reached(Exception):
+        pass
+
+    @contextlib.contextmanager
+    def session(*_a):
+        yield None, "key"
+
+    def denied(flag, old, picked=None):
+        """Run `pve-mcp add` up to the enrollment script. picked: menu answer, None = --yes."""
+        args = argparse.Namespace(vmid=110, ip=None, compose=[], protect=[], ops=False, yes=picked is None,
+                                  deny_logs=flag, host_fingerprint=None)
+        enroll = mock.Mock(side_effect=Reached)
+        with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+            (Path(td) / "ai_ops_key.pub").write_text("pub")
+            for name, value in (("CONFIG_DIR", Path(td)), ("mcp_ip", lambda: "192.0.2.1"), ("tcp22", lambda _ip: "ok"),
+                                ("load_targets", lambda: {"containers": {"110": {"deny_logs": old}}}),
+                                ("inspect_ct", lambda *_a: ("192.0.2.2", "web", {})), ("root_session", session),
+                                ("choose_access", lambda *_a: (False, {}, [])), ("ask", lambda *_a, **_k: True),
+                                ("menu", mock.Mock(return_value=picked)), ("run_enroll_script", enroll)):
+                stack.enter_context(mock.patch.object(cli, name, value))
+            stack.enter_context(mock.patch.object(sys, "stdin", mock.Mock(isatty=lambda: True)))
+            out = stack.enter_context(mock.patch.object(sys, "stdout", io.StringIO()))
+            out.isatty = lambda: True
+            try:
+                cli.cmd_add(args)
+            except Reached:
+                return "--deny-logs" in enroll.call_args.args[1]
+        raise AssertionError("enrollment script not reached")
+
+    assert denied(True, False) and denied(False, True) and not denied(False, False)  # --yes keeps an old lock
+    assert denied(False, False, 1) and not denied(False, True, 0) and denied(True, False, 0)
+    print("[PASS] 13a. pve-mcp add asks for log access and --yes never lifts a log lock")
 
 
 def run_upid_regex_test():
@@ -774,6 +906,30 @@ def run_host_tests():
     print("[PASS] 27. Host journal permission denial, time bounds, paging, filtering and redaction")
 
 
+def run_trend_test():
+    import statistics
+    gib = 1024 ** 3
+
+    def rows(step, n, used):
+        return [{"time": 1_700_000_000 + i * step, "cpu": 0.1, "disk": used(i) * gib, "maxdisk": 20 * gib} for i in range(n)]
+
+    data = {"cluster/resources?type=vm": [{"vmid": 110, "node": "pve", "type": "lxc"}]}
+    ns = load_server_subset({"validate_vmid", "NODE_RE", "_agg_series", "_disk_trend", "get_guest_metrics"},
+                            statistics=statistics, fetch=lambda p: data[p])
+    metrics = ns["get_guest_metrics"]
+
+    def trend(frame, r):
+        data[f"nodes/pve/lxc/110/rrddata?timeframe={frame}&cf=AVERAGE"] = r
+        return metrics(110, frame)["disk_trend"]
+
+    assert trend("month", rows(86400, 11, lambda i: 5 + i * 0.5)) == {"growth_gib_per_day": 0.5, "days_until_full": 20.0}
+    assert trend("week", rows(86400, 7, lambda i: 9)) == {"growth_gib_per_day": 0.0, "days_until_full": None}
+    assert trend("week", rows(86400, 7, lambda i: 9 - i))["days_until_full"] is None
+    assert trend("hour", rows(60, 60, lambda i: 5 + i)) is None
+    assert trend("day", rows(1800, 48, lambda i: 0)) is None  # VMs report no disk usage
+    print("[PASS] 27a. Disk growth per day and days until full")
+
+
 def run_installer_test():
     root = Path(__file__).resolve().parents[1]
     src = (root / "install.sh").read_text(encoding="utf-8")
@@ -872,13 +1028,14 @@ def run_live_mcp_tests():
         "list_enrolled_containers",
         "run_in_container", "restart_service", "update_container",
         "compose_action", "check_container_policy",
+        "repair_packages", "cleanup", "disk_usage", "docker_status",
     }
     assert set(tools) == expected_tools, f"Tool mismatch: {set(tools) ^ expected_tools}"
     # Verify MCP tool annotations and read-only diagnostics.
     for name, spec in tools.items():
         ann = spec.get("annotations") or {}
         assert "readOnlyHint" in ann and "destructiveHint" in ann, (name, ann)
-        if "pbs" in name or name in {"get_host_diagnostics", "get_host_journal", "get_disk_smart"}:
+        if "pbs" in name or name in {"disk_usage", "docker_status", "get_host_diagnostics", "get_host_journal", "get_disk_smart"}:
             assert ann["readOnlyHint"] is True and ann["destructiveHint"] is False, (name, ann)
     assert tools["list_nodes"]["annotations"]["readOnlyHint"] is True
     assert tools["run_in_container"]["annotations"]["destructiveHint"] is True
@@ -892,6 +1049,7 @@ def run_live_mcp_tests():
         "get_pbs_task_log",
         "run_in_container", "restart_service", "update_container",
         "compose_action", "check_container_policy",
+        "repair_packages", "cleanup", "disk_usage", "docker_status",
     }
     ro_results = {}
     for name in sorted(ro_no_args):
@@ -967,11 +1125,14 @@ if __name__ == "__main__":
     except ImportError:
         print("[SKIP] 1-12. Broker tests need Linux (fcntl/select on pipes); run them on Linux/WSL")
     run_pve_mcp_selftest()
+    if sys.platform == "linux":
+        run_log_consent_test()
     run_upid_regex_test()
     run_pbs_offline_tests()
     run_backup_tests()
     run_gateway_ssh_tests()
     run_host_tests()
+    run_trend_test()
     run_installer_test()
     if "--live" in sys.argv:
         run_live_mcp_tests()

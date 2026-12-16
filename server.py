@@ -9,6 +9,7 @@ import re
 import secrets
 import select
 import ssl
+import statistics
 import subprocess
 import threading
 import time
@@ -120,15 +121,17 @@ def get_vmid_lock(vmid: int) -> threading.Lock:
         return lock
 
 
-def sanitize_text(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+def sanitize_text(text: str, limit: int = MAX_OUTPUT_CHARS, tail: bool = False) -> str:
+    """Strip control characters, redact secrets and cut to limit. tail=True keeps the end (newest log lines)."""
     truncated = len(text) > limit
-    chunk = text[:limit] if truncated else text
+    # tail: redact before cutting, a cut inside "password=..." would hide the value from the patterns
+    chunk = text[:limit] if truncated and not tail else text
     clean = re.sub(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]", " ", chunk)
     clean = _STRIP_RE.sub("", clean)
     for pattern, repl in REDACT_PATTERNS:
         clean = pattern.sub(repl, clean)
     if truncated:
-        clean += "\n... [truncated]"
+        clean = "[truncated] ...\n" + clean[-limit:] if tail else clean + "\n... [truncated]"
     return clean
 
 
@@ -584,7 +587,10 @@ def call_ct_broker(vmid: int, host: str, payload: dict[str, Any], timeout: int =
     # The broker runs in the less-trusted CT: apply the gateway's own filter, as run_in_container does
     data = sanitize_value(data)
     if "error" in data:
-        raise RuntimeError(f"{data['error']}: {data.get('detail') or data['error']}")
+        hint = ""
+        if str(data.get("detail", "")).startswith("Unknown verb"):
+            hint = f" (outdated broker in CT {vmid}: an admin must run `pve-mcp add {vmid}` on the gateway)"
+        raise RuntimeError(f"{data['error']}: {data.get('detail') or data['error']}{hint}")
     if request_id is not None:
         if "request_id" in data:
             if data["request_id"] != request_id:
@@ -641,6 +647,15 @@ def _agg_series(values: list[float], decimals: int = 1) -> dict[str, float] | No
         "max": round(max(clean), decimals),
         "last": round(clean[-1], decimals),
     }
+
+
+def _disk_trend(points: list[tuple[float, float]], max_gib: float) -> dict[str, float | None] | None:
+    """Linear trend over (day, used GiB). None below half a day of data: too short to extrapolate."""
+    if len(points) < 3 or points[-1][0] - points[0][0] < 0.5:
+        return None
+    growth = statistics.linear_regression(*zip(*points)).slope
+    days = (max_gib - points[-1][1]) / growth if growth >= 0.01 else None
+    return {"growth_gib_per_day": round(growth, 3), "days_until_full": round(max(0.0, days), 1) if days is not None else None}
 
 
 def _read_recent_audit_entries(limit: int = 50) -> list[dict]:
@@ -1087,10 +1102,10 @@ def get_failed_task_log(node: str, upid: str, max_lines: int = 100) -> dict[str,
 
 @mcp.tool(annotations=RO_ANN)
 def get_guest_metrics(vmid: int, timeframe: str = "day") -> dict[str, Any]:
-    """Return server-aggregated RRD trend metrics (min/avg/max/last) for a VM or LXC over hour, day, or week."""
+    """Return server-aggregated RRD trend metrics (min/avg/max/last) for a VM or LXC over hour, day, week, or month, plus the disk growth per day (LXC only, None for 'hour')."""
     validate_vmid(vmid)
-    if timeframe not in ("hour", "day", "week"):
-        raise ValueError("timeframe must be 'hour', 'day', or 'week'")
+    if timeframe not in ("hour", "day", "week", "month"):
+        raise ValueError("timeframe must be 'hour', 'day', 'week', or 'month'")
     match = next((g for g in fetch("cluster/resources?type=vm") if g.get("vmid") == vmid), None)
     if not match:
         raise ValueError(f"Guest {vmid} not found")
@@ -1102,6 +1117,7 @@ def get_guest_metrics(vmid: int, timeframe: str = "day") -> dict[str, Any]:
     rows = fetch(f"nodes/{node}/{gtype}/{vmid}/rrddata?timeframe={timeframe}&cf=AVERAGE")
     cpu_pct, mem_gib, mem_pct, disk_pct, netin_k, netout_k = [], [], [], [], [], []
     maxmem_vals, maxdisk_vals = [], []
+    disk_points = []
     valid_points = 0
     for r in rows:
         if not isinstance(r, dict):
@@ -1122,6 +1138,8 @@ def get_guest_metrics(vmid: int, timeframe: str = "day") -> dict[str, Any]:
         if isinstance(disk, (int, float)) and math.isfinite(disk) and disk > 0 and isinstance(maxdisk, (int, float)) and math.isfinite(maxdisk) and maxdisk > 0:
             disk_pct.append((disk / maxdisk) * 100.0)
             maxdisk_vals.append(maxdisk / (1024 ** 3))
+            if isinstance(r.get("time"), (int, float)):
+                disk_points.append((r["time"] / 86400, disk / (1024 ** 3)))
             has_any = True
         ni = r.get("netin")
         if isinstance(ni, (int, float)) and math.isfinite(ni):
@@ -1146,6 +1164,7 @@ def get_guest_metrics(vmid: int, timeframe: str = "day") -> dict[str, Any]:
         "maxmem_gib": round(maxmem_vals[-1], 2) if maxmem_vals else None,
         "disk_pct": _agg_series(disk_pct, 1),
         "maxdisk_gib": round(maxdisk_vals[-1], 2) if maxdisk_vals else None,
+        "disk_trend": _disk_trend(disk_points, maxdisk_vals[-1] if maxdisk_vals else 0),
         "netin_kib_s": _agg_series(netin_k, 1),
         "netout_kib_s": _agg_series(netout_k, 1),
         "max_is": "max_of_avg",
@@ -1154,7 +1173,7 @@ def get_guest_metrics(vmid: int, timeframe: str = "day") -> dict[str, Any]:
 
 @mcp.tool(annotations=RO_ANN)
 def list_enrolled_containers() -> list[dict]:
-    """List LXCs enrolled in targets.json with access level, protected paths, compose projects, last pve-mcp check and last audit event (no keys or secrets)."""
+    """List LXCs enrolled in targets.json with access level, protected paths, compose projects, last pve-mcp check, last audit event and the gateway-wide FREEZE state (frozen=true blocks every command and maintenance tool; no keys or secrets)."""
     status = {}
     try:
         status = json.loads((STATE_DIR / "status.json").read_text(encoding="utf-8")).get("containers", {})
@@ -1173,12 +1192,13 @@ def list_enrolled_containers() -> list[dict]:
                     last_audit[str(e["vmid"])] = pick(e, ("ts", "verb", "ok", "request_id"))
     except OSError:
         pass
+    frozen = freeze_state()["frozen"]
     rows = []
     for vmid, entry in sorted(
         ((k, v) for k, v in load_targets().get("containers", {}).items() if str(k).isdigit() and isinstance(v, dict)),
         key=lambda kv: int(kv[0]),
     ):
-        row = {"vmid": int(vmid)}
+        row = {"vmid": int(vmid), "frozen": frozen}
         row.update(pick(entry, ("name", "host", "access", "deny_logs", "snapshot_before_change", "protect_paths")))
         row["compose_projects"] = compose_projects(entry)
         check = status.get(vmid)
@@ -1829,7 +1849,7 @@ def get_pbs_task_log(upid: str, max_lines: int = 100) -> dict[str, Any]:
 
 @mcp.tool(annotations=EXEC_ANN)
 def run_in_container(vmid: int, command: str) -> dict[str, Any]:
-    """Run a shell command inside an enrolled LXC via direct SSH as unprivileged 'ai-ops' (no sudo/docker, protected folders blocked by ACL, 60s timeout)."""
+    """Run a shell command inside an enrolled LXC via direct SSH as unprivileged 'ai-ops' (no sudo/docker, protected folders blocked by ACL, 60s timeout). Can read the CT's system journal unless deny_logs is set, e.g. `journalctl -u nginx --since -1h -n 200 --no-pager`. Long output keeps the end."""
     rid = secrets.token_hex(8)
     require_not_frozen("exec", vmid, request_id=rid)
     if not isinstance(command, str) or not command.strip() or len(command) > 2000 or "\x00" in command:
@@ -1849,8 +1869,8 @@ def run_in_container(vmid: int, command: str) -> dict[str, Any]:
             "user": "ai-ops",
             "request_id": rid,
             "exit_code": rc,
-            "stdout": sanitize_text(out),
-            "stderr": sanitize_text(err, 8192),
+            "stdout": sanitize_text(out, tail=True),
+            "stderr": sanitize_text(err, 8192, tail=True),
         }
     finally:
         lock.release()
@@ -1858,13 +1878,13 @@ def run_in_container(vmid: int, command: str) -> dict[str, Any]:
 
 @mcp.tool(annotations=RESTART_ANN)
 def restart_service(vmid: int, service: str) -> dict[str, Any]:
-    """Restart a non-critical .service unit inside an 'ops'-enrolled LXC via ct-ops-broker (ssh/networking/targets blocked)."""
+    """Restart a non-critical .service unit inside an 'ops'-enrolled LXC via ct-ops-broker (ssh/networking/targets blocked). Checks again after 5 seconds: healthy=false means it failed or keeps crashing, then logs holds the last journal lines (unless deny_logs is set)."""
     rid = secrets.token_hex(8)
     require_not_frozen("restart", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
     with get_vmid_lock(vmid):
-        res = call_ct_broker(vmid, entry["host"], {"verb": "restart", "service": service}, timeout=45, request_id=rid)
-        audit("restart", vmid, res.get("exit_code") == 0, {"service": res.get("service")}, request_id=rid)
+        res = call_ct_broker(vmid, entry["host"], {"verb": "restart", "service": service}, timeout=70, request_id=rid)
+        audit("restart", vmid, res.get("healthy", res.get("exit_code") == 0), {"service": res.get("service")}, request_id=rid)
         return res
 
 
@@ -1890,8 +1910,9 @@ def update_container(vmid: int, dry_run: bool = False) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=OPS_NET_ANN)
-def compose_action(vmid: int, project: str, action: str, service: str = "", dry_run: bool = False) -> dict[str, Any]:
-    """Run ps|logs|pull|up|restart for a registered Docker Compose project inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff on pull/up/restart). Set dry_run=True to preview images and running services without modifying containers."""
+def compose_action(vmid: int, project: str, action: str, service: str = "", dry_run: bool = False,
+                   since: str = "", lines: int = 80) -> dict[str, Any]:
+    """Run ps|logs|pull|up|restart for a registered Docker Compose project inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff on pull/up/restart). Set dry_run=True to preview images and running services without modifying containers. For logs: since (e.g. '30m', '24h') and lines per service (1-500)."""
     if action not in ("ps", "logs", "pull", "up", "restart"):
         raise ValueError(f"Unsupported compose action '{action}'")
     rid = secrets.token_hex(8)
@@ -1909,13 +1930,69 @@ def compose_action(vmid: int, project: str, action: str, service: str = "", dry_
         timeout = 270 if action in ("pull", "up") else (90 if action == "restart" else 45)
         res = call_ct_broker(
             vmid, entry["host"],
-            {"verb": "compose", "project": project, "action": action, "service": service},
+            {"verb": "compose", "project": project, "action": action, "service": service, "since": since, "lines": lines},
             timeout=timeout,
             request_id=rid,
         )
+        if action == "logs" and "since" not in res:
+            res["legacy_broker"] = True  # old broker: ignored since and lines, always the last 80
         res["snapshot"] = snap
         audit(f"compose-{action}", vmid, res.get("exit_code") == 0,
               {"project": project, "snapshot": snap, "rc": res.get("exit_code")}, request_id=rid)
+        return res
+
+
+@mcp.tool(annotations=OPS_NET_ANN)
+def repair_packages(vmid: int) -> dict[str, Any]:
+    """Finish an interrupted package update inside an 'ops'-enrolled LXC via ct-ops-broker (dpkg --configure -a, then apt-get -f install, never removes packages; with pre/post service diff and optional API snapshot)."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("repair", vmid, request_id=rid)
+    targets, entry = require_target(vmid, ("ops",), request_id=rid)
+    with get_vmid_lock(vmid):
+        snap = None
+        if entry.get("snapshot_before_change", False):
+            snap = create_api_snapshot(vmid, "repair", int(targets.get("keep_snapshots", 5)))
+        res = call_ct_broker(vmid, entry["host"], {"verb": "repair"}, timeout=330, request_id=rid)
+        res["snapshot"] = snap
+        audit("repair", vmid, res.get("exit_code") == 0, {"snapshot": snap, "rc": res.get("exit_code")}, request_id=rid)
+        return res
+
+
+@mcp.tool(annotations=RESTART_ANN)
+def cleanup(vmid: int, target: str, dry_run: bool = True) -> dict[str, Any]:
+    """Free disk space inside an 'ops'-enrolled LXC via ct-ops-broker. target: 'apt' (package cache), 'journal' (archived logs older than 14 days) or 'docker' (untagged images and build cache, never volumes). Only previews unless dry_run=False."""
+    rid = secrets.token_hex(8)
+    verb = "plan-cleanup" if dry_run else "cleanup"
+    require_not_frozen(verb, vmid, request_id=rid)
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
+    with get_vmid_lock(vmid):
+        res = call_ct_broker(vmid, entry["host"], {"verb": "cleanup", "target": target, "dry_run": dry_run},
+                             timeout=230, request_id=rid)
+        audit(verb, vmid, res.get("exit_code") == 0, {"target": res.get("target"), "rc": res.get("exit_code")}, request_id=rid)
+        return res
+
+
+@mcp.tool(annotations=RO_ANN)
+def disk_usage(vmid: int, path: str = "/") -> dict[str, Any]:
+    """Show the largest folders and files (up to 3 levels below path, from 1 MiB, root view, names and sizes only) inside an 'ops'-enrolled LXC via ct-ops-broker, plus free space, inodes, journal and Docker usage. Stays on one filesystem and skips protected folders; call again with a deeper path to drill down."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("disk-usage", vmid, request_id=rid)
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
+    with get_vmid_lock(vmid):
+        res = call_ct_broker(vmid, entry["host"], {"verb": "disk-usage", "path": path}, timeout=120, request_id=rid)
+        audit("disk-usage", vmid, bool(res.get("complete")), {"rc": res.get("exit_code")}, request_id=rid)
+        return res
+
+
+@mcp.tool(annotations=RO_ANN)
+def docker_status(vmid: int) -> dict[str, Any]:
+    """List all Docker containers inside an 'ops'-enrolled LXC via ct-ops-broker, also outside registered Compose projects: state, exit code, OOM kill, restarts, health and memory limit. Broken ones first, never environment variables."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("docker-status", vmid, request_id=rid)
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
+    with get_vmid_lock(vmid):
+        res = call_ct_broker(vmid, entry["host"], {"verb": "docker-status"}, timeout=70, request_id=rid)
+        audit("docker-status", vmid, res.get("exit_code") == 0, {"rc": res.get("exit_code")}, request_id=rid)
         return res
 
 
@@ -1971,11 +2048,11 @@ def triage_ct_disk_full(vmid: str) -> str:
     validate_vmid(v)
     return (
         f"Triage disk usage for LXC {v} without deleting anything:\n"
-        f"1. Call get_guest_details({v}) and get_guest_metrics({v}, timeframe='day') to inspect capacity and growth trend.\n"
-        f"2. Call list_enrolled_containers() to check if CT {v} is enrolled (note: if gateway FREEZE is active, run_in_container is blocked).\n"
-        f"3. If enrolled, call run_in_container({v}, \"df -hT; echo ---; du -xh --max-depth=2 / 2>/dev/null | sort -h | tail -20; echo ---; journalctl --disk-usage 2>/dev/null || true\").\n"
-        f"4. Do NOT invoke docker directly as ai-ops (no docker group); if Compose projects are registered, use compose_action({v}, project, 'ps').\n"
-        f"5. Present top disk consumers and propose safe cleanup actions for human confirmation. NEVER delete files automatically."
+        f"1. Call get_guest_details({v}) and get_guest_metrics({v}, timeframe='month') to inspect capacity and disk_trend.\n"
+        f"2. Call list_enrolled_containers() to check if CT {v} is enrolled. If frozen=true, steps 3 and 4 are blocked.\n"
+        f"3. If access is 'ops', call disk_usage({v}) and drill down with a deeper path. If access is 'unprivileged', call run_in_container({v}, \"df -hT; echo ---; du -xh --max-depth=2 / 2>/dev/null | sort -h | tail -20; echo ---; journalctl --disk-usage 2>/dev/null || true\").\n"
+        f"4. Do NOT invoke docker directly as ai-ops (no docker group); with 'ops' access use docker_status({v}).\n"
+        f"5. Present top disk consumers and propose safe cleanup actions for human confirmation, e.g. the preview of cleanup({v}, target). NEVER delete files automatically."
     )
 
 

@@ -5,8 +5,8 @@ Invoked ONLY via SSH forced command as 'ai-broker' with sudo:
   ai-broker ALL=(root) NOPASSWD: /usr/local/sbin/ct-ops-broker ""
 
 Reads one JSON line from stdin, validates strictly against /etc/ct-ops-broker/config.json,
-executes safe maintenance verbs (restart, update, plan-update, compose ps|logs|pull|up|restart,
-plan-compose, check), and writes one JSON response line to stdout.
+executes safe maintenance verbs (restart, update, plan-update, repair, cleanup, compose ps|logs|pull|up|restart,
+plan-compose, docker-status, disk-usage, check), and writes one JSON response line to stdout.
 """
 import datetime
 import fcntl
@@ -29,11 +29,38 @@ MAX_REQUEST_BYTES = 8_192
 MAX_CAPTURE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 32_768
 MAX_DIFF_ITEMS = 50
+MAX_LIST_BYTES = 8 * 1024 * 1024  # logs and du: an overflow would drop the newest or largest entries
+MAX_LOG_LINES = 500
+RESTART_SETTLE_SECONDS = 5
 
 SERVICE_UNIT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9@_.:-]{0,127}$")
 COMPOSE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 REQUEST_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+SINCE_RE = re.compile(r"^[1-9][0-9]{0,4}[smh]$")
+CONTAINER_ID_RE = re.compile(r"^[a-f0-9]{64}$")
 APT_INST_RE = re.compile(r"^Inst (\S+) \[([^\]]+)\] \((\S+)")
+APT_GET = "apt-get -y -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold'"
+UPDATE_SH = f"apt-get update -qq && {APT_GET} upgrade"
+# Finishes an interrupted upgrade. --no-remove: never solve a conflict by uninstalling something
+REPAIR_SH = (f"dpkg --force-confdef --force-confold --configure -a; {APT_GET} --no-remove -f install"
+             ' && left=$(dpkg --audit) && { printf "%s\\n" "$left"; [ -z "$left" ]; }')
+# Selected fields only: plain `docker inspect` would print environment variables with secrets
+DOCKER_FIELDS = {
+    "name": ".Name", "image": ".Config.Image", "state": ".State.Status", "exit_code": ".State.ExitCode",
+    "oom_killed": ".State.OOMKilled", "error": ".State.Error", "restarts": ".RestartCount",
+    "started": ".State.StartedAt", "finished": ".State.FinishedAt",
+    "restart_policy": ".HostConfig.RestartPolicy.Name", "memory_limit": ".HostConfig.Memory",
+    "project": '(index .Config.Labels "com.docker.compose.project")',
+}
+DOCKER_FORMAT = ("[" + ",".join("{{json %s}}" % f for f in DOCKER_FIELDS.values())
+                 + ",{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}]")
+# target -> (folder whose free space changes, preview commands, cleanup commands). Never touches volumes.
+CLEANUP = {
+    "apt": ("/var/cache/apt", [["du", "-sh", "/var/cache/apt/archives"]], [["apt-get", "clean"]]),
+    "journal": ("/var/log", [["journalctl", "--disk-usage"]], [["journalctl", "--rotate", "--vacuum-time=14d"]]),
+    "docker": ("/var/lib/docker", [["docker", "images", "-f", "dangling=true"], ["docker", "system", "df"]],
+               [["docker", "image", "prune", "-f"], ["docker", "builder", "prune", "-f"]]),
+}
 COMPOSE_VERBS = ("ps", "logs", "pull", "up", "restart")
 DENIED_SERVICES = {
     "ssh.service", "sshd.service",
@@ -76,15 +103,17 @@ REDACT_PATTERNS = [
 _current_request_id: str | None = None
 
 
-def sanitize_text(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+def sanitize_text(text: str, limit: int = MAX_OUTPUT_CHARS, tail: bool = False) -> str:
+    """Strip control characters, redact secrets and cut to limit. tail=True keeps the end (newest log lines)."""
     truncated = len(text) > limit
-    chunk = text[:limit] if truncated else text
+    # tail: redact before cutting, a cut inside "password=..." would hide the value from the patterns
+    chunk = text[:limit] if truncated and not tail else text
     clean = re.sub(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]", " ", chunk)
     clean = _STRIP_RE.sub("", clean)
     for pattern, repl in REDACT_PATTERNS:
         clean = pattern.sub(repl, clean)
     if truncated:
-        clean += "\n... [truncated]"
+        clean = "[truncated] ...\n" + clean[-limit:] if tail else clean + "\n... [truncated]"
     return clean
 
 
@@ -97,7 +126,7 @@ def run_cmd(args: list[str], timeout: int = 30, max_bytes: int = MAX_CAPTURE_BYT
     try:
         proc = subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            shell=False, env=env,
+            shell=False, env=env, cwd="/",  # ai-ops cannot enter /home/ai-broker (mode 0700), find run as ai-ops would fail
         )
     except FileNotFoundError:
         return 127, "", "not_found"
@@ -401,9 +430,19 @@ def handle_restart(cfg: dict, service: str) -> dict:
     if not canonical.endswith(".service") or service_denied(canonical, props):
         raise PermissionError(f"Resolved service '{canonical}' is protected")
     rc, _, err = run_cmd(["systemctl", "restart", "--", canonical], timeout=30)
-    _, st_out, _ = run_cmd(["systemctl", "is-active", "--", canonical], timeout=5)
-    audit("restart", rc == 0, {"service": canonical, "active": st_out.strip()})
-    return {"service": canonical, "exit_code": rc, "active_state": st_out.strip(), "stderr": sanitize_text(err, 2048)}
+    time.sleep(RESTART_SETTLE_SECONDS)  # a crash loop still reports "active" right after the restart
+    _, st_out, _ = run_cmd(["systemctl", "show", "-p", "ActiveState,SubState,Result,NRestarts", "--", canonical], timeout=5)
+    st = dict(line.split("=", 1) for line in st_out.splitlines() if "=" in line)
+    active, restarts = st.get("ActiveState", "unknown"), int(st.get("NRestarts") or 0)
+    # inactive + success: a oneshot service that has finished
+    healthy = rc == 0 and restarts == 0 and (active == "active" or (active == "inactive" and st.get("Result") == "success"))
+    audit("restart", healthy, {"service": canonical, "active": active, "restarts": restarts})
+    res = {"service": canonical, "exit_code": rc, "healthy": healthy, "active_state": active,
+           "sub_state": st.get("SubState"), "restarts": restarts, "stderr": sanitize_text(err, 2048)}
+    if not healthy and not cfg.get("deny_logs", False):
+        _, logs, _ = run_cmd(["journalctl", "-u", canonical, "-n", "30", "--no-pager", "-o", "short-iso"], timeout=10)
+        res["logs"] = sanitize_text(logs, 8192, tail=True)
+    return res
 
 
 def handle_plan_update(cfg: dict) -> dict:
@@ -432,24 +471,20 @@ def handle_plan_update(cfg: dict) -> dict:
     }
 
 
-def handle_update(cfg: dict) -> dict:
+def handle_packages(cfg: dict, verb: str, script: str) -> dict:
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
     with ops_lock():
         b_failed, _, b_err = _safe_capture_snapshot()
-        rc, out, err = run_cmd(
-            ["env", "DEBIAN_FRONTEND=noninteractive", "sh", "-c",
-             "apt-get update -qq && apt-get -y -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' upgrade"],
-            timeout=280,
-        )
+        rc, out, err = run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "sh", "-c", script], timeout=280)
         a_failed, _, a_err = _safe_capture_snapshot()
         diff_err = b_err or a_err
         service_diff = None if diff_err or b_failed is None or a_failed is None else build_service_diff(b_failed, a_failed)
-        audit("update", rc == 0, {"exit_code": rc, "newly_failed": len(service_diff["newly_failed"]) if service_diff else None})
+        audit(verb, rc == 0, {"exit_code": rc, "newly_failed": len(service_diff["newly_failed"]) if service_diff else None})
         resp = {
             "exit_code": rc,
-            "stdout": sanitize_text(out, 16384),
-            "stderr": sanitize_text(err, 8192),
+            "stdout": sanitize_text(out, 16384, tail=True),
+            "stderr": sanitize_text(err, 8192, tail=True),
             "service_diff": service_diff,
         }
         if diff_err:
@@ -500,7 +535,7 @@ def handle_plan_compose(cfg: dict, project: str) -> dict:
     }
 
 
-def handle_compose(cfg: dict, project: str, action: str, service: str = "") -> dict:
+def handle_compose(cfg: dict, project: str, action: str, service: str = "", since: str = "", lines: int = 80) -> dict:
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
     if action not in COMPOSE_VERBS:
@@ -509,13 +544,17 @@ def handle_compose(cfg: dict, project: str, action: str, service: str = "") -> d
         raise PermissionError("Compose logs denied by container config (deny_logs=true)")
     if service and (not isinstance(service, str) or not COMPOSE_NAME_RE.fullmatch(service)):
         raise ValueError("Invalid compose service name")
+    if since and (not isinstance(since, str) or not SINCE_RE.fullmatch(since)):
+        raise ValueError("Invalid since (use e.g. 90s, 30m or 24h)")
+    if type(lines) is not int or not 1 <= lines <= MAX_LOG_LINES:
+        raise ValueError(f"Invalid lines (1 to {MAX_LOG_LINES})")
 
     _, _, base = _resolve_compose(cfg, project)
     tail = ["--", service] if service else []
     if action == "ps":
         cmd = base + ["ps"]
     elif action == "logs":
-        cmd = base + ["logs", "--no-color", "--tail", "80"] + tail
+        cmd = base + ["logs", "--no-color", "--timestamps", "--tail", str(lines)] + (["--since", since] if since else []) + tail
     elif action == "pull":
         cmd = base + ["pull"] + tail
     elif action == "up":
@@ -528,7 +567,8 @@ def handle_compose(cfg: dict, project: str, action: str, service: str = "") -> d
     track_diff = action in ("pull", "up", "restart")
     with ops_lock():
         b_failed, b_comp, b_err = _safe_capture_snapshot(base) if track_diff else (None, None, None)
-        rc, out, err = run_cmd(cmd, timeout=180 if action in ("pull", "up") else 30)
+        rc, out, err = run_cmd(cmd, timeout=180 if action in ("pull", "up") else 30,
+                               max_bytes=MAX_LIST_BYTES if action == "logs" else MAX_CAPTURE_BYTES)
         a_failed, a_comp, a_err = _safe_capture_snapshot(base) if track_diff else (None, None, None)
         diff_err = (b_err or a_err) if track_diff else None
         service_diff = None
@@ -539,9 +579,11 @@ def handle_compose(cfg: dict, project: str, action: str, service: str = "") -> d
             "project": project,
             "action": action,
             "exit_code": rc,
-            "stdout": sanitize_text(out, 16384),
-            "stderr": sanitize_text(err, 8192),
+            "stdout": sanitize_text(out, MAX_OUTPUT_CHARS if action == "logs" else 16384, tail=True),
+            "stderr": sanitize_text(err, 8192, tail=True),
         }
+        if action == "logs":
+            resp.update(since=since, lines=lines)
         if track_diff:
             resp["service_diff"] = service_diff
             if diff_err:
@@ -549,10 +591,107 @@ def handle_compose(cfg: dict, project: str, action: str, service: str = "") -> d
         return resp
 
 
+def handle_docker_status(cfg: dict) -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    rc, out, err = run_cmd(["docker", "ps", "-aq", "--no-trunc"], timeout=15)
+    ids = [i for i in out.split() if CONTAINER_ID_RE.fullmatch(i)]
+    containers = []
+    if rc == 0 and ids:
+        # rc 1 only means that a container vanished in between: the others are still printed
+        rc_i, out, err = run_cmd(["docker", "inspect", "--type", "container", "--format", DOCKER_FORMAT, "--", *ids], timeout=30)
+        for line in out.splitlines():
+            row = dict(zip([*DOCKER_FIELDS, "health"], json.loads(line))) if line.startswith("[") else {}
+            if row:
+                containers.append({k: sanitize_line(v) if isinstance(v, str) else v for k, v in row.items()})
+        rc = 0 if containers else rc_i
+    # Broken ones first
+    containers.sort(key=lambda c: (c["state"] == "running" and c["health"] in (None, "healthy"), c["name"]))
+    audit("docker-status", rc == 0, {"containers": len(containers)})
+    return {"installed": rc != 127, "containers": containers, "exit_code": rc, "stderr": sanitize_text(err, 2048)}
+
+
+def free_mib(path: str) -> int:
+    while not os.path.isdir(path):
+        path = os.path.dirname(path)
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize // 1024 ** 2
+
+
+def handle_disk_usage(cfg: dict, path: str) -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    if not isinstance(path, str) or not path.startswith("/") or os.path.normpath(path) != path or "\x00" in path:
+        raise ValueError("path must be absolute and normalized, e.g. /var/lib")
+    protect = cfg.get("protect_paths", [])
+    if any(path == p or path.startswith(p.rstrip("/") + "/") for p in protect):
+        raise PermissionError("path is protected")
+    if not os.path.isdir(path):
+        raise ValueError("path is not a directory")
+    # Also closes the race where ai-ops swaps a folder for a symlink into a protected path
+    safe, reason = check_dir_safe_for_ai_ops(path)
+    if not safe:
+        raise PermissionError(f"path refused: {reason}")
+    # One filesystem, entries from 1 MiB, names and sizes only
+    cmd = ["nice", "du", "-x0ak", "--max-depth=3", "--threshold=1M"]
+    cmd += ["--exclude=" + re.sub(r"([\\*?\[\]])", r"\\\1", p) for p in protect]
+    rc, out, err = run_cmd(cmd + ["--", path], timeout=60, max_bytes=MAX_LIST_BYTES)
+    rows = [row.split("\t", 1) for row in out.split("\0") if "\t" in row]
+    rows = sorted(((int(kib), name) for kib, name in rows if kib.isdigit()), reverse=True)
+    st = os.statvfs(path)
+    _, journal, _ = run_cmd(["journalctl", "--disk-usage"], timeout=10)
+    rc_d, docker, _ = run_cmd(["docker", "system", "df"], timeout=20)
+    complete = rc in (0, 1)  # 1: files vanished while counting
+    audit("disk-usage", complete, {"path": sanitize_line(path), "exit_code": rc})
+    return {
+        "path": path,
+        "filesystem": {
+            "total_mib": st.f_blocks * st.f_frsize // 1024 ** 2,
+            "free_mib": free_mib(path),
+            "inodes_used_pct": round(100 * (1 - st.f_ffree / st.f_files), 1) if st.f_files else None,
+        },
+        "largest": [{"mib": kib // 1024, "path": sanitize_line(name, 300)} for kib, name in rows[:MAX_DIFF_ITEMS]],
+        "skipped_protected": [p for p in protect if path == "/" or p.startswith(path + "/")],
+        "journal": sanitize_line(journal),
+        "docker": sanitize_text(docker, 2048) if rc_d == 0 else None,
+        "complete": complete,
+        "exit_code": rc,
+        "stderr": sanitize_text(err, 1024),
+    }
+
+
+def handle_cleanup(cfg: dict, target: str, dry_run: bool) -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    if not isinstance(target, str) or target not in CLEANUP:
+        raise ValueError(f"Unknown cleanup target (use {', '.join(CLEANUP)})")
+    folder, preview, commands = CLEANUP[target]
+    with ops_lock():
+        before = free_mib(folder)
+        outputs = []
+        for cmd in preview if dry_run else commands:
+            rc, out, err = run_cmd(cmd, timeout=100)
+            outputs.append(sanitize_text(out + err, 4096, tail=True))
+            if rc != 0:
+                break
+        audit("plan-cleanup" if dry_run else "cleanup", rc == 0, {"target": target, "exit_code": rc})
+        return {
+            "target": target,
+            "dry_run": dry_run,
+            "commands": [" ".join(c) for c in commands],
+            "output": "\n".join(outputs),
+            "freed_mib": None if dry_run else free_mib(folder) - before,
+            "exit_code": rc,
+        }
+
+
 def handle_check(cfg: dict) -> dict:
     failures = []
     rc_g, out_g, _ = run_cmd(["id", "-Gn", AI_USER], timeout=5)
-    if rc_g != 0 or len(out_g.split()) > 1:
+    groups = out_g.split()
+    if not cfg.get("deny_logs", False) and "systemd-journal" in groups:
+        groups.remove("systemd-journal")
+    if rc_g != 0 or len(groups) > 1:
         failures.append(f"{AI_USER} missing or has extra groups: {out_g.strip()}")
     for ppath in cfg.get("protect_paths", []):
         if not os.path.exists(ppath):
@@ -589,11 +728,20 @@ def handle_request(req: dict, cfg: dict) -> dict:
     if verb == "restart":
         res = handle_restart(cfg, req.get("service", ""))
     elif verb == "update":
-        res = handle_update(cfg)
+        res = handle_packages(cfg, "update", UPDATE_SH)
+    elif verb == "repair":
+        res = handle_packages(cfg, "repair", REPAIR_SH)
+    elif verb == "cleanup":
+        res = handle_cleanup(cfg, req.get("target", ""), req.get("dry_run") is not False)
+    elif verb == "disk-usage":
+        res = handle_disk_usage(cfg, req.get("path", "/"))
+    elif verb == "docker-status":
+        res = handle_docker_status(cfg)
     elif verb == "plan-update":
         res = handle_plan_update(cfg)
     elif verb == "compose":
-        res = handle_compose(cfg, req.get("project", ""), req.get("action", ""), req.get("service", ""))
+        res = handle_compose(cfg, req.get("project", ""), req.get("action", ""), req.get("service", ""),
+                             req.get("since", ""), req.get("lines", 80))
     elif verb == "plan-compose":
         res = handle_plan_compose(cfg, req.get("project", ""))
     elif verb == "check":

@@ -948,6 +948,12 @@ def inspect_ct(vmid: int, ip_override: str | None, targets: dict) -> tuple[str, 
     return ip, config.get("hostname") or guest.get("name") or "", config
 
 
+LOG_CHOICES = [
+    ("Ja", "Journal und Compose-Logs, hilft bei der Fehlersuche"),
+    ("Nein", "für Container, deren Logs Zugangsdaten oder Privates enthalten"),
+]
+
+
 def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> tuple[bool, dict[str, str], list[str]]:
     """Returns (ops, compose projects, protected paths)."""
     old_protect = [p for p in old.get("protect_paths") or [] if SAFE_PATH_RE.fullmatch(str(p))]
@@ -1032,13 +1038,15 @@ def cmd_add(a) -> int:
     with root_session(ip, vmid, name, a.host_fingerprint) as (remote, scanned):
         step(3, 5, "Zugriff festlegen")
         ops, compose, protect = choose_access(a, remote, config, old, interactive)
-        deny_logs = a.deny_logs or (interactive and bool(old.get("deny_logs")))
+        deny_logs = a.deny_logs or bool(old.get("deny_logs"))  # --yes must never lift an existing lock
+        if interactive and not a.deny_logs:
+            deny_logs = menu("Darf die KI die Logs dieses Containers lesen?", LOG_CHOICES, start=int(deny_logs)) == 1
         if interactive:
             print("\n" + box([
                 paint(f"CT {vmid} ({name})", "bold"),
                 "  Rechte     " + ("Wartung" if ops else "Diagnose"),
                 *([f"  Compose    {', '.join(compose) or '–'}"] if ops else []),
-                *(["  Logs       Compose-Logs gesperrt"] if ops and deny_logs else []),
+                "  Logs       " + ("gesperrt" if deny_logs else "lesbar"),
                 *[f"  {'Gesperrt' if i == 0 else '        '}   {p}" for i, p in enumerate(protect)],
                 *([] if protect else ["  Gesperrt   –"]),
                 paint("  Angelegt   " + ("Benutzer ai-ops und ai-broker" if ops else "Benutzer ai-ops"), "dim"),
@@ -2314,7 +2322,7 @@ def main(argv=None) -> int:
     s.add_argument("--protect", action="append", default=[], metavar="ORDNER", help="Ordner für die KI sperren (mehrfach möglich)")
     s.add_argument("--compose", action="append", default=[], metavar="NAME=ORDNER",
                    help="Compose-Projekt freigeben, nur mit --ops (mehrfach möglich)")
-    s.add_argument("--deny-logs", action="store_true", help="Compose-Logs für die KI sperren")
+    s.add_argument("--deny-logs", action="store_true", help="System-Journal und Compose-Logs für die KI sperren")
     s.add_argument("--ip", help="IP des Containers, falls sie nicht erkannt wird")
     s.add_argument("--yes", action="store_true", help="Keine Fragen zu Rechten und Ordnern: Vorschläge sperren")
     s.add_argument("--host-fingerprint", metavar="SHA256", help=argparse.SUPPRESS)  # used by install.sh
