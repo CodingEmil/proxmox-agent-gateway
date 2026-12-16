@@ -127,13 +127,36 @@ def run_offline_tests():
             raise AssertionError(f"Protected service {protected} must fail")
         except PermissionError:
             pass
-    with mock.patch.object(br, "run_cmd", return_value=(0, "systemd-networkd.service\n", "")):
+    with mock.patch.object(br, "run_cmd", return_value=(0, "Id=systemd-networkd.service\n", "")):
         try:
             br.handle_request({"verb": "restart", "service": "dbus-org.freedesktop.network1.service"}, ops_cfg)
             raise AssertionError("Systemd alias to denied service must fail")
         except PermissionError:
             pass
-    print("[PASS] 2. Restart blocks targets/mounts, leading '-', protected services & aliases")
+    # Shutdown-class units: `systemctl restart` would power off, reboot or isolate the CT
+    for shutdown_unit in ("systemd-poweroff", "systemd-reboot.service", "systemd-halt", "rescue", "emergency.service",
+                          "user@1000.service", "getty@tty1.service"):
+        try:
+            br.handle_request({"verb": "restart", "service": shutdown_unit}, ops_cfg)
+            raise AssertionError(f"Shutdown-class unit {shutdown_unit} must fail")
+        except PermissionError:
+            pass
+    for props in ("Id=custom-off.service\nRefuseManualStart=yes\n",
+                  "Id=custom-off.service\nRequires=shutdown.target final.target\n",
+                  "Id=custom-off.service\nBindsTo=rescue.target\n"):
+        calls = []
+        def fake_run(cmd, timeout=0, _props=props):
+            calls.append(cmd)
+            return 0, _props, ""
+        with mock.patch.object(br, "run_cmd", side_effect=fake_run):
+            try:
+                br.handle_request({"verb": "restart", "service": "custom-off"}, ops_cfg)
+                raise AssertionError(f"Unit with {props!r} must fail")
+            except PermissionError:
+                pass
+        assert not any("restart" in c for c in calls), calls
+    assert not br.service_denied("nginx.service", {"Id": "nginx.service", "Requires": "sysinit.target system.slice"})
+    print("[PASS] 2. Restart blocks targets/mounts, leading '-', protected services, aliases & shutdown units")
 
     # 3. Compose option injection (B4), forbidden verbs, deny_logs, unknown project
     for bad_svc in ("--remove-orphans", "-V", "--build", "-f", "web;id"):
@@ -600,6 +623,70 @@ def run_backup_tests():
     print("[PASS] 25. PVE backup partial failures, inactive storage and numeric strings")
 
 
+def run_gateway_ssh_tests():
+    """ssh option injection, broker reply sanitizing and malformed targets.json entries (security audit)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        (tmp / "ai_ops_key").write_text("k")
+        (tmp / "broker_key").write_text("k")
+        (tmp / "ct_known_hosts").write_text("")
+        calls = []
+        replies = []
+
+        def fake_run_bounded(args, timeout=75, input_bytes=None, max_bytes=0):
+            calls.append(args)
+            return replies.pop(0) if replies else (0, "", "")
+
+        class Lock:
+            def acquire(self, blocking=True):
+                return True
+
+            def release(self):
+                pass
+
+        ns = load_server_subset(
+            {"ssh_base_args", "run_in_container", "call_ct_broker", "sanitize_text", "sanitize_value",
+             "compose_projects", "_STRIP_RE", "REDACT_PATTERNS", "MAX_OUTPUT_CHARS"},
+            CREDS=tmp, CONFIG=tmp, run_bounded=fake_run_bounded, audit=lambda *a, **k: None,
+            require_not_frozen=lambda *a, **k: None, get_vmid_lock=lambda vmid: Lock(),
+            require_target=lambda vmid, levels, request_id=None: (None, {"host": "198.51.100.10"}),
+            secrets=__import__("secrets"))
+
+        # 1. "--" ends the ssh options before the destination: "-oProxyCommand=..." is a remote command
+        args = ns["ssh_base_args"]("ai_ops_key", "ai-ops", "198.51.100.10")
+        assert args[-2:] == ["--", "ai-ops@198.51.100.10"], args
+        for bad in ("-oProxyCommand=id", "-o ProxyCommand=id", "-F/tmp/x"):
+            try:
+                ns["run_in_container"](101, bad)
+                raise AssertionError(f"{bad!r} must be rejected")
+            except ValueError:
+                pass
+        assert not calls, calls
+        replies.append((0, "ok\n", ""))
+        ns["run_in_container"](101, "uptime")
+        assert calls[-1][-3:] == ["--", "ai-ops@198.51.100.10", "uptime"], calls[-1]
+
+        # 2. Broker replies come from the CT: control and invisible characters are removed, also in errors
+        replies.append((0, json.dumps({"ok": True, "out": "a\x1b]52;c;eA==\x07b‮c", "list": ["\x1b[2J"],
+                                       "nested": {"k\x1b": "password=hunter2"}}), ""))
+        res = ns["call_ct_broker"](101, "198.51.100.10", {"verb": "check"})
+        flat = json.dumps(res, ensure_ascii=False)
+        assert "\x1b" not in flat and "‮" not in flat and "hunter2" not in flat, flat
+        assert res["ok"] is True
+        replies.append((0, json.dumps({"error": "bad\x1b[31m", "detail": "x​y"}), ""))
+        try:
+            ns["call_ct_broker"](101, "198.51.100.10", {"verb": "check"})
+            raise AssertionError("broker error must raise")
+        except RuntimeError as exc:
+            assert "\x1b" not in str(exc) and "​" not in str(exc), repr(exc)
+
+        # 3. A malformed compose entry in targets.json does not break the listing of every CT
+        cp = ns["compose_projects"]
+        assert cp({"compose": ["x"]}) == [] and cp({"compose": "x"}) == [] and cp({}) == []
+        assert cp({"compose": {"b": "/opt/b", "a": "/opt/a"}}) == ["a", "b"]
+    print("[PASS] 26a. ssh '--' before the destination, broker reply sanitizing, malformed compose entries")
+
+
 def run_host_tests():
     import datetime
     from zoneinfo import ZoneInfo
@@ -883,6 +970,7 @@ if __name__ == "__main__":
     run_upid_regex_test()
     run_pbs_offline_tests()
     run_backup_tests()
+    run_gateway_ssh_tests()
     run_host_tests()
     run_installer_test()
     if "--live" in sys.argv:

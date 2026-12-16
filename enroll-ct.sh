@@ -172,10 +172,24 @@ fi
 ulimit -u 64 2>/dev/null || true
 timeout -k 5 60 /bin/bash -c "$SSH_ORIGINAL_COMMAND"
 rc=$?
+status_of() { awk -v k="$2:" '$1 == k { print $2 }' "/proc/$1/status" 2>/dev/null; }
+# A process that a root-owned sshd started (the SSH session of ai-ops). Only root can name a root
+# process, so a process of ai-ops cannot pass this check by renaming itself to sshd.
+sshd_child() {
+  local pp; pp="$(status_of "$1" PPid)"
+  [ -n "$pp" ] && [ "$(status_of "$pp" Uid)" = 0 ] || return 1
+  case "$(cat "/proc/$pp/comm" 2>/dev/null)" in sshd|sshd-session) return 0 ;; esac
+  return 1
+}
 for p in $(pgrep -u ai-ops 2>/dev/null); do
   [ "$p" = "$$" ] || [ "$p" = "$PPID" ] && continue
-  comm="$(cat "/proc/$p/comm" 2>/dev/null || true)"
-  case "$comm" in sshd|sshd-session|ai-ops-exec) continue ;; esac
+  # Spare SSH sessions and the forced-command processes up to two levels below them (other connections).
+  # Anything that left its session (setsid, double fork) hangs below PID 1 and is killed.
+  pp="$(status_of "$p" PPid)"
+  sshd_child "$p" && continue
+  [ -n "$pp" ] && sshd_child "$pp" && continue
+  gp="$(status_of "${pp:-0}" PPid)"
+  [ -n "$gp" ] && sshd_child "$gp" && continue
   kill -KILL "$p" 2>/dev/null || true
 done
 exit $rc
@@ -183,11 +197,22 @@ EOF
 chown root:root /usr/local/sbin/ai-ops-exec
 chmod 0755 /usr/local/sbin/ai-ops-exec
 
-# Root-owned .ssh directory & authorized_keys so ai-ops cannot tamper with restrict/command
-install -d -m 0755 -o root -g root /home/ai-ops/.ssh
-printf 'from="%s",restrict,command="/usr/local/sbin/ai-ops-exec" %s\n' "$MCP_IP" "$AI_PUBKEY" > /home/ai-ops/.ssh/authorized_keys
-chown root:root /home/ai-ops/.ssh/authorized_keys
-chmod 0644 /home/ai-ops/.ssh/authorized_keys
+# install_authorized_key USER LINE: root-owned home, .ssh and authorized_keys. As owner of its home the
+# user could rename a root-owned .ssh and put in a key without from=/restrict/command=.
+install_authorized_key() {
+  local home="/home/$1"
+  install -d -m 0755 -o root -g root "$home"
+  # Left by the user before this fix (symlink or its own directory): never follow it as root
+  if [[ -L "$home/.ssh" ]] || { [[ -e "$home/.ssh" ]] && { [[ ! -d "$home/.ssh" ]] || [[ "$(stat -c %u "$home/.ssh")" != 0 ]]; }; }; then
+    rm -rf -- "$home/.ssh"
+  fi
+  install -d -m 0755 -o root -g root "$home/.ssh"
+  rm -f -- "$home/.ssh/authorized_keys"
+  printf '%s\n' "$2" > "$home/.ssh/authorized_keys"
+  chown root:root "$home/.ssh/authorized_keys"
+  chmod 0644 "$home/.ssh/authorized_keys"
+}
+install_authorized_key ai-ops "$(printf 'from="%s",restrict,command="/usr/local/sbin/ai-ops-exec" %s' "$MCP_IP" "$AI_PUBKEY")"
 msg_ok "ai-ops-exec + authorized_keys (from=$MCP_IP, restrict) installiert"
 
 msg_info "Setze ACL-Ordnerschutz ..."
@@ -251,10 +276,7 @@ EOF
   visudo -cf /etc/sudoers.d/ai-broker >/dev/null
   msg_ok "ai-broker + sudoers-Regel (nur ct-ops-broker) installiert"
 
-  install -d -m 0755 -o root -g root /home/ai-broker/.ssh
-  printf 'from="%s",restrict,command="/usr/bin/sudo -n /usr/local/sbin/ct-ops-broker" %s\n' "$MCP_IP" "$BROKER_PUBKEY" > /home/ai-broker/.ssh/authorized_keys
-  chown root:root /home/ai-broker/.ssh/authorized_keys
-  chmod 0644 /home/ai-broker/.ssh/authorized_keys
+  install_authorized_key ai-broker "$(printf 'from="%s",restrict,command="/usr/bin/sudo -n /usr/local/sbin/ct-ops-broker" %s' "$MCP_IP" "$BROKER_PUBKEY")"
 
   # Secret-sweep compose dirs + write /etc/ct-ops-broker/config.json
   install -d -m 0755 -o root -g root /etc/ct-ops-broker

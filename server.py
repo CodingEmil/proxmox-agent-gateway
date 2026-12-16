@@ -132,6 +132,21 @@ def sanitize_text(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     return clean
 
 
+def sanitize_value(value: Any, depth: int = 0) -> Any:
+    """sanitize_text for every string of a JSON value from a CT (keys too), with bounded nesting and size."""
+    if isinstance(value, str):
+        return sanitize_text(value)
+    if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
+        return value
+    if depth >= 8:
+        return "[nested too deep]"
+    if isinstance(value, dict):
+        return {sanitize_text(str(k), 128): sanitize_value(v, depth + 1) for k, v in list(value.items())[:500]}
+    if isinstance(value, list):
+        return [sanitize_value(v, depth + 1) for v in value[:2000]]
+    return sanitize_text(str(value), 256)
+
+
 def audit(verb: str, vmid: int | None, ok: bool, detail: dict | None = None,
           request_id: str | None = None) -> None:
     entry = {
@@ -469,6 +484,9 @@ def ssh_base_args(key_cred: str, user: str, host: str) -> list[str]:
         "-o", "ServerAliveInterval=10",
         "-o", "ServerAliveCountMax=2",
         "-i", str(key_path),
+        # "--": ssh parses options again after the destination, so a remote command such as
+        # "-oProxyCommand=..." would otherwise run on the gateway
+        "--",
         f"{user}@{host}",
     ]
 
@@ -563,6 +581,8 @@ def call_ct_broker(vmid: int, host: str, payload: dict[str, Any], timeout: int =
     data = json.loads(out.strip())
     if not isinstance(data, dict):
         raise RuntimeError("Unexpected broker payload")
+    # The broker runs in the less-trusted CT: apply the gateway's own filter, as run_in_container does
+    data = sanitize_value(data)
     if "error" in data:
         raise RuntimeError(f"{data['error']}: {data.get('detail') or data['error']}")
     if request_id is not None:
@@ -579,6 +599,12 @@ mcp = FastMCP("Proxmox", stateless_http=True, json_response=True,
               transport_security=TransportSecuritySettings(
                   enable_dns_rebinding_protection=True,
                   allowed_hosts=MCP_ALLOWED_HOSTS))
+
+
+def compose_projects(entry: dict) -> list[str]:
+    """targets.json may hold a malformed compose entry: it must not break the listing of every CT."""
+    compose = entry.get("compose")
+    return sorted(str(k) for k in compose) if isinstance(compose, dict) else []
 
 
 def pick(row: dict, fields) -> dict:
@@ -1154,7 +1180,7 @@ def list_enrolled_containers() -> list[dict]:
     ):
         row = {"vmid": int(vmid)}
         row.update(pick(entry, ("name", "host", "access", "deny_logs", "snapshot_before_change", "protect_paths")))
-        row["compose_projects"] = sorted((entry.get("compose") or {}).keys())
+        row["compose_projects"] = compose_projects(entry)
         check = status.get(vmid)
         row["last_check"] = pick(check, ("ts", "tcp22", "ssh", "broker", "ok")) if isinstance(check, dict) else None
         row["last_audit"] = last_audit.get(vmid)
@@ -1808,6 +1834,8 @@ def run_in_container(vmid: int, command: str) -> dict[str, Any]:
     require_not_frozen("exec", vmid, request_id=rid)
     if not isinstance(command, str) or not command.strip() or len(command) > 2000 or "\x00" in command:
         raise ValueError("Invalid command")
+    if command.startswith("-"):  # second line of defence next to "--" in ssh_base_args
+        raise ValueError("Invalid command: must not start with '-'")
     _, entry = require_target(vmid, ("unprivileged", "ops"), request_id=rid)
     lock = get_vmid_lock(vmid)
     if not lock.acquire(blocking=False):
@@ -1969,7 +1997,7 @@ def targets_policy() -> str:
         key=lambda kv: int(kv[0]),
     ):
         item = pick(entry, ("name", "host", "access", "deny_logs", "snapshot_before_change", "protect_paths"))
-        item["compose_projects"] = sorted((entry.get("compose") or {}).keys())
+        item["compose_projects"] = compose_projects(entry)
         containers[str(vmid)] = item
     return json.dumps({
         "freeze": freeze_state(),

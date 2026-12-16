@@ -45,6 +45,19 @@ DENIED_SERVICES = {
     "systemd-udevd.service",
     "systemd-logind.service",
     "getty.service", "console-getty.service",
+    # `systemctl restart` starts these: they stop, reboot or isolate the whole container
+    "systemd-poweroff.service", "systemd-reboot.service", "systemd-halt.service",
+    "systemd-kexec.service", "systemd-soft-reboot.service", "systemd-exit.service",
+    "rescue.service", "emergency.service", "debug-shell.service",
+    "systemd-suspend.service", "systemd-hibernate.service", "systemd-hybrid-sleep.service",
+    "systemd-suspend-then-hibernate.service",
+}
+# Template units: every instance is protected (user sessions, consoles)
+DENIED_SERVICE_PREFIXES = ("user@", "user-runtime-dir@", "getty@", "serial-getty@", "container-getty@", "autovt@")
+# A unit that requires one of these targets belongs to shutdown, sleep or rescue
+DENIED_TARGETS = {
+    "shutdown.target", "final.target", "umount.target", "poweroff.target", "reboot.target", "halt.target",
+    "kexec.target", "soft-reboot.target", "exit.target", "rescue.target", "emergency.target", "sleep.target",
 }
 
 _STRIP_RE = re.compile(
@@ -259,6 +272,19 @@ def normalize_service_unit(service: str) -> str:
     return service + ".service"
 
 
+def service_denied(unit: str, props: dict | None = None) -> bool:
+    """True for units the AI must not restart: the denylist, protected templates, and units that
+    systemd refuses to start by hand or that pull in shutdown, sleep or rescue (props from systemctl show)."""
+    name = unit.lower()
+    if name in DENIED_SERVICES or name.startswith(DENIED_SERVICE_PREFIXES):
+        return True
+    props = props or {}
+    if props.get("RefuseManualStart", "").strip() == "yes":
+        return True
+    deps = " ".join(props.get(k, "") for k in ("Requires", "BindsTo", "Requisite")).split()
+    return any(d in DENIED_TARGETS for d in deps)
+
+
 def parse_apt_simulate(output: str, limit: int = MAX_DIFF_ITEMS) -> tuple[int, list[dict]]:
     """Parse `apt-get -s upgrade` lines of the form: Inst pkg [old] (new ...)."""
     items = []
@@ -366,11 +392,13 @@ def handle_restart(cfg: dict, service: str) -> dict:
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
     unit = normalize_service_unit(service)
-    if unit.lower() in DENIED_SERVICES:
+    if service_denied(unit):
         raise PermissionError(f"Service '{unit}' is protected")
-    rc_id, out_id, _ = run_cmd(["systemctl", "show", "-p", "Id", "--value", "--", unit], timeout=5)
-    canonical = out_id.strip() if rc_id == 0 and out_id.strip() else unit
-    if not canonical.endswith(".service") or canonical.lower() in DENIED_SERVICES:
+    rc_id, out_id, _ = run_cmd(["systemctl", "show", "-p", "Id,RefuseManualStart,Requires,BindsTo,Requisite",
+                                "--", unit], timeout=5)
+    props = dict(line.split("=", 1) for line in out_id.splitlines() if "=" in line) if rc_id == 0 else {}
+    canonical = props.get("Id", "").strip() or unit
+    if not canonical.endswith(".service") or service_denied(canonical, props):
         raise PermissionError(f"Resolved service '{canonical}' is protected")
     rc, _, err = run_cmd(["systemctl", "restart", "--", canonical], timeout=30)
     _, st_out, _ = run_cmd(["systemctl", "is-active", "--", canonical], timeout=5)

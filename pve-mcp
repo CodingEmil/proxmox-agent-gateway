@@ -90,6 +90,10 @@ HOST_KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]+={0,3}$")
 # Same limits as enroll-ct.sh: absolute, no control characters, quotes or backslashes
 SAFE_PATH_RE = re.compile(r'^/[^\x00-\x1f\x7f-\x9f"\\]+$')
 COMPOSE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}=/[^\s]*$")
+# Output of a target CT that the gateway reads: bounded, the CT must not fill the gateway's memory
+REMOTE_MAX_LINE = 64 * 1024
+REMOTE_MAX_BYTES = 8 * 1024 * 1024
+BROKER_REPLY_MAX = 1024 * 1024
 PBS_TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+![A-Za-z0-9._-]+$")
 PBS_SNI_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -704,13 +708,19 @@ def root_session(ip: str, vmid: int, name: str, trusted_fp: str | None = None):
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             timer = threading.Timer(timeout, proc.kill)
             timer.start()
-            lines = []
+            lines, total = [], 0
             try:
                 with contextlib.suppress(BrokenPipeError):  # ssh failed early: rc and output tell why
                     proc.stdin.write(data)
                 with contextlib.suppress(BrokenPipeError):
                     proc.stdin.close()
-                for raw in proc.stdout:
+                # Bounded: the CT controls this output and must not fill the gateway's memory
+                while raw := proc.stdout.readline(REMOTE_MAX_LINE):
+                    total += len(raw)
+                    if total > REMOTE_MAX_BYTES:
+                        proc.kill()
+                        lines.append(f"[Ausgabe des Containers nach {REMOTE_MAX_BYTES // 2**20} MB abgebrochen]")
+                        break
                     line = printable(raw.decode("utf-8", errors="replace"))
                     lines.append(line)
                     if show:
@@ -853,9 +863,17 @@ def folder_choices(folders: dict[str, dict], mounts: list[str], old: list[str],
     return items, locked, warnings
 
 
+def valid_compose(compose) -> dict[str, str]:
+    """Only well-formed name -> folder pairs: targets.json from an older version may hold what a CT reported."""
+    if not isinstance(compose, dict):
+        return {}
+    return {n: d for n, d in compose.items()
+            if isinstance(n, str) and isinstance(d, str) and COMPOSE_RE.fullmatch(f"{n}={d}") and SAFE_PATH_RE.fullmatch(d)}
+
+
 def compose_names(dirs: list[str], old: dict[str, str]) -> dict[str, str]:
     """Project name -> folder. Keeps registered names, otherwise derives unique ones from the folder."""
-    names = {n: d for n, d in old.items() if d in dirs}
+    names = {n: d for n, d in valid_compose(old).items() if d in dirs}
     for d in dirs:
         if d in names.values():
             continue
@@ -868,13 +886,17 @@ def compose_names(dirs: list[str], old: dict[str, str]) -> dict[str, str]:
 
 
 def parse_enroll_json(output: str) -> dict:
+    """The CT writes this line, so only host_key and ip are taken from it. Access, Compose projects and
+    locked folders are what the admin chose (cmd_add), never what the CT reports back."""
     for line in reversed(output.splitlines()):
         if line.startswith("ENROLL_JSON:"):
             data = json.loads(line[len("ENROLL_JSON:"):])
+            if not isinstance(data, dict):
+                raise CliError("ENROLL_JSON: kein JSON-Objekt")
             if not HOST_KEY_RE.fullmatch(str(data.get("host_key", ""))):
                 raise CliError("ENROLL_JSON: ungültiger host_key")
             ipaddress.IPv4Address(str(data.get("ip", "")))
-            return data
+            return {"host_key": data["host_key"], "ip": str(data["ip"])}
     raise CliError("Keine ENROLL_JSON-Zeile in der Ausgabe von enroll-ct.sh")
 
 
@@ -949,7 +971,7 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> tupl
             warn("Nicht als Compose-Projekt nutzbar: " + ", ".join(d for d in sorted(found) if d not in usable))
             print(paint("  Der Ordner muss root gehören, für alle lesbar und nur für root beschreibbar sein.", "dim"))
         if usable:
-            old_compose = old.get("compose") or {}
+            old_compose = valid_compose(old.get("compose"))
             rows = list(compose_names(usable, old_compose).items())
             pre = {i for i, (n, _) in enumerate(rows) if not old_compose or n in old_compose}
             compose = dict(rows[i] for i in menu("Welche Compose-Projekte darf die KI verwalten?", rows, pre, ("■", "□")))
@@ -1047,11 +1069,11 @@ def cmd_add(a) -> int:
     update_targets(lambda t: t["containers"].update({str(vmid): {
         "name": name,
         "host": ip,
-        "access": res.get("access", "ops" if ops else "unprivileged"),
-        "deny_logs": bool(res.get("deny_logs", deny_logs)),
+        "access": "ops" if ops else "unprivileged",
+        "deny_logs": bool(deny_logs),
         "snapshot_before_change": bool(old.get("snapshot_before_change", False)),
-        "compose": res.get("compose") or {},
-        "protect_paths": res.get("protect_paths") or protect,
+        "compose": dict(compose) if ops else {},
+        "protect_paths": list(protect),
     }}))
     ok("Freigabe auf dem Gateway gespeichert")
     rc = cmd_check(argparse.Namespace(vmid=vmid, all=False))
@@ -1067,6 +1089,27 @@ def cmd_add(a) -> int:
     return rc
 
 
+def run_capped(args: list[str], data: bytes, timeout: int, limit: int = BROKER_REPLY_MAX) -> tuple[int, bytes]:
+    """Run args and return (rc, stdout). Reads at most limit bytes: a CT must not fill the gateway's memory.
+    On timeout or overflow the process is killed and rc is negative."""
+    proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    timer = threading.Timer(timeout, proc.kill)
+    timer.start()
+    try:
+        with contextlib.suppress(BrokenPipeError):
+            proc.stdin.write(data)
+            proc.stdin.close()
+        out = proc.stdout.read(limit + 1)
+        if len(out) > limit:
+            proc.kill()
+        return proc.wait(), out[:limit]
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def check_one(vmid: str, entry: dict) -> dict:
     ip = str(entry.get("host", ""))
     res = {"ts": now_iso(), "host": ip, "tcp22": tcp22(ip), "ssh": "-", "broker": "-"}
@@ -1074,22 +1117,25 @@ def check_one(vmid: str, entry: dict) -> dict:
     if res["tcp22"] == "ok":
         try:
             p = subprocess.run(ssh_args(CONFIG_DIR / "ai_ops_key", "ai-ops", ip, kh) + ["true"],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
             res["ssh"] = "ok" if p.returncode == 0 else f"fail rc={p.returncode}"
         except subprocess.TimeoutExpired:
             res["ssh"] = "timeout"
         if entry.get("access") == "ops":
+            rc, out = run_capped(ssh_args(CONFIG_DIR / "broker_key", "ai-broker", ip, kh), b'{"verb":"check"}\n', 60)
             try:
-                p = subprocess.run(ssh_args(CONFIG_DIR / "broker_key", "ai-broker", ip, kh),
-                                   input='{"verb":"check"}\n', capture_output=True, text=True, timeout=60)
-                data = json.loads(p.stdout.strip() or "{}")
-                if p.returncode == 0 and data.get("ok") is True:
-                    res["broker"] = "ok"
-                else:
-                    res["broker"] = "fail"
-                    res["broker_failures"] = data.get("failures") or data.get("error") or f"rc={p.returncode}"
-            except (subprocess.TimeoutExpired, ValueError):
+                data = json.loads(out.decode("utf-8", errors="replace").strip() or "{}")
+            except ValueError:
+                data = {"error": "keine gültige JSON-Antwort"}
+            if not isinstance(data, dict):
+                data = {"error": "Antwort ist kein JSON-Objekt"}
+            if rc == 0 and data.get("ok") is True:
+                res["broker"] = "ok"
+            else:
                 res["broker"] = "fail"
+                # The broker runs in the CT: its text must not control the admin's terminal
+                why = data.get("failures") or data.get("error") or f"rc={rc}"
+                res["broker_failures"] = printable(json.dumps(why, ensure_ascii=False) if not isinstance(why, str) else why)[:500]
     res["ok"] = res["tcp22"] == "ok" and res["ssh"] == "ok" and res["broker"] in ("ok", "-")
     return res
 
@@ -1103,7 +1149,14 @@ def cmd_check(a) -> int:
         if str(a.vmid) not in containers:
             raise CliError(f"CT {a.vmid} ist nicht freigegeben (targets.json)")
         containers = {str(a.vmid): containers[str(a.vmid)]}
-    results = {vmid: check_one(vmid, e) for vmid, e in containers.items()}
+    results = {}
+    for vmid, e in containers.items():
+        try:
+            results[vmid] = check_one(vmid, e)
+        except Exception as exc:  # one broken CT must not stop the check of the others
+            results[vmid] = {"ts": now_iso(), "host": str(e.get("host", "")), "tcp22": "-", "ssh": "-",
+                             "broker": "-", "ok": False,
+                             "broker_failures": printable(f"Prüfung abgebrochen: {type(exc).__name__}: {exc}")[:500]}
     update_status(lambda s: (s["containers"].update(results), s.update(updated=now_iso())))
     for vmid, r in results.items():
         print(check_line(vmid, containers[vmid], r, COLOR))
@@ -1124,10 +1177,10 @@ def mark(v: str, color: bool) -> str:
 
 def check_line(vmid: str, entry: dict, r: dict, color: bool) -> str:
     head = paint("✓", "green", "bold", on=color) if r["ok"] else paint("✗", "red", "bold", on=color)
-    line = (f"{head} CT {vmid} ({entry.get('name') or '?'})  {r['host']}  "
+    line = (f"{head} CT {vmid} ({printable(str(entry.get('name') or '?'))})  {printable(str(r['host']))}  "
             f"TCP:22 {mark(r['tcp22'], color)}  SSH {mark(r['ssh'], color)}  Broker {mark(r['broker'], color)}")
     if r.get("broker_failures"):
-        line += "\n    " + paint(f"! {r['broker_failures']}", "yellow", on=color)
+        line += "\n    " + paint(f"! {printable(str(r['broker_failures']))[:500]}", "yellow", on=color)
     return line
 
 
@@ -1202,7 +1255,8 @@ def render_table(rows: list[dict], color: bool) -> str:
         """[(text, styles)] per column; styles only take effect with color=True."""
         au, prot = r["last_audit"], r["protect"]
         badge = lambda v: ("·", ("dim",)) if v == "-" else ("✓", ("green",)) if v == "ok" else (f"✗ {v}", ("red", "bold"))
-        return [
+        # targets.json and status.json can hold what a CT once reported: no control characters in the table
+        return [(printable(str(t)), st) for t, st in [
             (str(r["vmid"]), ("bold",)),
             (r["name"], ()),
             (r["ip"] or "-", () if r["ip"] else ("dim",)),
@@ -1214,7 +1268,7 @@ def render_table(rows: list[dict], color: bool) -> str:
             (short_ts(r["last_check"]), () if r["last_check"] else ("dim",)),
             (f"{short_ts(au['ts'])} {au['verb']} {'ok' if au['ok'] else 'FAIL'}", () if au["ok"] else ("red",))
             if au else ("-", ("dim",)),
-        ]
+        ]]
     table = [[(c, ("bold",)) for c in COLS]] + [cell(r) for r in rows]
     widths = [max(cells(row[i][0]) for row in table) for i in range(len(COLS))]
     lines = []
@@ -1429,7 +1483,9 @@ def cmd_doctor(a) -> int:
                 continue
             acc = entry.get("access", "none")
             if acc not in ("none", "unprivileged", "ops"):
-                target_errs.append(f"CT {vmid}: ungültiger access '{acc}'")
+                target_errs.append(f"CT {printable(str(vmid))}: ungültiger access {printable(repr(acc))[:80]}")
+            if not isinstance(entry.get("compose") or {}, dict):
+                target_errs.append(f"CT {printable(str(vmid))}: ungültiger compose-Eintrag (pve-mcp add {printable(str(vmid))})")
             host = str(entry.get("host", "")).strip()
             try:
                 addr = ipaddress.IPv4Address(host)
@@ -2003,8 +2059,14 @@ def selftest() -> int:
         # 6. ENROLL_JSON parsing, mountpoint extraction, fingerprint format
         out = "noise\nENROLL_JSON:" + json.dumps({"ip": "198.51.100.30", "host_key": k2, "access": "ops",
                                                   "protect_paths": ["/mnt/a"], "compose": {}}) + "\n"
-        assert parse_enroll_json(out)["access"] == "ops"
-        for bad in ("nothing here", 'ENROLL_JSON:{"ip":"10.0.0.1","host_key":"ssh-rsa AAAA"}'):
+        # Only host_key and ip come from the CT, everything else is the admin's choice
+        assert parse_enroll_json(out) == {"host_key": k2, "ip": "198.51.100.30"}
+        evil = "ENROLL_JSON:" + json.dumps({"ip": "198.51.100.30", "host_key": k2, "access": "\x1b]52;c;eA==\x07",
+                                            "compose": ["x"]})
+        assert set(parse_enroll_json(evil)) == {"host_key", "ip"}
+        assert valid_compose(["x"]) == {} and valid_compose({"a": "/opt/a", "\x1b[2J": "/x", "b": 1}) == {"a": "/opt/a"}
+        assert compose_names(["/opt/a"], {"\x1b]0;x\x07": "/opt/a"}) == {"a": "/opt/a"}
+        for bad in ("nothing here", 'ENROLL_JSON:{"ip":"10.0.0.1","host_key":"ssh-rsa AAAA"}', "ENROLL_JSON:[1]"):
             try:
                 parse_enroll_json(bad)
                 raise AssertionError(bad)
@@ -2152,6 +2214,29 @@ def selftest() -> int:
             assert len(ml) < 20 and all(cells(l) < 60 for l in ml), [cells(l) for l in ml]  # a wrapped line breaks the redraw
             assert sum(l.startswith("› ■") for l in ml) == 1, ml
         assert printable("a\033[2Jb\033]0;x\007\tc\r\n") == "a[2Jb]0;x\tc" and "\033" not in printable("\033[31mx")
+        # check: a hostile broker reply neither crashes the check nor reaches the terminal raw
+        g = globals()
+        saved_fns = {k: g[k] for k in ("tcp22", "run_capped")}
+        saved_run = subprocess.run
+        try:
+            g["tcp22"] = lambda ip, timeout=4.0, port=22: "ok"
+            subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0)
+            for reply, needle in ((b"[]", "kein JSON-Objekt"), (b"true", "kein JSON-Objekt"), (b"{bad", "keine gültige"),
+                                  (b'{"ok":false,"error":"\\u001b]52;c;eA==\\u0007x"}', "52;c;eA==x"),
+                                  (b'{"ok":false,"failures":["\\u001b[2J"]}', "[2J")):
+                g["run_capped"] = lambda *a, _r=reply, **k: (0, _r)
+                r = check_one("121", {"host": "198.51.100.20", "access": "ops"})
+                assert r["broker"] == "fail" and not r["ok"] and needle in r["broker_failures"], r
+                assert "\033" not in r["broker_failures"] and "\007" not in r["broker_failures"], r
+            assert "\033" not in check_line("121", {"name": "\033[2Jx"}, dict(r, broker_failures="\033]0;t\007"), False)
+        finally:
+            g.update(saved_fns)
+            subprocess.run = saved_run
+        rc, out = run_capped([sys.executable, "-c", "import sys; sys.stdout.write('x' * 5000000)"], b"", 30, limit=1000)
+        assert len(out) == 1000 and rc != 0, (rc, len(out))
+        evil_row = build_rows(None, {}, {"containers": {"130": {"name": "a\033]0;t\007", "host": "198.51.100.30",
+                                                                 "access": "\033[2Jops"}}}, {}, {}, "192.0.2.157")
+        assert "\033" not in render_table(evil_row, False) and "\007" not in render_table(evil_row, False)
         # Overview: aligned, plain without color, every command has working --help
         ov = overview(False)
         rows = [l for l in ov.splitlines() if any(l.startswith(f"  {n} ") for g in COMMANDS.values() for n in g)]
