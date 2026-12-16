@@ -784,6 +784,10 @@ def run_gateway_ssh_tests():
             require_target=lambda vmid, levels, request_id=None: (None, {"host": "198.51.100.10"}),
             secrets=__import__("secrets"))
 
+        # A log that the broker already cut to the same limit keeps its newest line at the gateway
+        cut = ns["sanitize_text"]("old line\n" * 5000 + "newest", tail=True)
+        assert ns["sanitize_value"]({"stdout": cut})["stdout"].endswith("newest")
+
         # 1. "--" ends the ssh options before the destination: "-oProxyCommand=..." is a remote command
         args = ns["ssh_base_args"]("ai_ops_key", "ai-ops", "198.51.100.10")
         assert args[-2:] == ["--", "ai-ops@198.51.100.10"], args

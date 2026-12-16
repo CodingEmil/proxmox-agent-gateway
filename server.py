@@ -138,7 +138,7 @@ def sanitize_text(text: str, limit: int = MAX_OUTPUT_CHARS, tail: bool = False) 
 def sanitize_value(value: Any, depth: int = 0) -> Any:
     """sanitize_text for every string of a JSON value from a CT (keys too), with bounded nesting and size."""
     if isinstance(value, str):
-        return sanitize_text(value)
+        return sanitize_text(value, tail=True)  # the broker has cut logs to the same limit: keep the newest lines
     if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
         return value
     if depth >= 8:
