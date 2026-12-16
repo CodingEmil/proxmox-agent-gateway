@@ -82,7 +82,7 @@ Give the gateway a fixed IP address, because its certificate and keys are tied t
 
 Enter the IP address of the computer running your AI client, or `alle` to allow every address. With `alle`, only the bearer secret protects the gateway, so never forward its port to the internet. To change this later, edit `MCP_ALLOWED_CLIENTS` in `/etc/proxmox-mcp/env` (`*` means all) and run `systemctl restart proxmox-mcp`.
 
-At the end the script prints the commands that show the client configuration, the CA certificate and the bearer secret. Continue with [Connect your AI client](#connect-your-ai-client).
+At the end the script helps you [connect your AI client](#connect-your-ai-client) and prints the command that shows the bearer secret.
 
 <details>
 <summary>Try a local checkout, or uninstall</summary>
@@ -203,10 +203,15 @@ pve-mcp doctor
 Run this in the gateway, for example after `pct enter 200` on the host:
 
 ```bash
-pve-mcp client-config claude-code   # or cursor, vscode, desktop
+pve-mcp client-config
 ```
 
-This prints a configuration to paste, the file it belongs in and how to copy the CA certificate. It never prints the bearer secret. That is stored in `/etc/proxmox-mcp/bearer`.
+Choose your program: Claude Code, Codex, Pi, Mistral Vibe, Cursor, VS Code or Claude Desktop. Then choose how to set it up:
+
+- **Prompt for the agent:** paste it into the program and the agent does the setup. You enter the bearer secret yourself in a separate terminal, so it never ends up in the chat. Not available for Claude Desktop.
+- **Step-by-step guide** for Windows or for macOS and Linux.
+
+Both contain the CA certificate and the exact commands. Neither prints the bearer secret. To see it, run `cat /etc/proxmox-mcp/bearer` in the gateway. To skip the menus, pass both choices, for example `pve-mcp client-config codex prompt`.
 
 <details>
 <summary>Other MCP clients</summary>
@@ -307,7 +312,7 @@ On the gateway, verify and pin the reported key as `<target-ip> ssh-ed25519 <key
 | `pve-mcp freeze` | **Emergency stop:** lock the AI out of all containers at once. Monitoring keeps running. |
 | `pve-mcp unfreeze` | Lift the emergency stop |
 | `pve-mcp doctor` | Check the whole gateway |
-| `pve-mcp client-config APP` | Print the configuration for an AI client |
+| `pve-mcp client-config [APP]` | Connect an AI client: guide or ready-made prompt for the agent |
 | `pve-mcp token-help` | Print the commands for Proxmox tokens with minimal rights |
 | `pve-mcp pbs-init` | Connect a Proxmox Backup Server (optional, read-only) |
 

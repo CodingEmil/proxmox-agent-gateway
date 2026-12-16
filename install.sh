@@ -302,18 +302,18 @@ EOF
   ct pve-mcp doctor </dev/null || die "Der Container $CTID steht, aber die Prüfung oben meldet Fehler. Nach der Korrektur: pct exec $CTID -- pve-mcp doctor"
 
   if yes "Jetzt Container verbinden? Du kannst mehrere auswählen."; then link_all "$ip"; fi
+  if yes "Jetzt KI-Client einrichten (Claude Code, Codex, Pi, Mistral Vibe ...)?"; then
+    ct pve-mcp client-config || msg_warn "Übersprungen. Später: pct exec $CTID -- pve-mcp client-config"
+  fi
 
   cat <<EOF
 
  ${GN}✓${CL} ${BD}Fertig.${CL} Das Gateway läuft auf ${BL}https://$ip:$PORT/mcp${CL}
 
-   ${BD}KI-Client verbinden${CL} (hier auf dem Host ausführen)
-   pct exec $CTID -- pve-mcp client-config claude-code    Konfiguration, auch für cursor, vscode, desktop
-   pct exec $CTID -- cat /etc/proxmox-mcp/mcp-ca.crt      Zertifikat für den Client
-   pct exec $CTID -- cat /etc/proxmox-mcp/bearer          Passwort für den Client, geheim halten
-
-   ${BD}Später weitere Container verbinden${CL}
-   pct exec $CTID -- pve-mcp add
+   Diese Befehle führst du hier auf dem Host aus:
+   pct exec $CTID -- cat /etc/proxmox-mcp/bearer    Passwort für den KI-Client anzeigen, geheim halten
+   pct exec $CTID -- pve-mcp client-config          Weiteren KI-Client verbinden
+   pct exec $CTID -- pve-mcp add                    Weiteren Container verbinden
 
 EOF
 }

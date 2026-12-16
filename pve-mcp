@@ -10,7 +10,7 @@
   pve-mcp unfreeze
   pve-mcp doctor [--json]
   pve-mcp pbs-init
-  pve-mcp client-config <claude-code|cursor|vscode|desktop>
+  pve-mcp client-config [claude-code|codex|pi|vibe|cursor|vscode|desktop] [prompt|windows|unix]
   pve-mcp token-help
   pve-mcp --selftest
 
@@ -1521,95 +1521,157 @@ def cmd_doctor(a) -> int:
     return 0 if fails == 0 else 1
 
 
-def render_client_config(client: str, host_ip: str, port: int = 8443,
-                         allowed_hosts: str = "", allowed_clients: str = "") -> str:
-    """Render ready-to-paste MCP client snippet without ever reading or printing the bearer secret."""
-    url = f"https://{host_ip}:{port}/mcp"
-    host_port = f"{host_ip}:{port}"
-    warnings = []
-    if allowed_hosts and host_port not in {h.strip() for h in allowed_hosts.split(",")}:
-        warnings.append(f"! '{host_port}' steht nicht in MCP_ALLOWED_HOSTS (sonst HTTP 421)!")
-    if allowed_clients and allowed_clients.strip() != "*":
-        warnings.append(f"ℹ Client-IP muss in MCP_ALLOWED_CLIENTS ({allowed_clients}) & nftables freigegeben sein.")
+# label, variable for the CA file, folder of its own .env file (None = user environment), how to check
+CLIENTS = {
+    "claude-code": ("Claude Code", "NODE_EXTRA_CA_CERTS", None, "claude mcp list"),
+    "codex": ("Codex", "SSL_CERT_FILE", ".codex", "codex starten und /mcp eingeben"),
+    "pi": ("Pi", "NODE_EXTRA_CA_CERTS", None, "pi mcp list"),
+    "vibe": ("Mistral Vibe", "SSL_CERT_FILE", ".vibe", "vibe starten und /mcp eingeben"),
+    "cursor": ("Cursor", "NODE_EXTRA_CA_CERTS", None, "Cursor-Einstellungen, Bereich MCP"),
+    "vscode": ("VS Code", "NODE_EXTRA_CA_CERTS", None, "Befehlspalette: MCP: List Servers"),
+    "desktop": ("Claude Desktop", "NODE_EXTRA_CA_CERTS", None, "Einstellungen, Bereich Entwickler"),
+}
+CLIENT_GUIDES = {"prompt": "Prompt für den Agenten", "windows": "Anleitung Windows", "unix": "Anleitung macOS und Linux"}
+CA_FILE = "proxmox-mcp-ca.crt"
 
+
+def client_setup(client: str, url: str) -> str:
+    """The command or file entry that adds the server. Refers to the bearer, never contains it."""
     if client == "claude-code":
-        snippet = json.dumps({
-            "mcpServers": {
-                "proxmox": {
-                    "type": "http",
-                    "url": url,
-                    "headers": {"Authorization": "Bearer ${PROXMOX_MCP_BEARER}"},
-                }
-            }
-        }, indent=2)
-        target_hint = "Datei: .mcp.json (Projekt) oder ~/.claude.json"
-    elif client == "cursor":
-        snippet = json.dumps({
-            "mcpServers": {
-                "proxmox": {
-                    "url": url,
-                    "headers": {"Authorization": "Bearer ${env:PROXMOX_MCP_BEARER}"},
-                }
-            }
-        }, indent=2)
-        target_hint = "Datei: .cursor/mcp.json"
+        return ("claude mcp add --scope user --transport http proxmox " + url
+                + " --header 'Authorization: Bearer ${PROXMOX_MCP_BEARER}'")
+    if client in ("codex", "pi"):
+        return f"{client} mcp add proxmox --url {url} --bearer-token-env-var PROXMOX_MCP_BEARER"
+    if client == "vibe":
+        return f"vibe mcp add proxmox --url {url} --api-key-env PROXMOX_MCP_BEARER"
+    if client == "cursor":
+        where = "~/.cursor/mcp.json"
+        entry = {"mcpServers": {"proxmox": {"url": url, "headers": {"Authorization": "Bearer ${env:PROXMOX_MCP_BEARER}"}}}}
     elif client == "vscode":
-        snippet = json.dumps({
-            "inputs": [{
-                "id": "proxmox-bearer",
-                "type": "promptString",
-                "description": "Proxmox MCP Bearer Token",
-                "password": True,
-            }],
-            "servers": {
-                "proxmox": {
-                    "type": "http",
-                    "url": url,
-                    "headers": {"Authorization": "Bearer ${input:proxmox-bearer}"},
-                }
-            }
-        }, indent=2)
-        target_hint = "Datei: .vscode/mcp.json"
-    elif client == "desktop":
-        snippet = json.dumps({
-            "mcpServers": {
-                "proxmox": {
-                    "command": "npx",
-                    "args": ["-y", "mcp-remote", url, "--header", "Authorization:${AUTH}"],
-                    "env": {
-                        "AUTH": "Bearer <BEARER_AUS_/etc/proxmox-mcp/bearer>",
-                        "NODE_EXTRA_CA_CERTS": "<PFAD_ZU>/mcp-ca.crt",
-                    },
-                }
-            }
-        }, indent=2)
-        target_hint = "Datei: claude_desktop_config.json (über mcp-remote, da Desktop keine HTTP-Header direkt setzt)"
+        where = ".vscode/mcp.json"
+        entry = {"inputs": [{"id": "proxmox-bearer", "type": "promptString",
+                             "description": "Proxmox MCP Bearer Token", "password": True}],
+                 "servers": {"proxmox": {"type": "http", "url": url,
+                                         "headers": {"Authorization": "Bearer ${input:proxmox-bearer}"}}}}
+    elif client == "desktop":  # cannot send HTTP headers itself, hence mcp-remote
+        where = "claude_desktop_config.json"
+        entry = {"mcpServers": {"proxmox": {
+            "command": "npx", "args": ["-y", "mcp-remote", url, "--header", "Authorization:${AUTH}"],
+            "env": {"AUTH": "Bearer <PASSWORT>", "NODE_EXTRA_CA_CERTS": f"<DEIN HOME-ORDNER>/{CA_FILE}"}}}}
     else:
         raise ValueError(f"Unbekannter Client '{client}'")
+    return f"Datei {where}, vorhandene Einträge behalten:\n{json.dumps(entry, indent=2)}"
 
-    lines = [
-        f"Client-Konfiguration ({client}) — {target_hint}",
-        "",
-        snippet,
-        "",
-        "TLS-Zertifikat & Bearer-Token (niemals ins Git committen!):",
-        "  1. CA-Zertifikat auf den Client kopieren: scp root@" + host_ip + ":/etc/proxmox-mcp/mcp-ca.crt ./mcp-ca.crt",
-        "  2. Umgebung setzen: export NODE_EXTRA_CA_CERTS=/pfad/zu/mcp-ca.crt",
-        "  3. Bearer sicher aus /etc/proxmox-mcp/bearer (0600 root:root) übertragen — wird hier bewusst nicht gedruckt.",
-    ]
-    if warnings:
-        lines.append("")
-        lines.extend(warnings)
-    return "\n".join(lines)
+
+def client_commands(client: str, system: str) -> tuple[str, str]:
+    """(set the CA file, ask for the bearer and store it) for system = windows (PowerShell) or unix."""
+    _, ca_var, folder, _ = CLIENTS[client]
+    if system == "windows":
+        ca, read = f"$HOME\\{CA_FILE}", '$b = Read-Host "Passwort"; '
+        if folder:
+            env = f'"$HOME\\{folder}\\.env"'
+            # AppendAllText: Windows PowerShell would otherwise add a BOM and break the first line
+            return (f'New-Item -ItemType Directory -Force "$HOME\\{folder}" | Out-Null; '
+                    f"[IO.File]::AppendAllText({env}, \"`n{ca_var}='{ca}'`n\")",
+                    read + f'[IO.File]::AppendAllText({env}, "`nPROXMOX_MCP_BEARER=$b`n")')
+        return (f'[Environment]::SetEnvironmentVariable("{ca_var}", "{ca}", "User")',
+                read + '[Environment]::SetEnvironmentVariable("PROXMOX_MCP_BEARER", $b, "User")')
+    read = "printf 'Passwort: '; read -rs B; "
+    if folder:
+        pre, env = f"(umask 077; mkdir -p ~/{folder}; ", f"~/{folder}/.env"
+        return (f"{pre}printf \"\\n{ca_var}='%s'\\n\" \"$HOME/{CA_FILE}\" >> {env})",
+                f"{pre}{read}printf '\\nPROXMOX_MCP_BEARER=%s\\n' \"$B\" >> {env})")
+    pre = '(case "$SHELL" in *zsh) F=~/.zshrc;; *) F=~/.bashrc;; esac; '
+    return (f"{pre}printf '\\nexport {ca_var}=\"%s\"\\n' \"$HOME/{CA_FILE}\" >> \"$F\")",
+            f"{pre}{read}printf '\\nexport PROXMOX_MCP_BEARER=%s\\n' \"$B\" >> \"$F\")")
+
+
+def render_client_config(client: str, how: str, url: str, ca_pem: str, allowed_hosts: str = "", allowed_clients: str = "") -> str:
+    """Guide for a human (windows, unix) or prompt for the agent itself. Never reads or prints the bearer."""
+    if client not in CLIENTS:
+        raise ValueError(f"Unbekannter Client '{client}'")
+    label, ca_var, folder, check = CLIENTS[client]
+    setup, ca_pem = client_setup(client, url), ca_pem.strip()
+    own_secret = client not in ("vscode", "desktop")  # these two ask for it or keep it in their file
+    show_secret = "cat /etc/proxmox-mcp/bearer im Gateway-Container"
+    hints = []
+    if allowed_hosts and url.split("/")[2] not in {h.strip() for h in allowed_hosts.split(",")}:
+        hints.append(f"{url.split('/')[2]} steht nicht in MCP_ALLOWED_HOSTS, das Gateway antwortet dann mit HTTP 421.")
+    if allowed_clients and allowed_clients.strip() != "*":
+        hints.append(f"Das Gateway lässt nur diese IPs zu: {allowed_clients}. Fehlt dieser Rechner, gibt es eine "
+                     "Zeitüberschreitung. Ändern: MCP_ALLOWED_CLIENTS in /etc/proxmox-mcp/env, danach systemctl restart proxmox-mcp.")
+    hints.append("HTTP 401 heißt: falsches Passwort. Zertifikatsfehler heißt: Schritt 2 fehlt oder das Programm lief noch.")
+
+    if how == "prompt":
+        if client == "desktop":
+            raise CliError("Claude Desktop kann seine Konfiguration nicht selbst ändern. Nimm die Anleitung: windows oder unix")
+        win, unix = client_commands(client, "windows"), client_commands(client, "unix")
+        target = f"in die Datei ~/{folder}/.env" if folder else "dauerhaft als Umgebungsvariable für meinen Benutzer"
+        secret = ([f"4. Zeig mir den passenden Befehl, damit ich ihn selbst in einem eigenen Terminal ausführe. "
+                   "Führe ihn nicht selbst aus und warte, bis ich fertig bin.",
+                   f"   Windows (PowerShell): {win[1]}", f"   macOS und Linux: {unix[1]}",
+                   f"   Das Passwort bekomme ich mit: {show_secret}"] if own_secret else
+                  [f"4. Sag mir, dass {label} beim ersten Verbinden nach dem Passwort fragt. "
+                   f"Ich bekomme es mit: {show_secret}"])
+        return "\n".join([
+            f"Richte auf diesem Rechner den MCP-Server \"proxmox\" für {label} ein. Er überwacht mein Proxmox.",
+            f"Adresse: {url}", "",
+            "Regeln:",
+            "- Das Passwort (Bearer) ist geheim. Frag mich im Chat nicht danach, lies es nirgends aus und gib es nicht aus.",
+            "- Schalte die TLS-Prüfung nicht ab.",
+            "- Lass vorhandene Einträge und Dateien sonst unverändert. Ist eine Einstellung schon belegt, frag mich.", "",
+            f"1. Speichere dieses Zertifikat als {CA_FILE} in meinem Home-Ordner:", ca_pem, "",
+            f"2. Trage den Pfad dazu als {ca_var} {target} ein.",
+            f"   Windows (PowerShell): {win[0]}", f"   macOS und Linux: {unix[0]}", "",
+            "3. Füge den Server hinzu:", setup, "", *secret, "",
+            f"5. Sag mir, dass ich Terminal und {label} neu starten soll. Prüfen geht danach so: {check}",
+            "   Ruf zum Test das Tool list_nodes auf und zeig mir das Ergebnis.", "",
+            "Falls es nicht klappt:", *(f"- {h}" for h in hints)])
+
+    if how == "windows":
+        shell = "PowerShell"
+        cert = f"@'\n{ca_pem}\n'@ | Set-Content -Encoding ascii \"$HOME\\{CA_FILE}\""
+    else:
+        shell = "Terminal"
+        cert = f"cat > ~/{CA_FILE} <<'EOF'\n{ca_pem}\nEOF"
+    ca_cmd, secret_cmd = client_commands(client, how)
+    steps = [("Zertifikat des Gateways speichern", cert)]
+    if client != "desktop":
+        steps.append((f"{label} das Zertifikat bekannt machen", ca_cmd))
+    if own_secret:
+        steps.append((f"Passwort eintragen. Du bekommst es mit: {show_secret}", secret_cmd))
+    steps.append(("Server hinzufügen" + ("" if own_secret else f". Das Passwort bekommst du mit: {show_secret}"), setup))
+    steps.append((f"Terminal und {label} neu starten, dann prüfen", check))
+    out = [paint(f"{label} mit Proxmox verbinden", "bold"),
+           f"Führe die Schritte nacheinander auf dem PC mit {label} aus ({shell}), nicht auf dem Proxmox-Host.", ""]
+    for i, (title, text) in enumerate(steps, 1):
+        out += [paint(f"{i}. {title}", "cyan", "bold"), "", text, ""]
+    if folder:
+        out += [f"Bei einem neuen Passwort vorher die alte Zeile in ~/{folder}/.env löschen.", ""]
+    return "\n".join(out + [paint("Falls es nicht klappt", "bold"), *(f"  • {h}" for h in hints)])
 
 
 def cmd_client_config(a) -> int:
-    port = int(os.environ.get("MCP_PORT", "8443"))
-    print(render_client_config(
-        a.client, mcp_ip(), port,
-        allowed_hosts=os.environ.get("MCP_ALLOWED_HOSTS", ""),
-        allowed_clients=os.environ.get("MCP_ALLOWED_CLIENTS", ""),
-    ))
+    ca_pem = (CONFIG_DIR / "mcp-ca.crt").read_text(encoding="utf-8")
+    client, how = a.client, a.how
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if client is None:
+        if not interactive:
+            raise CliError("Programm fehlt: pve-mcp client-config <" + "|".join(CLIENTS) + ">")
+        names = list(CLIENTS)
+        client = names[menu("Welches Programm soll sich verbinden?", [(CLIENTS[n][0], "") for n in names])]
+    if how is None and interactive:
+        details = {"prompt": "einfügen, der Agent richtet alles selbst ein", "windows": "Befehle für PowerShell",
+                   "unix": "Befehle für das Terminal"}
+        hows = [h for h in CLIENT_GUIDES if h != "prompt" or client != "desktop"]
+        how = hows[menu("Wie möchtest du es einrichten?", [(CLIENT_GUIDES[h], details[h]) for h in hows])]
+    text = render_client_config(client, how or "unix", f"https://{mcp_ip()}:{os.environ.get('MCP_PORT', '8443')}/mcp", ca_pem,
+                                allowed_hosts=os.environ.get("MCP_ALLOWED_HOSTS", ""),
+                                allowed_clients=os.environ.get("MCP_ALLOWED_CLIENTS", ""))
+    if how == "prompt" and interactive:
+        line = paint("─" * min(60, shutil.get_terminal_size().columns), "yellow")
+        text = f"{paint(f'Kopiere alles zwischen den Linien und füge es in {CLIENTS[client][0]} ein:', 'bold')}\n{line}\n{text}\n{line}"
+    print(text)
     return 0
 
 
@@ -2015,12 +2077,16 @@ def selftest() -> int:
 
         # 11. client-config (never leaks bearer) & token-help
         (CONFIG_DIR / "bearer").write_text("deadbeef" * 8 + "\n", encoding="utf-8")
-        for cl in ("claude-code", "cursor", "vscode", "desktop"):
-            out_cl = render_client_config(cl, "192.0.2.157", 8443, "127.0.0.1:8443", "127.0.0.1")
-            assert "deadbeef" not in out_cl and "NODE_EXTRA_CA_CERTS" in out_cl and "192.0.2.157:8443" in out_cl, cl
+        for cl, (_, ca_var, _, _) in CLIENTS.items():
+            for how in CLIENT_GUIDES:
+                if (cl, how) == ("desktop", "prompt"):
+                    continue
+                out_cl = render_client_config(cl, how, "https://192.0.2.157:8443/mcp", "PEM-CA", "127.0.0.1:8443", "127.0.0.1")
+                assert "deadbeef" not in out_cl and "PEM-CA" in out_cl and ca_var in out_cl, (cl, how)
+                assert "https://192.0.2.157:8443/mcp" in out_cl and "HTTP 421" in out_cl and "nur diese IPs" in out_cl, (cl, how)
         th = render_token_help({"containers": {"140": {"snapshot_before_change": True}}})
         assert "PVEAuditor" in th and "/vms/140" in th and "VM.Snapshot.Rollback" in th
-        print("[PASS] 11. client-config (alle 4 Clients, kein Bearer-Leak) & token-help")
+        print("[PASS] 11. client-config (alle 7 Clients, Anleitung und Prompt, kein Bearer-Leak) & token-help")
 
         # 12. non_audit_privs (catches propagate=False/0 on subpaths, fail-closed on empty/non-dict)
         assert non_audit_privs({"/": {"Sys.Audit": 1, "Datastore.Audit": 0}, "/vms/110": {"VM.Audit": False}}) == []
@@ -2119,7 +2185,7 @@ COMMANDS = {
     },
     "Gateway einrichten": {
         "doctor": ("", "Das ganze Gateway prüfen: Schlüssel, Zertifikate, Dienst, Rechte"),
-        "client-config": ("APP", "Konfiguration für claude-code, cursor, vscode oder desktop ausgeben"),
+        "client-config": ("", "KI-Client verbinden: Anleitung oder fertiger Prompt für den Agenten"),
         "token-help": ("", "Befehle für einen Proxmox-API-Token mit minimalen Rechten anzeigen"),
         "pbs-init": ("", "Proxmox Backup Server anbinden (optional, nur lesend)"),
     },
@@ -2178,7 +2244,8 @@ def main(argv=None) -> int:
     s = cmds["doctor"]
     s.add_argument("--json", action="store_true", help="Ausgabe als JSON für Skripte")
     s = cmds["client-config"]
-    s.add_argument("client", choices=("claude-code", "cursor", "vscode", "desktop"), help="Programm, das sich verbinden soll")
+    s.add_argument("client", nargs="?", choices=tuple(CLIENTS), help="Programm, das sich verbinden soll (ohne Angabe: Auswahlliste)")
+    s.add_argument("how", nargs="?", choices=tuple(CLIENT_GUIDES), help="Prompt für den Agenten oder Anleitung für dein System")
     a = p.parse_args(argv)
     if a.selftest:
         return selftest()
