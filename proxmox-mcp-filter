@@ -9,6 +9,8 @@ case "$PORT" in
     ''|*[!0-9]*) echo "Invalid MCP_PORT: $PORT" >&2; exit 1 ;;
 esac
 RAW_CLIENTS="${MCP_ALLOWED_CLIENTS:-127.0.0.1}"
+ALLOW_ALL=""
+[ "$RAW_CLIENTS" = "*" ] && ALLOW_ALL=1 RAW_CLIENTS=""
 ALLOWED_IPS=""
 OLD_IFS="$IFS"
 IFS=","
@@ -27,7 +29,9 @@ for raw in $RAW_CLIENTS; do
 done
 IFS="$OLD_IFS"
 
-if [ -n "$ALLOWED_IPS" ]; then
+if [ -n "$ALLOW_ALL" ]; then
+    RULE=""
+elif [ -n "$ALLOWED_IPS" ]; then
     RULE="iifname != \"lo\" tcp dport $PORT ip saddr != { $ALLOWED_IPS } counter drop"
 else
     RULE="iifname != \"lo\" tcp dport $PORT counter drop"

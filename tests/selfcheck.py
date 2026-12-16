@@ -13,6 +13,7 @@ import io
 import json
 import re
 import ssl
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -686,6 +687,36 @@ def run_host_tests():
     print("[PASS] 27. Host journal permission denial, time bounds, paging, filtering and redaction")
 
 
+def run_installer_test():
+    root = Path(__file__).resolve().parents[1]
+    src = (root / "install.sh").read_text(encoding="utf-8")
+    files = re.search(r"^FILES=\((.+)\)$", src, re.M).group(1).split()
+    setup = src.split("SETUP_SH='", 1)[1].split("\n'\n", 1)[0]
+    assert all((root / f).is_file() and f in setup for f in files), files
+    needed = set(re.findall(r"^([A-Z_]+)=", (root / "env.example").read_text(encoding="utf-8"), re.M))
+    written = set(re.findall(r"^([A-Z_]+)=", src.split("/etc/proxmox-mcp/env <<EOF\n", 1)[1].split("\nEOF\n", 1)[0], re.M))
+    assert needed == written, needed ^ written
+    print("[PASS] 28. Installer ships existing files and writes every setting of env.example")
+
+    if sys.platform != "linux":
+        print("[SKIP] 29. Client filter test needs Linux")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        nft = Path(tmp) / "nft"
+        nft.write_text("#!/bin/sh\ncat\n")
+        nft.chmod(0o755)
+
+        def rules(clients):
+            return subprocess.run(["sh", str(root / "proxmox-mcp-filter")], capture_output=True, text=True, cwd=root,
+                                  env={"PATH": f"{tmp}:/usr/bin:/bin", "MCP_ALLOWED_CLIENTS": clients})
+        assert "saddr != { 192.0.2.1, 192.0.2.2 } counter drop" in rules("127.0.0.1,192.0.2.1,192.0.2.2").stdout
+        assert "dport 8443 counter drop" in rules("127.0.0.1").stdout
+        allowed = rules("*")
+        assert allowed.returncode == 0 and "chain input" in allowed.stdout and "drop" not in allowed.stdout
+        assert rules("127.0.0.1,*").returncode != 0 and rules("alle").returncode != 0
+    print("[PASS] 29. Client filter: listed, loopback only, all and invalid")
+
+
 def run_live_mcp_tests():
     cfg_dir = Path("/etc/proxmox-mcp")
     host = "127.0.0.1"
@@ -816,5 +847,6 @@ if __name__ == "__main__":
     run_pbs_offline_tests()
     run_backup_tests()
     run_host_tests()
+    run_installer_test()
     if "--live" in sys.argv:
         run_live_mcp_tests()

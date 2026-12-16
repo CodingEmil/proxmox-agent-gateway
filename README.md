@@ -18,7 +18,7 @@
 
 # proxmox-pi-agent
 
-**Let your AI look after Proxmox without giving it the keys to the host.** A small LXC acts as a gateway. Through it, your AI client can monitor the whole cluster, but it only gets a shell in the containers you choose. Nothing is installed on the Proxmox host, and the gateway has no SSH access to it.
+**Let your AI look after Proxmox without giving it the keys to the host.** A small LXC acts as a gateway. Through it, your AI client can monitor the whole cluster, but it only gets a shell in the containers you choose. No software is installed on the Proxmox host, and the gateway has no SSH access to it.
 
 You decide per container what the AI may do:
 
@@ -60,7 +60,47 @@ The command line tool speaks German. The MCP tools and this documentation are in
 
 ## Installation
 
-You need an **unprivileged Debian 13 LXC** used only as the gateway, with a fixed IP address. Run all commands as root.
+Paste this into the **Proxmox host shell** as root:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-pi-agent/master/install.sh)"
+```
+
+The script asks for container number, storage, network and the computers that may connect, then does the rest:
+
+- creates a small unprivileged Debian 13 container (1 core, 512 MB RAM, 4 GB disk)
+- installs the gateway in it with new keys and a TLS certificate
+- creates the user `ai-agent@pve` with a token that can only read (`PVEAuditor`)
+- checks everything with `pve-mcp doctor` and offers to connect the first container
+
+On the host it leaves only the container, its Debian template and the API user. If a step fails, it removes the token and offers to delete the unfinished container.
+
+Give the gateway a fixed IP address, because its certificate and keys are tied to it. The certificate is valid for ten years. For a new address, install a new gateway.
+
+Enter the IP address of the computer running your AI client, or `alle` to allow every address. With `alle`, only the bearer secret protects the gateway, so never forward its port to the internet. To change this later, edit `MCP_ALLOWED_CLIENTS` in `/etc/proxmox-mcp/env` (`*` means all) and run `systemctl restart proxmox-mcp`.
+
+At the end the script prints the commands that show the client configuration, the CA certificate and the bearer secret. Continue with [Connect your AI client](#connect-your-ai-client).
+
+<details>
+<summary>Try a local checkout, or uninstall</summary>
+
+From a checkout on the host, `bash install.sh` installs the files of that checkout instead of the version on GitHub.
+
+To remove a gateway, first disconnect its containers with `pve-mcp remove`. Then run this on the host, here for container 200:
+
+```bash
+pct stop 200
+pct destroy 200
+pveum user token remove ai-agent@pve gw200
+pveum user delete ai-agent@pve   # only if no other gateway uses it
+```
+
+</details>
+
+<details>
+<summary>Manual installation without the script</summary>
+
+You need an **unprivileged Debian 13 LXC** with nesting enabled, used only as the gateway, with a fixed IP address. Run all commands as root.
 
 ### 1. Create a read-only Proxmox token
 
@@ -139,7 +179,7 @@ nano /etc/proxmox-mcp/pve.pem    # paste the certificate from step 1
 | `PVE_SERVER_HOSTNAME` | Name in the Proxmox certificate, usually the node name such as `pve` |
 | `MCP_HOST_IP` | IP address of the gateway |
 | `MCP_ALLOWED_HOSTS` | Replace the example IP with the gateway IP, keep the `127.0.0.1` and `localhost` entries |
-| `MCP_ALLOWED_CLIENTS` | IPv4 addresses of the computers running your AI client. Keep `127.0.0.1`. A firewall rule blocks everyone else. |
+| `MCP_ALLOWED_CLIENTS` | IPv4 addresses of the computers running your AI client. Keep `127.0.0.1`. A firewall rule blocks everyone else. `*` alone allows every address, so only the bearer protects the gateway. |
 
 If Proxmox uses its own certificate, for example from Let's Encrypt, put the CA of that certificate into `pve.pem` instead.
 
@@ -153,7 +193,11 @@ pve-mcp doctor
 
 `doctor` checks keys, certificates, API access, token rights and the service, and names anything that is missing.
 
-### 6. Connect your AI client
+</details>
+
+### Connect your AI client
+
+Run this in the gateway, for example after `pct enter 200` on the host:
 
 ```bash
 pve-mcp client-config claude-code   # or cursor, vscode, desktop
@@ -385,7 +429,7 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 Run from the checkout on Linux or WSL. The standalone CLI check also works without a live cluster.
 
 ```bash
-python3 tests/selfcheck.py          # 12 broker, 14 CLI and 14 server checks
+python3 tests/selfcheck.py          # 12 broker, 14 CLI, 14 server and 2 installer checks
 pve-mcp --selftest                  # Installed CLI only (14 checks)
 python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (24 tools, 3 prompts, 2 resources)
 ```
@@ -395,6 +439,7 @@ python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (24 t
 | **Broker · 12** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff` |
 | **CLI · 14** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup and wizard suggestions |
 | **Server · 14** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial |
+| **Installer · 2** | `install.sh` copies existing files and writes every required setting, firewall rule for listed clients, all clients and invalid input |
 | **Live** | Missing bearer rejection, MCP initialization, exact 24-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
 
 Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses loopback port 8443, expects at least one visible guest and assumes VMID `999999` is unenrolled.
@@ -403,6 +448,7 @@ Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses lo
 
 | Location | Role |
 |---|---|
+| [install.sh](install.sh) | Creates and sets up the gateway container from the Proxmox host |
 | [server.py](server.py) · [service](proxmox-mcp.service) · [filter](proxmox-mcp-filter) | HTTPS gateway, systemd credentials and nftables |
 | [pve-mcp](pve-mcp) · [enroll-ct.sh](enroll-ct.sh) · [ct-ops-broker](ct-ops-broker) | Gateway CLI, target installer and privileged maintenance |
 | [env.example](env.example) · [targets.example.json](targets.example.json) | Gateway configuration and per-VMID policy |
