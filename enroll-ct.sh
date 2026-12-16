@@ -138,6 +138,14 @@ else
 fi
 passwd -l ai-ops >/dev/null 2>&1 || true
 usermod -G "" ai-ops
+if [[ "$DENY_LOGS" -eq 0 ]]; then
+  # Read access to this container's journal only, no write access and no files in /var/log (that would be adm)
+  if usermod -aG systemd-journal ai-ops 2>/dev/null; then
+    msg_ok "ai-ops darf das System-Journal dieses Containers lesen"
+  else
+    msg_warn "Gruppe systemd-journal fehlt: ai-ops sieht das System-Journal nicht"
+  fi
+fi
 loginctl disable-linger ai-ops >/dev/null 2>&1 || true
 
 for deny_file in /etc/cron.deny /etc/at.deny; do

@@ -25,8 +25,8 @@ You decide per container what the AI may do:
 | Level | In the wizard | What the AI can do | Example |
 |---|---|---|---|
 | Not connected | | See status, metrics and backups only | Is `media` covered by a backup? |
-| `unprivileged` | Diagnose | Also run commands as a normal user, without root | Why is the disk in `web` full? |
-| `ops` | Wartung | Also restart services, install updates and manage Docker Compose | Restart the stack in `app` |
+| `unprivileged` | Diagnose | Also run commands as a normal user, without root, and read the system log | Why is the disk in `web` full? |
+| `ops` | Wartung | Also restart services, install and repair updates, find large folders, free disk space and manage Docker Compose | Restart the stack in `app` |
 
 `pve-mcp status` shows who has access to what. The overview also appears whenever you open a root shell on the gateway:
 
@@ -239,7 +239,7 @@ The container must be an unprivileged Debian or Ubuntu LXC with `openssh-server`
 
 <img src="assets/wizard.svg" width="760" alt="The pve-mcp add wizard asks for the access level and suggests folders to lock">
 
-Mounted storage, home directories and folders with readable secrets are preselected. Folders marked `□ offen` keep their normal Linux permissions. To change or unlock something later, run the wizard again for the same container.
+Mounted storage, home directories and folders with readable secrets are preselected. Folders marked `□ offen` keep their normal Linux permissions. The wizard also asks whether the AI may read the logs of this container. Choose `Nein` if they contain credentials or private data. To change or unlock something later, run the wizard again for the same container.
 
 <details>
 <summary>What happens in the background</summary>
@@ -278,7 +278,7 @@ pve-mcp add 121 --ops --compose app=/opt/app --protect /opt/secret --yes
 
 - A folder that overlaps a managed Compose project cannot be locked as a whole. Its `.env`, `*.key` and `*.pem` files are locked individually, up to two levels deep.
 - Bind mounts owned by a host user cannot be locked from inside the container. The wizard warns you. Use host permissions instead.
-- `--ip 198.51.100.10` helps if discovery fails, `--deny-logs` disables Compose logs for the AI.
+- `--ip 198.51.100.10` helps if discovery fails, `--deny-logs` locks the system journal and Compose logs for the AI. `--yes` keeps an existing lock, only the wizard lifts it.
 - Privileged LXCs, the gateway itself and entries marked `none` are rejected.
 - If the final check fails, the entry is already saved. Fix the connection and repeat `pve-mcp check 110`.
 - If the gateway has several IP addresses, set `MCP_IP` to the one the container sees.
@@ -301,6 +301,8 @@ On the gateway, verify and pin the reported key as `<target-ip> ssh-ed25519 <key
 
 </details>
 
+After a gateway update, run `pve-mcp add` once more for each connected container. Only then does it get the new broker and the log access you choose.
+
 ### All commands
 
 | Command | What it does |
@@ -320,7 +322,7 @@ After `remove`, existing ACL entries can remain in the container. `remove --keep
 
 ## Tools
 
-All **24 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
+All **28 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
 
 ### Cluster monitoring · 15
 
@@ -340,7 +342,7 @@ All **24 tools** require an authenticated MCP connection and carry standard MCP 
 | `get_network_status()` | Interfaces and bridges | `PVEAuditor` |
 | `get_guest_details(vmid)` | Filtered configuration including numbered devices, mounts, disks and interfaces, metrics and snapshots | `PVEAuditor` |
 | `get_failed_task_log(node, upid, max_lines=100)` | Bounded, redacted tail log for a stopped task with `exitstatus != OK` (marked untrusted) | `PVEAuditor` |
-| `get_guest_metrics(vmid, timeframe="day")` | Server-aggregated RRD trends (`min`/`avg`/`max`/`last`) for `hour`, `day` or `week` | `PVEAuditor` |
+| `get_guest_metrics(vmid, timeframe="day")` | Server-aggregated RRD trends (`min`/`avg`/`max`/`last`) for `hour`, `day`, `week` or `month`. For LXCs also disk growth per day and days until full | `PVEAuditor` |
 
 <details>
 <summary>Investigating a reboot without host changes</summary>
@@ -369,21 +371,25 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 
 | Signature | Result | Access |
 |---|---|---|
-| `list_enrolled_containers()` | Policy, protected paths, projects, last check and last audit event | Gateway records only |
+| `list_enrolled_containers()` | Policy, protected paths, projects, last check, last audit event and `frozen` | Gateway records only |
 
 ### Unprivileged CT shell · 1
 
 | Signature | Result | Access |
 |---|---|---|
-| `run_in_container(vmid, command)` | Exit code, `request_id` and bounded output as `ai-ops`. Maximum 2,000 command characters. Blocked during `FREEZE`. | `unprivileged` or `ops` |
+| `run_in_container(vmid, command)` | Exit code, `request_id` and bounded output as `ai-ops`. Reads the system journal with `journalctl` unless `deny_logs` is set. Maximum 2,000 command characters, long output keeps the end. Blocked during `FREEZE`. | `unprivileged` or `ops` |
 
-### Safe maintenance broker · 4
+### Safe maintenance broker · 8
 
 | Signature | Action | Access |
 |---|---|---|
-| `restart_service(vmid, service)` | Restart a systemd service subject to protected-unit and alias checks | `ops` |
+| `restart_service(vmid, service)` | Restart a systemd service subject to protected-unit and alias checks. Looks again after 5 seconds: `healthy=false` reports a failure or crash loop with the last log lines | `ops` |
 | `update_container(vmid, dry_run=False)` | Noninteractive `apt-get update` & `upgrade` with pre/post `systemctl --failed` diff (`dry_run=True` runs read-only `apt-get -s upgrade`) | `ops` |
-| `compose_action(vmid, project, action, service="", dry_run=False)` | Run `ps`, `logs`, `pull`, `up` or `restart` with pre/post service & container diff (`dry_run=True` previews images & running services without leaking `.env`) | `ops` |
+| `compose_action(vmid, project, action, service="", dry_run=False, since="", lines=80)` | Run `ps`, `logs`, `pull`, `up` or `restart` with pre/post service & container diff (`dry_run=True` previews images & running services without leaking `.env`). `since` (`30m`, `24h`) and `lines` (up to 500) apply to `logs` | `ops` |
+| `docker_status(vmid)` | All Docker containers, also outside registered projects: state, exit code, OOM kill, restarts, health. Never environment variables | `ops` |
+| `disk_usage(vmid, path="/")` | Largest folders and files below `path` seen as root (names and sizes only), free space, inodes, journal and Docker usage. Skips locked folders | `ops` |
+| `cleanup(vmid, target, dry_run=True)` | Free space in `apt` (package cache), `journal` (archived logs older than 14 days) or `docker` (untagged images and build cache, never volumes). Only previews unless `dry_run=False` | `ops` |
+| `repair_packages(vmid)` | Finish an interrupted package update (`dpkg --configure -a`, `apt-get -f install`), never removes packages | `ops` |
 | `check_container_policy(vmid)` | Check account groups, ACLs, parent directories and Compose permissions | `ops` |
 
 ### MCP prompts & resources · 3 + 2
@@ -396,9 +402,11 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 > [!WARNING]
 > **The gateway LXC is the primary trust boundary.** It holds credentials shared across enrolled targets. Keep it minimal, restrict TCP 8443 to trusted clients and never enroll the gateway itself. Anyone with the bearer and network access can exercise the configured tiers.
 
-**Shell access is writable.** `ai-ops` has no sudo or Docker group membership by default. It can write to its home and `/tmp`, read world-readable configuration and reach services available from the container. Use read-only mounts (`ro=1`) for archives.
+**Shell access is writable.** `ai-ops` has no sudo or Docker group membership. It can write to its home and `/tmp`, read world-readable configuration and reach services available from the container. Use read-only mounts (`ro=1`) for archives.
 
 **Folder locks are enforced by Linux.** Enrollment rejects symlinks, paths owned by `ai-ops` and parent directories writable by that account. It applies `setfacl -m u:ai-ops:---` to each protected path and tests read denial. Protect alternate paths to the same data separately.
+
+**Log access is a choice per container.** Unless `deny_logs` is set, `ai-ops` is in the group `systemd-journal` and can read the journal of its own container, but not the one of the host. Logs can contain credentials and personal data that the redaction does not recognize, and they are sent to your AI provider. `deny_logs` covers the journal, Compose logs and the log lines of `restart_service`.
 
 **Commands have limits.** The forced command `ai-ops-exec` attempts `ulimit -u 64` after the UID switch, applies a 60-second timeout with a 5-second kill grace period and attempts stray-process cleanup. The gateway also bounds capture and serializes work per VMID.
 
@@ -413,7 +421,7 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 
 ### Optional pre-change snapshots
 
-Fresh enrollments default to `snapshot_before_change: false`. Enable it per VMID for package updates and Compose `pull` or `up`. A failed snapshot or a locked container (`lock` set) stops the operation fail-closed.
+Fresh enrollments default to `snapshot_before_change: false`. Enable it per VMID for package updates, package repair and Compose `pull` or `up`. A failed snapshot or a locked container (`lock` set) stops the operation fail-closed.
 
 1. Scope a separate token to `/vms/<vmid>` with `VM.Snapshot` and `VM.Audit` (see `pve-mcp token-help`). Never grant `VM.Snapshot.Rollback`. Set `PVE_SNAP_TOKEN_ID` if the ID differs from `ai-snap@pve!snap`.
 2. Store the secret in `/etc/proxmox-mcp/snap_token`. Add `LoadCredential=snap_token:/etc/proxmox-mcp/snap_token` under `[Service]` in a systemd drop-in, reload systemd and restart the gateway service.
@@ -428,8 +436,8 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 
 | Approach | How it reaches the workload | Trust placed in the gateway |
 |---|---|---|
-| API only · [ProxmoxMCP-Plus](https://github.com/RekklesNA/ProxmoxMCP-Plus), Docker `proxmox-mcp` variants, [Proximo](https://github.com/john-broadway/proximo) | Cluster monitoring and lifecycle control via API | Token privileges determine scope. API-only monitoring provides no in-container maintenance shell. |
-| Host SSH · [husniadil/proxmox-mcp-server](https://github.com/husniadil/proxmox-mcp-server), [lidless-labs/proxmox-mcp](https://github.com/lidless-labs/proxmox-mcp) | SSH to the hypervisor, then `pct exec` | A root SSH credential extends the impact of compromise to the host. |
+| API only · Docker `proxmox-mcp` variants, [Proximo](https://github.com/john-broadway/proximo) | Cluster monitoring and lifecycle control via API | Token privileges determine scope. API-only monitoring provides no in-container maintenance shell. |
+| Host SSH · [ProxmoxMCP-Plus](https://github.com/im-xiangda-li/ProxmoxMCP-Plus) (commands are optional), [husniadil/proxmox-mcp-server](https://github.com/husniadil/proxmox-mcp-server), [lidless-labs/proxmox-mcp](https://github.com/lidless-labs/proxmox-mcp) | SSH to the hypervisor, then `pct exec` | An SSH credential with root or `pct exec` rights extends the impact of compromise to the host or all its containers. |
 | **proxmox-pi-agent** | Read-only monitoring API plus direct SSH to each enrolled LXC | Gateway holds target keys. Linux ACLs restrict shell access and an optional broker handles privileged work. |
 
 ## Self-tests
@@ -437,18 +445,18 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 Run from the checkout on Linux or WSL. The standalone CLI check also works without a live cluster.
 
 ```bash
-python3 tests/selfcheck.py          # 12 broker, 14 CLI, 14 server and 3 installer checks
+python3 tests/selfcheck.py          # 16 broker, 15 CLI, 15 server and 3 installer checks
 pve-mcp --selftest                  # Installed CLI only (14 checks)
-python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (24 tools, 3 prompts, 2 resources)
+python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (28 tools, 3 prompts, 2 resources)
 ```
 
 | Suite | Coverage |
 |---|---|
-| **Broker · 12** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff` |
-| **CLI · 14** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup and wizard suggestions |
-| **Server · 14** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial |
+| **Broker · 16** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff`, log tail and redaction, crash loop detection, `disk-usage` path policy, cleanup preview and `deny_logs` |
+| **CLI · 15** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup, wizard suggestions and log consent |
+| **Server · 15** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial, disk growth trend |
 | **Installer · 3** | `install.sh` copies existing files and writes every required setting, firewall rule for listed clients, all clients and invalid input, temporary key handling |
-| **Live** | Missing bearer rejection, MCP initialization, exact 24-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
+| **Live** | Missing bearer rejection, MCP initialization, exact 28-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
 
 Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses loopback port 8443, expects at least one visible guest and assumes VMID `999999` is unenrolled.
 
