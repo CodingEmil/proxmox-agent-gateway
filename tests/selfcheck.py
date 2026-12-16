@@ -699,7 +699,7 @@ def run_installer_test():
     print("[PASS] 28. Installer ships existing files and writes every setting of env.example")
 
     if sys.platform != "linux":
-        print("[SKIP] 29. Client filter test needs Linux")
+        print("[SKIP] 29-30. Client filter and host enrollment tests need Linux")
         return
     with tempfile.TemporaryDirectory() as tmp:
         nft = Path(tmp) / "nft"
@@ -715,6 +715,43 @@ def run_installer_test():
         assert allowed.returncode == 0 and "chain input" in allowed.stdout and "drop" not in allowed.stdout
         assert rules("127.0.0.1,*").returncode != 0 and rules("alle").returncode != 0
     print("[PASS] 29. Client filter: listed, loopback only, all and invalid")
+
+    # The temporary root key must disappear from the target whatever happens, and only well-formed keys get in
+    good_key = "ssh-ed25519 " + "A" * 68 + " pve-mcp-enroll"
+    fp = "SHA256:" + "b" * 43
+    stub = """pct() {
+  echo "$*" | tr '\\n' ' ' >> "$LOG"; echo >> "$LOG"
+  case "$*" in
+    *ssh-keygen\\ -q*) printf '%s\\n' "$KEY" ;;
+    "exec 121 -- sh"*) echo "256 $FP root@app (ED25519)" ;;
+    *"pve-mcp add"*) return "$RC" ;;
+  esac
+}
+CTID=199
+if link 121 192.0.2.1; then echo linked; fi
+drop_key
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        script, log = Path(tmp) / "t.sh", Path(tmp) / "log"
+        script.write_text(src.replace('\nmain "$@"\n', "\n" + stub), encoding="utf-8")
+
+        def run_link(key, rc=0, target_fp=fp):
+            log.write_text("")
+            out = subprocess.run(["bash", str(script)], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                 env={"PATH": "/usr/bin:/bin", "LOG": str(log), "KEY": key, "RC": str(rc), "FP": target_fp})
+            assert out.returncode == 0, out.stderr
+            return "linked" in out.stdout, log.read_text()
+
+        for bad in ("", good_key + '" x', "ssh-rsa AAAA pve-mcp-enroll", f"{good_key}\n{good_key}"):
+            linked, calls = run_link(bad)
+            assert not linked and "exec 121" not in calls, (bad, calls)
+        for args, want in (((good_key,), True), ((good_key, 1), False), ((good_key, 0, "broken"), False)):
+            linked, calls = run_link(*args)
+            assert linked is want and 'from="192.0.2.1",no-pty' in calls, calls
+            assert calls.count("exec 121 -- sed -i /pve-mcp-enroll/d") == 1, calls
+            assert "exec 199 -- rm -rf /run/pve-mcp/enroll-121" in calls, calls
+            assert (f"pve-mcp add 121 --host-fingerprint {fp}" in calls) is (len(args) < 3), calls
+    print("[PASS] 30. Host enrollment rejects malformed keys and always removes the temporary key")
 
 
 def run_live_mcp_tests():

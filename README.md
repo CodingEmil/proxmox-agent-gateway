@@ -71,7 +71,10 @@ The script asks for container number, storage, network and the computers that ma
 - creates a small unprivileged Debian 13 container (1 core, 512 MB RAM, 4 GB disk)
 - installs the gateway in it with new keys and a TLS certificate
 - creates the user `ai-agent@pve` with a token that can only read (`PVEAuditor`)
-- checks everything with `pve-mcp doctor` and offers to connect the first container
+- checks everything with `pve-mcp doctor`
+- lets you tick the containers the AI may enter and connects them one after another, without pasting keys
+
+The list shows running, unprivileged Debian and Ubuntu containers on this host. The script places the temporary key through `pct exec` and installs `openssh-server` if it is missing. For containers on other cluster nodes, use `pve-mcp add` on the gateway.
 
 On the host it leaves only the container, its Debian template and the API user. If a step fails, it removes the token and offers to delete the unfinished container.
 
@@ -429,7 +432,7 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 Run from the checkout on Linux or WSL. The standalone CLI check also works without a live cluster.
 
 ```bash
-python3 tests/selfcheck.py          # 12 broker, 14 CLI, 14 server and 2 installer checks
+python3 tests/selfcheck.py          # 12 broker, 14 CLI, 14 server and 3 installer checks
 pve-mcp --selftest                  # Installed CLI only (14 checks)
 python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (24 tools, 3 prompts, 2 resources)
 ```
@@ -439,7 +442,7 @@ python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (24 t
 | **Broker · 12** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff` |
 | **CLI · 14** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup and wizard suggestions |
 | **Server · 14** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial |
-| **Installer · 2** | `install.sh` copies existing files and writes every required setting, firewall rule for listed clients, all clients and invalid input |
+| **Installer · 3** | `install.sh` copies existing files and writes every required setting, firewall rule for listed clients, all clients and invalid input, temporary key handling |
 | **Live** | Missing bearer rejection, MCP initialization, exact 24-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
 
 Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses loopback port 8443, expects at least one visible guest and assumes VMID `999999` is unenrolled.

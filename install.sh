@@ -105,8 +105,76 @@ rm ca.key   # clients trust this CA, so nobody may sign further certificates wit
 chmod 0644 mcp-ca.crt server.crt
 '
 
+# Runs as root inside a container to connect, $1 = authorized_keys entry without expiry, $2 = expiry epoch
+TARGET_SH='
+set -e
+if [ ! -x /usr/sbin/sshd ]; then
+  log=$(apt-get update -q 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -q openssh-server 2>&1) \
+    || { echo "$log" >&2; exit 1; }
+fi
+systemctl enable --now ssh >/dev/null 2>&1 || true
+umask 077
+mkdir -p /root/.ssh
+printf "\n%s\n" "expiry-time=\"$(date -d "@$2" +%Y%m%d%H%M)\",$1" >> /root/.ssh/authorized_keys
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+'
+
+# Running, unprivileged Debian and Ubuntu containers of this host as whiptail checklist rows
+linkable() {
+  local id name cfg
+  pct list | awk 'NR > 1 && $2 == "running" {print $1, $NF}' | while read -r id name; do
+    [[ "$id" != "$CTID" ]] || continue
+    cfg="$(pct config "$id" </dev/null)" || continue
+    grep -q '^unprivileged: 1' <<<"$cfg" && grep -qE '^ostype: (debian|ubuntu)' <<<"$cfg" || continue
+    printf '%s %s OFF ' "$id" "$name"
+  done
+}
+
+LINK=""
+drop_key() {
+  [[ -n "$LINK" ]] || return 0
+  pct exec "$LINK" -- sed -i '/pve-mcp-enroll/d' /root/.ssh/authorized_keys </dev/null >/dev/null 2>&1 || true
+  ct rm -rf "/run/pve-mcp/enroll-$LINK" </dev/null >/dev/null 2>&1 || true
+  LINK=""
+}
+
+# link VMID GATEWAY_IP: installs a 15-minute key through the host, then runs the wizard of the gateway.
+# Called in a condition, where set -e is off, so every step checks itself.
+link() {
+  local dir="/run/pve-mcp/enroll-$1" pub out fp
+  pub="$(ct sh -c 'umask 077; rm -rf "$1"; mkdir -p "$1" && ssh-keygen -q -t ed25519 -N "" -C pve-mcp-enroll -f "$1/enroll_key" \
+    && cat "$1/enroll_key.pub"' sh "$dir" </dev/null)" || return 1
+  [[ "$pub" =~ ^ssh-ed25519\ [A-Za-z0-9+/]{68}\ pve-mcp-enroll$ ]] || return 1
+  LINK="$1"
+  printf ' %s→%s Schlüssel in Container %s eintragen ...\n' "$BL" "$CL" "$1"
+  out="$(pct exec "$1" -- sh -c "$TARGET_SH" sh \
+    "from=\"$2\",no-pty,no-agent-forwarding,no-port-forwarding,no-X11-forwarding $pub" "$(($(date +%s) + 900))" </dev/null)" || return 1
+  fp="$(grep -oE 'SHA256:[A-Za-z0-9+/]{43}' <<<"$out" | head -n1)" || return 1
+  ct pve-mcp add "$1" --host-fingerprint "$fp"
+}
+
+# link_all GATEWAY_IP: pick containers, then connect them one after another
+link_all() {
+  local rows picked id good="" bad=""
+  rows="$(linkable)"
+  [[ -n "$rows" ]] || { msg_warn "Kein passender laufender Container auf diesem Host gefunden."; return 0; }
+  # shellcheck disable=SC2086  # three words per row
+  picked="$(whiptail --title "Container verbinden" --separate-output --checklist \
+    "Welche Container soll die KI betreten dürfen?\nLeertaste wählt aus, Enter bestätigt. Die Rechte legst du danach einzeln fest.\n\nFehlt ein SSH-Server, wird er installiert. Nur laufende, unprivilegierte Debian- und Ubuntu-Container." \
+    24 76 12 $rows 3>&1 1>&2 2>&3)" || return 0
+  for id in $picked; do
+    printf '\n%s── Container %s %s%s\n' "$BL$BD" "$id" "${RULE:0:40}" "$CL"
+    if link "$id" "$1"; then good+=" $id"; else bad+=" $id"; msg_warn "Container $id wurde nicht verbunden."; fi
+    drop_key
+  done
+  printf '\n'
+  [[ -z "$good" ]] || msg_ok "Verbunden:$good"
+  [[ -z "$bad" ]] || msg_warn "Nicht verbunden:$bad. Später erneut versuchen: pct exec $CTID -- pve-mcp add"
+}
+
 CTID="" TOKEN="" CREATED=0 DONE=0
 cleanup() {
+  drop_key
   [[ "$DONE" -eq 0 ]] || return 0
   [[ -z "$TOKEN" ]] || pveum user token remove "$API_USER" "$TOKEN" >/dev/null 2>&1 || true
   [[ "$CREATED" -eq 1 ]] || return 0
@@ -233,6 +301,8 @@ EOF
   printf '\n'
   ct pve-mcp doctor </dev/null || die "Der Container $CTID steht, aber die Prüfung oben meldet Fehler. Nach der Korrektur: pct exec $CTID -- pve-mcp doctor"
 
+  if yes "Jetzt Container verbinden? Du kannst mehrere auswählen."; then link_all "$ip"; fi
+
   cat <<EOF
 
  ${GN}✓${CL} ${BD}Fertig.${CL} Das Gateway läuft auf ${BL}https://$ip:$PORT/mcp${CL}
@@ -242,11 +312,10 @@ EOF
    pct exec $CTID -- cat /etc/proxmox-mcp/mcp-ca.crt      Zertifikat für den Client
    pct exec $CTID -- cat /etc/proxmox-mcp/bearer          Passwort für den Client, geheim halten
 
-   ${BD}Weitere Container verbinden${CL}
+   ${BD}Später weitere Container verbinden${CL}
    pct exec $CTID -- pve-mcp add
 
 EOF
-  if yes "Jetzt den ersten Container verbinden?"; then ct pve-mcp add; fi
 }
 
 main "$@"
