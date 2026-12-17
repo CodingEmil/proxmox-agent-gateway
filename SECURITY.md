@@ -8,7 +8,7 @@ Only the current `master` branch gets security fixes. There are no release branc
 
 **Please do not open a public issue or pull request for a vulnerability.**
 
-Report it privately through GitHub: [Report a vulnerability](https://github.com/CodingEmil/proxmox-pi-agent/security/advisories/new). If the link does not work, open an issue that only asks for a private contact, without any details.
+Report it privately through GitHub: [Report a vulnerability](https://github.com/CodingEmil/proxmox-agent-gateway/security/advisories/new). If the link does not work, open an issue that only asks for a private contact, without any details.
 
 Helpful details:
 

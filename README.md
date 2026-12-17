@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/hero-banner.jpg" width="100%" alt="proxmox-pi-agent: host-free Proxmox MCP gateway and container shell">
+  <img src="assets/hero-banner.jpg" width="100%" alt="proxmox-agent-gateway: host-free Proxmox MCP gateway and container shell">
 </p>
 <p align="center">
   <img src="https://img.shields.io/badge/Proxmox-VE-E57000?logo=proxmox&logoColor=white" alt="Proxmox VE">
@@ -16,7 +16,7 @@
   <a href="#comparison">Comparison</a>
 </p>
 
-# proxmox-pi-agent
+# proxmox-agent-gateway
 
 **Let your AI look after Proxmox without giving it the keys to the host.** A small LXC acts as a gateway. Through it, your AI client can monitor the whole cluster, but it only gets a shell in the containers you choose. No software is installed on the Proxmox host, and the gateway has no SSH access to it.
 
@@ -25,7 +25,7 @@ You decide per container what the AI may do:
 | Level | In the wizard | What the AI can do | Example |
 |---|---|---|---|
 | Not connected | | See status, metrics and backups only | Is `media` covered by a backup? |
-| `unprivileged` | Diagnose | Also run commands as a normal user, without root, and read the system log | Why is the disk in `web` full? |
+| `unprivileged` | Diagnose | Also run commands as a normal user, without root, and read the system log if you allow it | Why is the disk in `web` full? |
 | `ops` | Wartung | Also restart services, install and repair updates, find large folders, free disk space and manage Docker Compose | Restart the stack in `app` |
 
 `pve-mcp status` shows who has access to what. The overview also appears whenever you open a root shell on the gateway:
@@ -63,7 +63,7 @@ The command line tool speaks German. The MCP tools and this documentation are in
 Paste this into the **Proxmox host shell** as root:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-pi-agent/master/install.sh)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-agent-gateway/master/install.sh)"
 ```
 
 The script asks for container number, storage, network and the computers that may connect, then does the rest:
@@ -126,8 +126,8 @@ All remaining steps run **inside the gateway LXC**.
 ```bash
 apt-get update
 apt-get install -y git python3-venv openssh-client nftables openssl
-git clone https://github.com/CodingEmil/proxmox-pi-agent.git
-cd proxmox-pi-agent
+git clone https://github.com/CodingEmil/proxmox-agent-gateway.git
+cd proxmox-agent-gateway
 
 install -d -m 0755 /etc/proxmox-mcp /opt/proxmox-mcp
 python3 -m venv /opt/proxmox-mcp
@@ -438,7 +438,7 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 |---|---|---|
 | API only · Docker `proxmox-mcp` variants, [Proximo](https://github.com/john-broadway/proximo) | Cluster monitoring and lifecycle control via API | Token privileges determine scope. API-only monitoring provides no in-container maintenance shell. |
 | Host SSH · [ProxmoxMCP-Plus](https://github.com/im-xiangda-li/ProxmoxMCP-Plus) (commands are optional), [husniadil/proxmox-mcp-server](https://github.com/husniadil/proxmox-mcp-server), [lidless-labs/proxmox-mcp](https://github.com/lidless-labs/proxmox-mcp) | SSH to the hypervisor, then `pct exec` | An SSH credential with root or `pct exec` rights extends the impact of compromise to the host or all its containers. |
-| **proxmox-pi-agent** | Read-only monitoring API plus direct SSH to each enrolled LXC | Gateway holds target keys. Linux ACLs restrict shell access and an optional broker handles privileged work. |
+| **proxmox-agent-gateway** | Read-only monitoring API plus direct SSH to each enrolled LXC | Gateway holds target keys. Linux ACLs restrict shell access and an optional broker handles privileged work. |
 
 ## Self-tests
 
@@ -479,3 +479,5 @@ Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses lo
 ## License
 
 [MIT](LICENSE)
+
+This is an independent project. It is not affiliated with or endorsed by Proxmox Server Solutions GmbH. Proxmox is a registered trademark of that company.

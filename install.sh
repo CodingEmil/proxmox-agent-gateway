@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # install.sh: Erstellt den Gateway-Container und richtet ihn komplett ein. Als root auf dem Proxmox-Host starten:
 #
-#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-pi-agent/master/install.sh)"
+#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-agent-gateway/master/install.sh)"
 #
 # Auf dem Host entstehen nur der Container, sein Debian-Template und ein lesender API-Token.
 # Aus einem Checkout gestartet (bash install.sh) werden dessen Dateien statt der von GitHub verwendet.
 set -euo pipefail
 export LC_ALL=C.UTF-8
 
-TARBALL=https://github.com/CodingEmil/proxmox-pi-agent/archive/refs/heads/master.tar.gz
+TARBALL=https://github.com/CodingEmil/proxmox-agent-gateway/archive/refs/heads/master.tar.gz
 FILES=(server.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service)
 API_USER=ai-agent@pve
 PORT=8443
@@ -247,7 +247,7 @@ main() {
   # nesting: systemd needs it for LoadCredential in an unprivileged container
   run "Container $CTID erstellen" pct create "$CTID" "$tmpl_storage:vztmpl/$template" --hostname proxmox-mcp \
     --unprivileged 1 --features nesting=1 --cores 1 --memory 512 --swap 512 --rootfs "$storage:4" \
-    --net0 "$net" --onboot 1 --timezone host --description "proxmox-pi-agent: MCP-Gateway"
+    --net0 "$net" --onboot 1 --timezone host --description "proxmox-agent-gateway: MCP-Gateway"
   CREATED=1
   run "Container starten" pct start "$CTID"
   for i in {1..30}; do

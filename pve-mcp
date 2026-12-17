@@ -1931,7 +1931,7 @@ def cmd_pbs_init(_a) -> int:
 
 def _pbs_token_help_lines() -> list[str]:
     return [
-        'proxmox-backup-manager user create ai-audit@pbs --comment "MCP read-only (proxmox-pi-agent)"',
+        'proxmox-backup-manager user create ai-audit@pbs --comment "MCP read-only (proxmox-agent-gateway)"',
         "proxmox-backup-manager user generate-token ai-audit@pbs monitoring",
         "proxmox-backup-manager acl update / Audit --auth-id ai-audit@pbs",
         "proxmox-backup-manager acl update / Audit --auth-id 'ai-audit@pbs!monitoring'",
