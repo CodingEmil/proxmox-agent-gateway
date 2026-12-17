@@ -10,6 +10,8 @@ plan-compose, docker-status, disk-usage, check), and writes one JSON response li
 """
 import datetime
 import fcntl
+import glob
+import itertools
 import json
 import os
 import re
@@ -17,7 +19,7 @@ import select
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 CONFIG_PATH = Path("/etc/ct-ops-broker/config.json")
@@ -92,12 +94,24 @@ _STRIP_RE = re.compile(
     "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb"
     "\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
+# A quoted value (also \" inside JSON strings) ends at its closing quote or at the end of the line
+_QUOTED = r"""\\["'](?:(?!\\["'])[^\n])*(?:\\["'])?|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?"""
+# No pattern may backtrack over unbounded text: logs of up to 1 MB pass through here
 REDACT_PATTERNS = [
-    (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?s)-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)"), "[REDACTED_KEY]"),
     (re.compile(r"(?i)\b(PVE|PBS)APIToken=\S+"), r"\1APIToken=[REDACTED]"),
-    (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|session)(\s*[:=]\s*)\S+"), r"\1\2[REDACTED]"),
-    (re.compile(r"(?i)([?&](?:token|key|api_key|secret|password|auth)=)[^&\s]+"), r"\1[REDACTED]"),
-    (re.compile(r"(?<![A-Za-z0-9_/.-])[0-9a-fA-F]{32,}(?![A-Za-z0-9])"), "[REDACTED_HEX]"),
+    (re.compile(r"(?i)((?:authorization|cookie)\\?[\"']\s*[:=]\s*)(?:" + _QUOTED + r"|[^\r\n]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:authorization|cookie)\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)((?:(?:password|passwd|passphrase|secret)(?:[_-][a-z0-9_-]{0,40})?|pwd|token|session(?:[_-]?id)?|"
+                r"(?:api|access|private|encryption)[_-]?key)(?:\\?[\"'])?\s*[:=]\s*)(?:" + _QUOTED + r"|\S+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(--(?:[a-z]{1,20}-){0,4}(?:password|token|secret|api-key)\s+)(?:" + _QUOTED + r"|\S+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)([?&](?:key|auth|sig|signature|code)=)[^&\s]+"), r"\1[REDACTED]"),
+    (re.compile(r"://(?:[^\s/:@]{0,200}:[^\s/]{1,500}|[^\s/:@]{20,500})@"), "://[REDACTED]@"),
+    (re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|sk-[\w-]{20,}"
+                r"|xox[abeoprs]-[\w-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})"), "[REDACTED_TOKEN]"),
+    (re.compile(r"(?<![\w-])eyJ[\w-]{10,}\.[\w-]{5,}\.[\w-]*"), "[REDACTED_JWT]"),
+    (re.compile(r"(?<![A-Za-z0-9_/.-])(?<!sha256:)[0-9a-fA-F]{32,}(?![A-Za-z0-9])"), "[REDACTED_HEX]"),
 ]
 
 _current_request_id: str | None = None
@@ -213,8 +227,13 @@ def ops_lock():
 
 def load_config() -> dict:
     if not CONFIG_PATH.is_file():
-        return {"ops_enabled": False, "deny_logs": True, "protect_paths": [], "compose": {}}
+        return {"ops_enabled": False, "deny_logs": True, "journal": False, "protect_paths": [], "compose": {}}
     return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def journal_allowed(cfg: dict) -> bool:
+    """The admin has agreed to journal access. A config without this answer means no."""
+    return cfg.get("journal") is True and not cfg.get("deny_logs", False)
 
 
 def parent_chain(path: str) -> list[str]:
@@ -222,7 +241,7 @@ def parent_chain(path: str) -> list[str]:
     cur = os.path.dirname(path)
     while True:
         parents.append(cur)
-        if cur == "/":
+        if cur == os.path.dirname(cur):  # "/", but also "//"
             break
         cur = os.path.dirname(cur)
     return parents
@@ -439,7 +458,7 @@ def handle_restart(cfg: dict, service: str) -> dict:
     audit("restart", healthy, {"service": canonical, "active": active, "restarts": restarts})
     res = {"service": canonical, "exit_code": rc, "healthy": healthy, "active_state": active,
            "sub_state": st.get("SubState"), "restarts": restarts, "stderr": sanitize_text(err, 2048)}
-    if not healthy and not cfg.get("deny_logs", False):
+    if not healthy and journal_allowed(cfg):
         _, logs, _ = run_cmd(["journalctl", "-u", canonical, "-n", "30", "--no-pager", "-o", "short-iso"], timeout=10)
         res["logs"] = sanitize_text(logs, 8192, tail=True)
     return res
@@ -618,14 +637,36 @@ def free_mib(path: str) -> int:
     return st.f_bavail * st.f_frsize // 1024 ** 2
 
 
+# Names below these are private, only the total of the home folder is shown
+PRIVATE_HOME_RE = re.compile(r"(?:/root|/home/[^/]+)/.")
+
+
+def inside_locked(path: str, protect: list) -> bool:
+    """True if path is or lies below a protected folder, also when that is bind-mounted at another place."""
+    def ids(paths):
+        for p in paths:
+            with suppress(OSError, ValueError):
+                st = os.lstat(p)
+                yield st.st_dev, st.st_ino
+    return not set(ids(protect)).isdisjoint(ids([path] + parent_chain(path)))
+
+
+def hidden_from_ai(path: str, protect: list) -> bool:
+    return (PRIVATE_HOME_RE.match(path) is not None or inside_locked(path, protect)
+            or inside_locked(os.path.dirname(path), ["/root", *glob.glob("/home/*")]))
+
+
 def handle_disk_usage(cfg: dict, path: str) -> dict:
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
-    if not isinstance(path, str) or not path.startswith("/") or os.path.normpath(path) != path or "\x00" in path:
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") \
+            or os.path.normpath(path) != path or "\x00" in path:
         raise ValueError("path must be absolute and normalized, e.g. /var/lib")
     protect = cfg.get("protect_paths", [])
     if any(path == p or path.startswith(p.rstrip("/") + "/") for p in protect):
         raise PermissionError("path is protected")
+    if hidden_from_ai(path, protect):
+        raise PermissionError("path is protected (private home or a locked folder under another name)")
     if not os.path.isdir(path):
         raise ValueError("path is not a directory")
     # Also closes the race where ai-ops swaps a folder for a symlink into a protected path
@@ -635,9 +676,10 @@ def handle_disk_usage(cfg: dict, path: str) -> dict:
     # One filesystem, entries from 1 MiB, names and sizes only
     cmd = ["nice", "du", "-x0ak", "--max-depth=3", "--threshold=1M"]
     cmd += ["--exclude=" + re.sub(r"([\\*?\[\]])", r"\\\1", p) for p in protect]
-    rc, out, err = run_cmd(cmd + ["--", path], timeout=60, max_bytes=MAX_LIST_BYTES)
+    rc, out, _ = run_cmd(cmd + ["--", path], timeout=60, max_bytes=MAX_LIST_BYTES)
     rows = [row.split("\t", 1) for row in out.split("\0") if "\t" in row]
     rows = sorted(((int(kib), name) for kib, name in rows if kib.isdigit()), reverse=True)
+    visible = itertools.islice((r for r in rows if not hidden_from_ai(r[1], protect)), MAX_DIFF_ITEMS)
     st = os.statvfs(path)
     _, journal, _ = run_cmd(["journalctl", "--disk-usage"], timeout=10)
     rc_d, docker, _ = run_cmd(["docker", "system", "df"], timeout=20)
@@ -650,13 +692,13 @@ def handle_disk_usage(cfg: dict, path: str) -> dict:
             "free_mib": free_mib(path),
             "inodes_used_pct": round(100 * (1 - st.f_ffree / st.f_files), 1) if st.f_files else None,
         },
-        "largest": [{"mib": kib // 1024, "path": sanitize_line(name, 300)} for kib, name in rows[:MAX_DIFF_ITEMS]],
+        "largest": [{"mib": kib // 1024, "path": sanitize_line(name, 300)} for kib, name in visible],
         "skipped_protected": [p for p in protect if path == "/" or p.startswith(path + "/")],
         "journal": sanitize_line(journal),
         "docker": sanitize_text(docker, 2048) if rc_d == 0 else None,
         "complete": complete,
         "exit_code": rc,
-        "stderr": sanitize_text(err, 1024),
+        # no stderr: du runs as root and names files in locked folders there
     }
 
 
@@ -665,6 +707,8 @@ def handle_cleanup(cfg: dict, target: str, dry_run: bool) -> dict:
         raise PermissionError("ops not enabled in this container")
     if not isinstance(target, str) or target not in CLEANUP:
         raise ValueError(f"Unknown cleanup target (use {', '.join(CLEANUP)})")
+    if target == "journal" and not dry_run and not journal_allowed(cfg):
+        raise PermissionError("journal cleanup needs journal access, an admin has to run it in this container")
     folder, preview, commands = CLEANUP[target]
     with ops_lock():
         before = free_mib(folder)
@@ -689,7 +733,7 @@ def handle_check(cfg: dict) -> dict:
     failures = []
     rc_g, out_g, _ = run_cmd(["id", "-Gn", AI_USER], timeout=5)
     groups = out_g.split()
-    if not cfg.get("deny_logs", False) and "systemd-journal" in groups:
+    if journal_allowed(cfg) and "systemd-journal" in groups:
         groups.remove("systemd-journal")
     if rc_g != 0 or len(groups) > 1:
         failures.append(f"{AI_USER} missing or has extra groups: {out_g.strip()}")

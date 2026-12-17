@@ -11,11 +11,13 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import re
 import ssl
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -57,6 +59,8 @@ def load_server_subset(names: set[str], **overrides) -> dict:
     from typing import Any
 
     tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+    if "REDACT_PATTERNS" in names:
+        names = names | {"_QUOTED"}
     selected = []
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in names:
@@ -93,11 +97,12 @@ def run_offline_tests():
     ops_cfg = {
         "ops_enabled": True,
         "deny_logs": False,
+        "journal": True,
         "protect_paths": ["/opt/protected-demo"],
         "compose": {"app": "/opt/app"},
     }
     disabled_cfg = {"ops_enabled": False, "deny_logs": True, "protect_paths": [], "compose": {}}
-    deny_logs_cfg = {"ops_enabled": True, "deny_logs": True, "protect_paths": [], "compose": {"vw": "/opt/vw"}}
+    deny_logs_cfg = {"ops_enabled": True, "deny_logs": True, "journal": True, "protect_paths": [], "compose": {"vw": "/opt/vw"}}
 
     # 1. Fail-closed when ops_enabled=False
     for req in (
@@ -231,6 +236,29 @@ def run_offline_tests():
     red2 = br.sanitize_text("PVEAPIToken=ai@pve!m=abc123 pass\u200bword=myPass99 \u202e\U000e0041hex=0123456789abcdef0123456789abcdef01234567 Ümlaut")
     assert all(s not in red2 for s in ("abc123", "myPass99", "0123456789abcdef0123456789abcdef", "\u200b", "\u202e", "\U000e0041")), red2
     assert "Ümlaut" in red2, red2
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.hunter2sig"
+    for leak in (
+        "DB_PASSWORD=hunter2", "dbPassword: hunter2", "POSTGRES_PASSWORD: hunter2", '{"password": "hunter2", "user": "x"}',
+        "{'token': 'hunter2'}", r'{"msg": "{\"password\":\"a hunter2\"}"}', 'password = "a hunter2"', 'password="a hunter2',
+        "Authorization: Basic hunter2", '{"Authorization": "Basic hunter2"}', "Authorization: Bearer a, hunter2",
+        "Set-Cookie: a=1; session_id=hunter2", 'Cookie: "first"; sid=hunter2', '{"Cookie": "a=1; sid=hunter2"}', "postgres://app:hunter2@db/app", "redis://:p@hunter2@db:6379",
+        "https://hunter2hunter2hunter2@github.com/x", "client_secret=hunter2", "aws_secret_access_key = hunter2",
+        "SECRET_KEY_BASE=hunter2", "GET /cb?access_token=hunter2&x=1", "GET /cb?code=hunter2", "mysqldump --password hunter2 db",
+        "token ghp_hunter2" + "a" * 30, "glpat-hunter2" + "a" * 20, "sk-hunter2" + "a" * 20, jwt, "x " + jwt,
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nhunter2\n-----END OPENSSH PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----\nhunter2",
+    ):
+        assert "hunter2" not in br.sanitize_text(leak), (leak, br.sanitize_text(leak))
+    for plain in (
+        "pam_unix(cron:session): session opened for user root", "max_tokens=4096", "tokenizer: cl100k",
+        "password authentication failed for user app", "Image nginx@sha256:" + "ab" * 32, "git clone ssh://git@host/repo",
+        "http://registry:5000/app@sha256:" + "ab" * 32, "GET /monkey?page=2 HTTP/1.1 200", "task-sk-1 done", "keyboard: de",
+    ):
+        assert br.sanitize_text(plain) == plain, (plain, br.sanitize_text(plain))
+    for evil in ("a", "eyJ", "--a", "--token", "password", "password ", 'password="', "password=\\'x ", "://", "://a:",
+                 "-----BEGIN PRIVATE KEY", "authorization\n", "secret_", "secret-a", "sk-"):
+        start = time.monotonic()
+        br.sanitize_text(evil * (1_000_000 // len(evil)), 2_000_000)
+        assert time.monotonic() - start < 5, f"slow redaction: {evil!r}"
     assert _extract_func_source(ROOT / "server.py", "sanitize_text") == _extract_func_source(ROOT / "ct-ops-broker", "sanitize_text")
     print("[PASS] 8. Secret redaction, stealth-Unicode strip & server.py sanitize_text parity")
 
@@ -332,15 +360,15 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
         ("ActiveState=active\nSubState=running\nResult=success\nNRestarts=3", False),
         ("ActiveState=failed\nSubState=failed\nResult=exit-code\nNRestarts=0", False), ("", False),
     ):
-        for cfg in (ops_cfg, deny_logs_cfg):
+        for cfg in (ops_cfg, deny_logs_cfg, {**ops_cfg, "journal": None}):
             with mock.patch.object(br, "run_cmd", side_effect=fake_systemctl(state)), mock.patch.object(br.time, "sleep"):
                 res = br.handle_request({"verb": "restart", "service": "demo"}, cfg)
             assert res["healthy"] is healthy, (state, res)
             assert ("logs" in res) is (not healthy and cfg is ops_cfg) and "abc" not in str(res), res
-    print("[PASS] 12b. Restart detects crash loops, logs only without deny_logs")
+    print("[PASS] 12b. Restart detects crash loops, logs only with journal consent and without deny_logs")
 
     # 12c. disk-usage: locked folders stay out, no path tricks. docker-status: broken containers first
-    for bad in ("relative", "/opt/../etc", "/opt/", "-x", "", None, "/a\x00b"):
+    for bad in ("relative", "//root", "//", "/opt/../etc", "/opt/", "-x", "", None, "/a\x00b"):
         assert rejected({"verb": "disk-usage", "path": bad}, ops_cfg, ValueError), bad
     for locked in ("/opt/protected-demo", "/opt/protected-demo/sub"):
         assert rejected({"verb": "disk-usage", "path": locked}, ops_cfg, PermissionError), locked
@@ -353,6 +381,25 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
         assert res["largest"] == [{"mib": 8, "path": "/opt/b c"}, {"mib": 2, "path": "/opt/a"}] and res["complete"], res
         assert "--exclude=/opt/a\\*\\[1\\]" in run.call_args_list[0].args[0], run.call_args_list[0]
         assert res["docker"] is None and res["skipped_protected"] == ["/opt/a*[1]"], res
+    # A locked folder stays hidden under a second name (symlink here, bind mount in real life). Private homes: total only
+    with tempfile.TemporaryDirectory() as td, \
+         mock.patch.object(br.os, "lstat", side_effect=os.stat), \
+         mock.patch.object(br.glob, "glob", return_value=[td + "/home"]), \
+         mock.patch.object(br, "check_dir_safe_for_ai_ops", return_value=(True, "ok")):
+        os.makedirs(td + "/secret/sub")
+        os.symlink(td + "/secret", td + "/alias")
+        os.symlink(td + "/home", td + "/backup")
+        os.makedirs(td + "/home/sub")
+        cfg = {**ops_cfg, "protect_paths": [td + "/secret"]}
+        assert rejected({"verb": "disk-usage", "path": td + "/alias/sub"}, cfg, PermissionError)
+        names = [td + "/backup", td + "/backup/sub", td + "/alias", td + "/alias/sub", td + "/open", "/root", "/root/db.sql", "/home/bob", "/home/bob/x"]
+        du = (0, "".join(f"2048\t{n}\0" for n in names), "du: /secret/name")
+        with mock.patch.object(br, "run_cmd", side_effect=[du, (0, "journal", ""), (127, "", "")]):
+            res = br.handle_request({"verb": "disk-usage", "path": td}, cfg)
+        assert {r["path"] for r in res["largest"]} == {td + "/backup", td + "/open", "/root", "/home/bob"}, res
+        assert "/secret/name" not in json.dumps(res), res
+    for private in ("/root/backup", "/home/bob/x"):
+        assert rejected({"verb": "disk-usage", "path": private}, ops_cfg, PermissionError), private
     assert "Env" not in br.DOCKER_FORMAT and "Cmd" not in br.DOCKER_FORMAT
     row = ["/ok", "img", "running", 0, False, "", 0, "t", "t", "always", 0, "app", None]
     out = "\n".join(map(json.dumps, (row, ["/bad", "img", "exited", 137, True, "", 4, "t", "t", "no", 0, "", None])))
@@ -373,12 +420,14 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
         assert [c.args[0] for c in run.call_args_list] == br.CLEANUP["docker"][2] and res["freed_mib"] is not None
     assert rejected({"verb": "cleanup", "target": "volumes", "dry_run": False}, ops_cfg, ValueError)
     assert not any(w in str(br.CLEANUP) for w in ("volume", "-a'", "--all", "system', 'prune"))
+    for cfg in (deny_logs_cfg, {**ops_cfg, "journal": False}):
+        assert rejected({"verb": "cleanup", "target": "journal", "dry_run": False}, cfg, PermissionError)
     assert "--no-remove" in br.REPAIR_SH
-    for groups, cfg, good in (("ai-ops", deny_logs_cfg, True), ("ai-ops systemd-journal", {}, True),
+    for groups, cfg, good in (("ai-ops", deny_logs_cfg, True), ("ai-ops systemd-journal", {"journal": True}, True), ("ai-ops systemd-journal", {}, False),
                               ("ai-ops systemd-journal", deny_logs_cfg, False), ("ai-ops adm", {}, False)):
         with mock.patch.object(br, "run_cmd", return_value=(0, groups, "")):
             assert br.handle_check({**cfg, "compose": {}})["ok"] is good, (groups, cfg)
-    print("[PASS] 12d. Cleanup previews by default, never volumes. Policy check accepts the journal group only without deny_logs")
+    print("[PASS] 12d. Cleanup previews by default, never volumes. Policy check accepts the journal group only with consent")
 
 
 def run_pve_mcp_selftest():
@@ -403,18 +452,18 @@ def run_log_consent_test():
     def session(*_a):
         yield None, "key"
 
-    def denied(flag, old, picked=None):
-        """Run `pve-mcp add` up to the enrollment script. picked: menu answer, None = --yes."""
+    def flags(flag, old, picked=None, journal=None):
+        """Log flags passed on: run `pve-mcp add` up to the enrollment script. picked: menu answer, None = --yes."""
         args = argparse.Namespace(vmid=110, ip=None, compose=[], protect=[], ops=False, yes=picked is None,
                                   deny_logs=flag, host_fingerprint=None)
-        enroll = mock.Mock(side_effect=Reached)
+        enroll, menu = mock.Mock(side_effect=Reached), mock.Mock(return_value=picked)
         with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
             (Path(td) / "ai_ops_key.pub").write_text("pub")
             for name, value in (("CONFIG_DIR", Path(td)), ("mcp_ip", lambda: "192.0.2.1"), ("tcp22", lambda _ip: "ok"),
-                                ("load_targets", lambda: {"containers": {"110": {"deny_logs": old}}}),
+                                ("load_targets", lambda: {"containers": {"110": {"deny_logs": old, "journal": journal}} if old is not None else {}}),
                                 ("inspect_ct", lambda *_a: ("192.0.2.2", "web", {})), ("root_session", session),
                                 ("choose_access", lambda *_a: (False, {}, [])), ("ask", lambda *_a, **_k: True),
-                                ("menu", mock.Mock(return_value=picked)), ("run_enroll_script", enroll)):
+                                ("menu", menu), ("run_enroll_script", enroll)):
                 stack.enter_context(mock.patch.object(cli, name, value))
             stack.enter_context(mock.patch.object(sys, "stdin", mock.Mock(isatty=lambda: True)))
             out = stack.enter_context(mock.patch.object(sys, "stdout", io.StringIO()))
@@ -422,12 +471,18 @@ def run_log_consent_test():
             try:
                 cli.cmd_add(args)
             except Reached:
-                return "--deny-logs" in enroll.call_args.args[1]
+                return [a for a in enroll.call_args.args[1] if a in ("--deny-logs", "--allow-journal")], menu.call_args
         raise AssertionError("enrollment script not reached")
 
-    assert denied(True, False) and denied(False, True) and not denied(False, False)  # --yes keeps an old lock
-    assert denied(False, False, 1) and not denied(False, True, 0) and denied(True, False, 0)
-    print("[PASS] 13a. pve-mcp add asks for log access and --yes never lifts a log lock")
+    deny, allow = ["--deny-logs"], ["--allow-journal"]
+    # --yes keeps a lock and a recorded consent, but never opens the journal of an old or a new container
+    for args, want in (((True, False), deny), ((False, True), deny), ((False, False), []), ((False, None), []),
+                       ((False, False, None, True), allow), ((True, False, None, True), deny), ((False, True, None, True), deny),
+                       ((False, False, 1), deny), ((False, True, 0), allow), ((True, False, 0), deny)):
+        assert flags(*args)[0] == want, (args, flags(*args))
+    # Preselected answer: "Nein" without consent, "Ja" for a new container or after consent
+    assert [flags(False, *a)[1].kwargs["start"] for a in ((False, 0), (None, 0), (False, 0, True), (True, 0))] == [1, 0, 0, 1]
+    print("[PASS] 13a. pve-mcp add asks for log access, --yes never opens the journal or lifts a log lock")
 
 
 def run_upid_regex_test():
@@ -708,7 +763,8 @@ def run_pbs_offline_tests():
     assert "12345678-1234" not in red_pbs and "PBSAPIToken=[REDACTED]" in red_pbs, red_pbs
     red_hdr = ns["sanitize_text"]("Authorization: PBSAPIToken=ai-audit@pbs!monitoring:12345678-1234-1234-1234-123456789abc ok")
     assert "12345678-1234" not in red_hdr and "monitoring" not in red_hdr, red_hdr
-    assert _extract_assign_ast(ROOT / "server.py", "REDACT_PATTERNS") == _extract_assign_ast(ROOT / "ct-ops-broker", "REDACT_PATTERNS")
+    for name in ("_QUOTED", "REDACT_PATTERNS"):
+        assert _extract_assign_ast(ROOT / "server.py", name) == _extract_assign_ast(ROOT / "ct-ops-broker", name), name
     print("[PASS] 24. PBSAPIToken redaction & REDACT_PATTERNS AST parity (server.py == ct-ops-broker)")
 
 

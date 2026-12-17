@@ -15,6 +15,7 @@ AI_PUBKEY=""
 BROKER_PUBKEY=""
 ENABLE_OPS=0
 DENY_LOGS=0
+ALLOW_JOURNAL=0
 UNINSTALL=0
 REMOVE_ENROLL_KEY=0
 PROTECT_PATHS=()
@@ -47,11 +48,14 @@ while [[ $# -gt 0 ]]; do
     --compose) COMPOSE_ENTRIES+=("$2"); shift 2 ;;
     --ops) ENABLE_OPS=1; shift ;;
     --deny-logs) DENY_LOGS=1; shift ;;
+    --allow-journal) ALLOW_JOURNAL=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --remove-enroll-key) REMOVE_ENROLL_KEY=1; shift ;;
     *) die "Unbekanntes Argument: $1" ;;
   esac
 done
+
+[[ "$DENY_LOGS" -eq 1 ]] && ALLOW_JOURNAL=0
 
 if [[ $EUID -ne 0 ]]; then
   die "enroll-ct.sh muss als root im Ziel-LXC laufen."
@@ -66,12 +70,23 @@ remove_enroll_key() {
 # EXIT trap: the bootstrap key is removed even if enrollment fails halfway.
 [[ "$REMOVE_ENROLL_KEY" -eq 1 ]] && trap remove_enroll_key EXIT
 
+# Repeat: a process can fork while pkill walks the list. pgrep exit 1 means none left, anything else is an error.
+kill_user() {
+  local rc=0
+  for _ in {1..20}; do
+    pkill -KILL -u "$1" 2>/dev/null || break
+    sleep 0.1
+  done
+  pgrep -u "$1" >/dev/null 2>&1 || rc=$?
+  [[ "$rc" -eq 1 ]] || die "Laufende Prozesse von $1 lassen sich nicht beenden"
+}
 remove_user() {
   if id "$1" >/dev/null 2>&1; then
     [[ "$(id -u "$1")" == "0" ]] && die "$1 hat UID 0 – Löschen verweigert!"
-    pkill -KILL -u "$1" 2>/dev/null || true
-    userdel -r "$1" 2>/dev/null || userdel "$1"
-    rm -rf "/home/$1"
+    kill_user "$1"
+    # Not userdel -r: it fails on the root-owned home, but only after it has deleted the user
+    userdel "$1"
+    rm -rf "/home/${1:?}" "/var/mail/${1:?}"
     msg_ok "Benutzer $1 entfernt"
   fi
 }
@@ -138,7 +153,7 @@ else
 fi
 passwd -l ai-ops >/dev/null 2>&1 || true
 usermod -G "" ai-ops
-if [[ "$DENY_LOGS" -eq 0 ]]; then
+if [[ "$ALLOW_JOURNAL" -eq 1 ]]; then
   # Read access to this container's journal only, no write access and no files in /var/log (that would be adm)
   if usermod -aG systemd-journal ai-ops 2>/dev/null; then
     msg_ok "ai-ops darf das System-Journal dieses Containers lesen"
@@ -146,6 +161,8 @@ if [[ "$DENY_LOGS" -eq 0 ]]; then
     msg_warn "Gruppe systemd-journal fehlt: ai-ops sieht das System-Journal nicht"
   fi
 fi
+# Running processes keep their old groups (and an open journal) until they end.
+kill_user ai-ops
 loginctl disable-linger ai-ops >/dev/null 2>&1 || true
 
 for deny_file in /etc/cron.deny /etc/at.deny; do
@@ -180,25 +197,26 @@ fi
 ulimit -u 64 2>/dev/null || true
 timeout -k 5 60 /bin/bash -c "$SSH_ORIGINAL_COMMAND"
 rc=$?
-status_of() { awk -v k="$2:" '$1 == k { print $2 }' "/proc/$1/status" 2>/dev/null; }
-# A process that a root-owned sshd started (the SSH session of ai-ops). Only root can name a root
-# process, so a process of ai-ops cannot pass this check by renaming itself to sshd.
-sshd_child() {
-  local pp; pp="$(status_of "$1" PPid)"
-  [ -n "$pp" ] && [ "$(status_of "$pp" Uid)" = 0 ] || return 1
-  case "$(cat "/proc/$pp/comm" 2>/dev/null)" in sshd|sshd-session) return 0 ;; esac
+# Reads name, parent and UID of a process. No subshells: the nproc limit above also applies here.
+proc_info() {
+  local key val _; name="" ppid="" uid=""
+  while read -r key val _; do
+    case "$key" in Name:) name="$val" ;; PPid:) ppid="$val" ;; Uid:) uid="$val" ;; esac
+  done 2>/dev/null < "/proc/$1/status"
+}
+# True if the process hangs below a root-owned sshd, so it belongs to an open SSH connection (also another one).
+# Anything that outlives its connection or leaves it (double fork) hangs below PID 1. Only root can name
+# a root process, so a process of ai-ops cannot pass this check by renaming itself to sshd.
+in_connection() {
+  proc_info "$1"
+  while [ "${ppid:-0}" -gt 1 ]; do
+    proc_info "$ppid"
+    [ "$uid" = 0 ] && case "$name" in sshd|sshd-session) return 0 ;; esac
+  done
   return 1
 }
 for p in $(pgrep -u ai-ops 2>/dev/null); do
-  [ "$p" = "$$" ] || [ "$p" = "$PPID" ] && continue
-  # Spare SSH sessions and the forced-command processes up to two levels below them (other connections).
-  # Anything that left its session (setsid, double fork) hangs below PID 1 and is killed.
-  pp="$(status_of "$p" PPid)"
-  sshd_child "$p" && continue
-  [ -n "$pp" ] && sshd_child "$pp" && continue
-  gp="$(status_of "${pp:-0}" PPid)"
-  [ -n "$gp" ] && sshd_child "$gp" && continue
-  kill -KILL "$p" 2>/dev/null || true
+  in_connection "$p" || kill -KILL "$p" 2>/dev/null || true
 done
 exit $rc
 EOF
@@ -288,13 +306,14 @@ EOF
 
   # Secret-sweep compose dirs + write /etc/ct-ops-broker/config.json
   install -d -m 0755 -o root -g root /etc/ct-ops-broker
-  python3 - "$ENABLE_OPS" "$DENY_LOGS" "$(printf '%s\n' "${PROTECT_PATHS[@]}")" "$(printf '%s\n' "${COMPOSE_ENTRIES[@]}")" <<'PY'
+  python3 - "$ENABLE_OPS" "$DENY_LOGS" "$ALLOW_JOURNAL" "$(printf '%s\n' "${PROTECT_PATHS[@]}")" "$(printf '%s\n' "${COMPOSE_ENTRIES[@]}")" <<'PY'
 import json, os, subprocess, sys
 ops_enabled = sys.argv[1] == "1"
 deny_logs = sys.argv[2] == "1"
-protect = [p for p in sys.argv[3].split("\n") if p]
+journal = sys.argv[3] == "1"
+protect = [p for p in sys.argv[4].split("\n") if p]
 compose = {}
-for item in sys.argv[4].split("\n"):
+for item in sys.argv[5].split("\n"):
     if "=" in item:
         k, v = item.split("=", 1)
         compose[k] = v
@@ -307,7 +326,7 @@ for item in sys.argv[4].split("\n"):
         for sf in out.splitlines():
             if sf.strip():
                 subprocess.run(["setfacl", "-m", "u:ai-ops:---", sf.strip()], check=False)
-cfg = {"ops_enabled": ops_enabled, "deny_logs": deny_logs, "protect_paths": protect, "compose": compose}
+cfg = {"ops_enabled": ops_enabled, "deny_logs": deny_logs, "journal": journal, "protect_paths": protect, "compose": compose}
 with open("/etc/ct-ops-broker/config.json", "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, indent=2)
 os.chmod("/etc/ct-ops-broker/config.json", 0o644)

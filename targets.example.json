@@ -6,6 +6,7 @@
       "host": "198.51.100.10",
       "access": "unprivileged",
       "deny_logs": false,
+      "journal": false,
       "snapshot_before_change": false,
       "compose": {}
     },
@@ -14,6 +15,7 @@
       "host": "198.51.100.20",
       "access": "ops",
       "deny_logs": false,
+      "journal": false,
       "snapshot_before_change": true,
       "compose": {
         "app": "/opt/app"

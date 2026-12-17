@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Runs enroll-ct.sh and ct-ops-broker in real, throwaway Debian containers (systemd-nspawn), reached over real SSH.
+
+    sudo python3 tests/container_test.py            # Debian 12 and 13 in parallel
+    sudo python3 tests/container_test.py trixie     # one release
+    sudo python3 tests/container_test.py --keep     # leave the containers running for debugging
+
+Needs: apt install systemd-container debootstrap debian-archive-keyring
+The base images are built once in /var/cache/proxmox-mcp-test (delete a folder there to rebuild it). Each run
+works on an overlay of them, so nothing a test does survives. Docker and the Proxmox API are not covered.
+"""
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CACHE = Path("/var/cache/proxmox-mcp-test")
+SUITES = {"bookworm": 12, "trixie": 13}
+PACKAGES = "systemd,systemd-sysv,dbus,libpam-systemd,openssh-server,sudo,python3,acl,procps,iproute2"
+
+
+def sh(*args, check=True, timeout=60, stdin=None) -> subprocess.CompletedProcess:
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, input=stdin if stdin is not None else "")
+    if check and p.returncode != 0:
+        raise AssertionError(f"{shlex.join(args)[:300]}\nrc={p.returncode}\n{p.stdout[-1500:]}\n{p.stderr[-1500:]}")
+    return p
+
+
+def wait_for(probe, what: str, timeout: float = 30):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if result := probe():
+            return result
+        time.sleep(0.2)
+    raise AssertionError(f"Timeout: {what}")
+
+
+class Container:
+    def __init__(self, suite: str):
+        self.suite, self.name = suite, f"mcpt-{SUITES[suite]}"  # short: interface names end at 15 characters
+        self.tmp = Path(tempfile.mkdtemp(prefix=self.name + "-", dir="/var/tmp"))
+        self.fs = self.tmp / "fs"
+        self.host_ip, self.ip = f"10.213.{SUITES[suite]}.1", f"10.213.{SUITES[suite]}.2"
+        self.leader = ""
+        self.proc = None
+        self.log = None
+
+    def start(self) -> None:
+        base = CACHE / self.suite
+        if not base.is_dir():
+            part = CACHE / f"{self.suite}.part"
+            if part.exists():
+                shutil.rmtree(part)  # an interrupted build
+            CACHE.mkdir(parents=True, exist_ok=True)
+            print(f"[{self.suite}] building the base image, only needed once ...", flush=True)
+            sh("debootstrap", "--variant=minbase", "--keyring=/usr/share/keyrings/debian-archive-keyring.gpg",
+               f"--include={PACKAGES}", self.suite, str(part), "http://deb.debian.org/debian", timeout=1500)
+            part.rename(base)
+        for d in ("up", "work", "fs"):
+            (self.tmp / d).mkdir()
+        sh("mount", "-t", "overlay", self.name, "-o",
+           f"lowerdir={base},upperdir={self.tmp}/up,workdir={self.tmp}/work", str(self.fs))
+        (self.fs / "var/log/journal").mkdir(exist_ok=True)
+        (self.fs / "opt/enroll").mkdir(parents=True)
+        for f in ("enroll-ct.sh", "ct-ops-broker"):
+            shutil.copy(ROOT / f, self.fs / "opt/enroll" / f)
+        self.log = (self.tmp / "boot.log").open("w")
+        self.proc = subprocess.Popen(
+            ["systemd-nspawn", "-q", "-D", str(self.fs), "-M", self.name, "-b", "--network-veth", "--private-users=no",
+             "--register=no", "--console=pipe", "--link-journal=no"],
+            stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT)
+        self.leader = wait_for(self._find_leader, "container init")
+        wait_for(lambda: self.root("systemctl is-system-running", check=False).stdout.strip() in ("running", "degraded"),
+                 "container boot", 60)
+        veth = f"ve-{self.name}"
+        sh("ip", "addr", "add", f"{self.host_ip}/30", "dev", veth)
+        sh("ip", "link", "set", veth, "up")
+        self.root(f"ip addr add {self.ip}/30 dev host0; ip link set host0 up; ip route add default via {self.host_ip}")
+
+        for key in ("ai", "broker"):
+            sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.tmp / key))
+
+    def _find_leader(self) -> str:
+        if self.proc.poll() is not None:
+            raise AssertionError("systemd-nspawn ended: " + (self.tmp / "boot.log").read_text()[-1500:])
+        return sh("pgrep", "-P", str(self.proc.pid), check=False).stdout.strip().split("\n")[0]
+
+    def root(self, script: str, check=True, timeout=60) -> subprocess.CompletedProcess:
+        """Run as root inside the container."""
+        return sh("nsenter", "-t", self.leader, "-a", "env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root",
+                  "bash", "-c", script, check=check, timeout=timeout)
+
+    def enroll(self, *args: str, check=True) -> subprocess.CompletedProcess:
+        keys = ["--mcp-ip", self.host_ip, "--pubkey", (self.tmp / "ai.pub").read_text().strip()]
+        if "--ops" in args:
+            keys += ["--broker-pubkey", (self.tmp / "broker.pub").read_text().strip()]
+        p = self.root(shlex.join(["bash", "/opt/enroll/enroll-ct.sh", *keys, *args]), check=check)
+        if p.returncode == 0:
+            res = json.loads(p.stdout.split("ENROLL_JSON:", 1)[1])
+            assert res["ip"] == self.ip, res
+            (self.tmp / "known").write_text(f"{self.ip} {res['host_key']}\n")
+        return p
+
+    def ssh(self, key: str, user: str, *cmd: str, stdin=None, timeout=90) -> subprocess.CompletedProcess:
+        # Same options as ssh_base_args() in server.py
+        return sh("ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+                  "-o", f"UserKnownHostsFile={self.tmp}/known", "-o", "ConnectTimeout=5", "-i", str(self.tmp / key),
+                  "--", f"{user}@{self.ip}", *cmd, check=False, stdin=stdin, timeout=timeout)
+
+    def ai(self, cmd: str) -> subprocess.CompletedProcess:
+        return self.ssh("ai", "ai-ops", cmd)
+
+    def broker(self, **req) -> dict:
+        p = self.ssh("broker", "ai-broker", stdin=json.dumps(req) + "\n")
+        assert p.returncode == 0, (req, p.stdout, p.stderr)
+        return json.loads(p.stdout)
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+        if self.log:
+            self.log.close()
+        if os.path.ismount(self.fs):
+            sh("umount", str(self.fs))
+        shutil.rmtree(self.tmp)
+
+
+# ---- Checks: run in this order, each one builds on the container state of the one before ----
+
+def check_unprivileged(c: Container) -> None:
+    c.root("mkdir -p /srv/private /srv/open && echo geheim > /srv/private/f && logger -t app MARKER-JOURNAL && journalctl --sync")
+    c.enroll("--protect", "/srv/private")
+    p = c.ai("id -un; id -Gn")
+    assert p.stdout.split() == ["ai-ops", "ai-ops"], p
+    assert c.ai("cat /srv/private/f").returncode != 0
+    assert c.ai("sudo -n id").returncode != 0
+    assert "MARKER" not in c.ai("journalctl --no-pager 2>&1").stdout, "journal readable without consent"
+    assert c.ssh("ai", "ai-ops").returncode == 1, "interactive shell must be refused"
+    assert c.ssh("broker", "ai-broker", stdin="{}\n").returncode == 255, "no broker without --ops"
+
+
+def check_home_locked(c: Container) -> None:
+    for cmd in ("touch ~/x", "mv ~/.ssh ~/.old", "echo x >> ~/.ssh/authorized_keys", "ln -sf /tmp ~/.ssh/y"):
+        assert c.ai(cmd).returncode != 0, cmd
+    # State left by an older version: ai-ops owns a .ssh that points into a root folder
+    c.root("rm -rf /home/ai-ops/.ssh; mkdir -p /root/victim; echo keep > /root/victim/authorized_keys; "
+           "ln -s /root/victim /home/ai-ops/.ssh; chown -h ai-ops /home/ai-ops /home/ai-ops/.ssh")
+    c.enroll("--protect", "/srv/private")
+    assert c.root("cat /root/victim/authorized_keys").stdout == "keep\n", "wrote through a symlink"
+    assert c.root("stat -c %U /home/ai-ops /home/ai-ops/.ssh").stdout.split() == ["root", "root"]
+    assert c.ai("true").returncode == 0
+
+
+def check_process_cleanup(c: Container) -> None:
+    # A second connection must survive the cleanup of the first one, a detached process must not
+    with ThreadPoolExecutor(1) as pool:
+        other = pool.submit(c.ai, "sleep 4; echo survived")
+        wait_for(lambda: c.root("pgrep -u ai-ops -x sleep", check=False).returncode == 0, "second session")
+        c.ai("setsid bash -c 'exec -a sshd sleep 301' >/dev/null 2>&1 </dev/null & "
+             "cp /bin/sleep /tmp/sshd; (setsid /tmp/sshd 302 >/dev/null 2>&1 </dev/null &); sleep 0.3")
+        left = c.root("pgrep -u ai-ops -af '30[12]$'", check=False).stdout
+        assert not left, f"detached processes survive: {left}"
+        p = other.result()
+        assert p.stdout == "survived\n", ("other session was killed", p)
+
+
+def check_ops(c: Container) -> None:
+    c.enroll("--protect", "/srv/private", "--ops", "--allow-journal")
+    assert c.ai("id -Gn").stdout.split() == ["ai-ops", "systemd-journal"]
+    assert "MARKER-JOURNAL" in c.ai("journalctl -t app --no-pager").stdout
+    res = c.broker(verb="check")
+    assert res.get("ok") is True, res
+    assert c.ssh("broker", "ai-broker", "id", stdin="{}\n").stdout.startswith("{"), "forced command ignored"
+    assert "error" in c.broker(verb="shell")
+
+
+def check_restart(c: Container) -> None:
+    unit = "[Service]\nExecStart=/bin/bash -c '{}'\nRestart=always\nRestartSec=1\n"
+    (c.fs / "etc/systemd/system/crash.service").write_text(unit.format("echo DB_PASSWORD=hunter2 boom; exit 3"))
+    (c.fs / "etc/systemd/system/good.service").write_text(unit.format("sleep 1000"))
+    c.root("systemctl daemon-reload && systemctl start good")
+    good, crash = c.broker(verb="restart", service="good"), c.broker(verb="restart", service="crash")
+    assert good["healthy"] is True and "logs" not in good, good
+    assert crash["healthy"] is False and "boom" in crash["logs"] and "hunter2" not in crash["logs"], crash
+    for unit in ("ssh", "sshd", "systemd-poweroff", "systemd-reboot", "systemd-journald", "dbus", "user@0", "poweroff.target",
+                 "systemd-halt", "systemd-kexec", "systemd-soft-reboot", "console-getty", "rescue", "emergency"):
+        res = c.broker(verb="restart", service=unit)
+        assert "error" in res, (unit, res)
+    assert c.root("systemctl is-system-running", check=False).stdout.strip() in ("running", "degraded")
+
+
+def check_disk_usage(c: Container) -> None:
+    c.root("mkdir -p /srv/private/sub /srv/alias /srv/open /root/x /home/bob/y; useradd -M bob; "
+           "for d in /srv/private/sub /srv/open /root/x /home/bob/y; do head -c 3M /dev/zero > $d/name.bin; done; "
+           "mount --bind /srv/private /srv/alias")
+    for path in ("/", "/srv", "/home"):
+        res = c.broker(verb="disk-usage", path=path)
+        names = {r["path"] for r in res["largest"]}
+        assert res["complete"] and names, res
+        bad = [n for n in names if n.startswith(("/srv/private", "/srv/alias/", "/root/", "/home/bob/"))]
+        assert not bad, bad
+    assert "/srv/open/name.bin" in {r["path"] for r in c.broker(verb="disk-usage", path="/srv")["largest"]}
+    for path in ("//root", "//", "/root/x", "/srv/private", "/srv/alias", "/srv/alias/sub", "/home/bob/y", "/srv/../root"):
+        assert "error" in c.broker(verb="disk-usage", path=path), path
+    c.root("umount /srv/alias")
+
+
+def check_cleanup(c: Container) -> None:
+    c.root("head -c 5M /dev/urandom > /var/cache/apt/archives/x_1_all.deb")
+    assert c.broker(verb="cleanup", target="apt")["dry_run"] is True
+    assert c.broker(verb="cleanup", target="apt", dry_run="false")["dry_run"] is True
+    assert (c.fs / "var/cache/apt/archives/x_1_all.deb").exists(), "preview deleted something"
+    res = c.broker(verb="cleanup", target="apt", dry_run=False)
+    assert res["exit_code"] == 0 and not (c.fs / "var/cache/apt/archives/x_1_all.deb").exists(), res
+    assert c.broker(verb="cleanup", target="journal", dry_run=False)["exit_code"] == 0
+    assert "MARKER-JOURNAL" in c.root("journalctl -t app --no-pager").stdout, "recent log lines deleted"
+    assert "error" in c.broker(verb="cleanup", target="/srv", dry_run=False)
+
+
+def check_repair(c: Container) -> None:
+    # A package that was unpacked but never configured, as after a power loss
+    c.root("mkdir -p /tmp/p/DEBIAN && printf 'Package: mcp-demo\\nVersion: 1\\nArchitecture: all\\nMaintainer: t <t@example.com>\\n"
+           "Description: demo\\n' > /tmp/p/DEBIAN/control && dpkg-deb -b /tmp/p /tmp/p.deb && dpkg --unpack /tmp/p.deb")
+    assert c.root("dpkg --audit").stdout, "test setup: nothing to repair"
+    res = c.broker(verb="repair")
+    assert res["exit_code"] == 0 and not c.root("dpkg --audit").stdout, res
+    assert "install ok installed" in c.root("dpkg -s mcp-demo").stdout
+
+
+def check_deny_logs_again(c: Container) -> None:
+    """Re-enrolling with --deny-logs takes the journal away, also from a process that is already running."""
+    c.root("runuser -u ai-ops -- setsid journalctl -f >/dev/null 2>&1 </dev/null & sleep 0.5")
+    assert c.root("pgrep -u ai-ops journalctl", check=False).returncode == 0, "test setup: no process"
+    c.enroll("--protect", "/srv/private", "--ops", "--allow-journal", "--deny-logs")
+    assert c.root("pgrep -u ai-ops", check=False).returncode == 1, "old process keeps the journal group"
+    assert c.ai("id -Gn").stdout.split() == ["ai-ops"]
+    assert "MARKER" not in c.ai("journalctl --no-pager 2>&1").stdout
+    crash = c.broker(verb="restart", service="crash")
+    assert crash["healthy"] is False and "logs" not in crash, crash
+    assert "error" in c.broker(verb="cleanup", target="journal", dry_run=False)
+    assert c.broker(verb="check").get("ok") is True
+    c.root("usermod -aG systemd-journal ai-ops")
+    assert c.broker(verb="check").get("ok") is False, "check misses a forbidden group"
+
+
+def check_downgrade_and_uninstall(c: Container) -> None:
+    c.enroll("--unprotect", "/srv/private")
+    assert c.ai("cat /srv/private/f").stdout == "geheim\n", "lock not lifted"
+    assert c.ssh("broker", "ai-broker", stdin="{}\n").returncode == 255, "broker survives the downgrade"
+    c.root("mkdir -p /root/.ssh && printf 'ssh-ed25519 AAAA admin\\nssh-ed25519 BBBB pve-mcp-enroll\\n' > /root/.ssh/authorized_keys")
+    c.root("bash /opt/enroll/enroll-ct.sh --uninstall --remove-enroll-key")
+    assert c.root("cat /root/.ssh/authorized_keys").stdout == "ssh-ed25519 AAAA admin\n"
+    assert c.ai("true").returncode == 255
+    left = c.root("ls -d /home/ai-* /etc/ct-ops-broker /etc/sudoers.d/ai-broker /usr/local/sbin/* /etc/security/limits.d/ai-ops.conf "
+                  "2>/dev/null; getent passwd ai-ops ai-broker", check=False).stdout
+    assert not left, left
+
+
+CHECKS = [check_unprivileged, check_home_locked, check_process_cleanup, check_ops, check_restart, check_disk_usage,
+          check_cleanup, check_repair, check_deny_logs_again, check_downgrade_and_uninstall]
+
+
+def run_suite(suite: str, keep: bool) -> bool:
+    c = Container(suite)
+    ok = True
+    try:
+        c.start()
+        for check in CHECKS:
+            start = time.monotonic()
+            try:
+                check(c)
+                print(f"[PASS] {suite}: {check.__name__[6:]} ({time.monotonic() - start:.1f}s)", flush=True)
+            except Exception as exc:  # go on: one run should show every problem
+                ok = False
+                print(f"[FAIL] {suite}: {check.__name__[6:]}: {type(exc).__name__}: {exc}", flush=True)
+    except Exception as exc:
+        ok = False
+        print(f"[FAIL] {suite}: start: {exc}", flush=True)
+    finally:
+        if keep:
+            print(f"[{suite}] still running, shell: nsenter -t {c.leader} -a bash   files: {c.tmp}\n"
+                  f"[{suite}] stop: kill {c.proc.pid if c.proc else '-'}; umount {c.fs}; rm -r {c.tmp}")
+        else:
+            c.stop()
+    return ok
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    keep = "--keep" in args
+    suites = [a for a in args if a != "--keep"] or list(SUITES)
+    if unknown := set(suites) - set(SUITES):
+        sys.exit(f"Unknown release: {', '.join(unknown)} (use {', '.join(SUITES)})")
+    if os.geteuid() != 0:
+        sys.exit("Run as root: sudo python3 tests/container_test.py")
+    if missing := [t for t in ("systemd-nspawn", "debootstrap", "ssh", "ssh-keygen", "nsenter") if not shutil.which(t)]:
+        sys.exit(f"Missing: {', '.join(missing)} (apt install systemd-container debootstrap debian-archive-keyring openssh-client)")
+    with ThreadPoolExecutor(len(suites)) as pool:
+        return 0 if all(list(pool.map(lambda s: run_suite(s, keep), suites))) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

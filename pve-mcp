@@ -1039,8 +1039,14 @@ def cmd_add(a) -> int:
         step(3, 5, "Zugriff festlegen")
         ops, compose, protect = choose_access(a, remote, config, old, interactive)
         deny_logs = a.deny_logs or bool(old.get("deny_logs"))  # --yes must never lift an existing lock
+        # Journal access needs an answer in the wizard: before it existed, deny_logs=False only meant Compose logs
+        journal = old.get("journal") is True and not deny_logs
         if interactive and not a.deny_logs:
-            deny_logs = menu("Darf die KI die Logs dieses Containers lesen?", LOG_CHOICES, start=int(deny_logs)) == 1
+            deny_logs = menu("Darf die KI die Logs dieses Containers lesen?", LOG_CHOICES,
+                             start=int(deny_logs or bool(old) and not journal)) == 1
+            journal = not deny_logs
+        elif not deny_logs and not journal:
+            warn(f"System-Journal bleibt für die KI gesperrt. Freigeben im Assistenten: pve-mcp add {vmid}")
         if interactive:
             print("\n" + box([
                 paint(f"CT {vmid} ({name})", "bold"),
@@ -1067,6 +1073,8 @@ def cmd_add(a) -> int:
                 args += ["--compose", f"{n}={d}"]
         if deny_logs:
             args.append("--deny-logs")
+        elif journal:
+            args.append("--allow-journal")
         step(4, 5, "Container einrichten")
         res = parse_enroll_json(run_enroll_script(remote, args, ops))
     if res["host_key"] != scanned:
@@ -1079,6 +1087,7 @@ def cmd_add(a) -> int:
         "host": ip,
         "access": "ops" if ops else "unprivileged",
         "deny_logs": bool(deny_logs),
+        "journal": journal,
         "snapshot_before_change": bool(old.get("snapshot_before_change", False)),
         "compose": dict(compose) if ops else {},
         "protect_paths": list(protect),
@@ -1481,7 +1490,7 @@ def cmd_doctor(a) -> int:
             parts = line.split()
             if len(parts) >= 3 and parts[1] == "ssh-ed25519":
                 kh_ips.add(parts[0])
-    target_errs = []
+    target_errs, no_journal_answer = [], []
     need_snap_token = False
     try:
         targets = load_targets()
@@ -1503,12 +1512,17 @@ def cmd_doctor(a) -> int:
                 target_errs.append(f"CT {vmid}: keine IPv4 '{host}'")
             if acc != "none" and host not in kh_ips:
                 target_errs.append(f"CT {vmid}: {host} fehlt in ct_known_hosts")
+            if acc != "none" and "journal" not in entry:
+                no_journal_answer.append(printable(str(vmid)))
             if entry.get("snapshot_before_change"):
                 need_snap_token = True
     except (OSError, ValueError) as exc:
         target_errs.append(f"targets.json: {exc}")
     add_check("targets_and_known_hosts", "FAIL" if target_errs else "OK",
               "; ".join(target_errs) if target_errs else "targets.json & ct_known_hosts konsistent")
+    if no_journal_answer:
+        add_check("log_access", "WARN", f"CT {', '.join(no_journal_answer)}: vor der Journal-Frage eingerichtet, die KI kann noch "
+                  "Zugriff auf Logs haben. Für jeden Container erneut ausführen: pve-mcp add <vmid>")
 
     if need_snap_token and not (CONFIG_DIR / "snap_token").is_file():
         add_check("snap_token", "FAIL", "snapshot_before_change=true aktiv, aber /etc/proxmox-mcp/snap_token fehlt (plus LoadCredential Drop-in)")
@@ -2322,7 +2336,7 @@ def main(argv=None) -> int:
     s.add_argument("--protect", action="append", default=[], metavar="ORDNER", help="Ordner für die KI sperren (mehrfach möglich)")
     s.add_argument("--compose", action="append", default=[], metavar="NAME=ORDNER",
                    help="Compose-Projekt freigeben, nur mit --ops (mehrfach möglich)")
-    s.add_argument("--deny-logs", action="store_true", help="System-Journal und Compose-Logs für die KI sperren")
+    s.add_argument("--deny-logs", action="store_true", help="System-Journal und Compose-Logs für die KI sperren (Logdateien in Ordnern mit --protect sperren)")
     s.add_argument("--ip", help="IP des Containers, falls sie nicht erkannt wird")
     s.add_argument("--yes", action="store_true", help="Keine Fragen zu Rechten und Ordnern: Vorschläge sperren")
     s.add_argument("--host-fingerprint", metavar="SHA256", help=argparse.SUPPRESS)  # used by install.sh

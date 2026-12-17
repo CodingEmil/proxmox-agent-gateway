@@ -86,12 +86,24 @@ _STRIP_RE = re.compile(
     "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb"
     "\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
+# A quoted value (also \" inside JSON strings) ends at its closing quote or at the end of the line
+_QUOTED = r"""\\["'](?:(?!\\["'])[^\n])*(?:\\["'])?|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?"""
+# No pattern may backtrack over unbounded text: logs of up to 1 MB pass through here
 REDACT_PATTERNS = [
-    (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?s)-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)"), "[REDACTED_KEY]"),
     (re.compile(r"(?i)\b(PVE|PBS)APIToken=\S+"), r"\1APIToken=[REDACTED]"),
-    (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|session)(\s*[:=]\s*)\S+"), r"\1\2[REDACTED]"),
-    (re.compile(r"(?i)([?&](?:token|key|api_key|secret|password|auth)=)[^&\s]+"), r"\1[REDACTED]"),
-    (re.compile(r"(?<![A-Za-z0-9_/.-])[0-9a-fA-F]{32,}(?![A-Za-z0-9])"), "[REDACTED_HEX]"),
+    (re.compile(r"(?i)((?:authorization|cookie)\\?[\"']\s*[:=]\s*)(?:" + _QUOTED + r"|[^\r\n]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:authorization|cookie)\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)((?:(?:password|passwd|passphrase|secret)(?:[_-][a-z0-9_-]{0,40})?|pwd|token|session(?:[_-]?id)?|"
+                r"(?:api|access|private|encryption)[_-]?key)(?:\\?[\"'])?\s*[:=]\s*)(?:" + _QUOTED + r"|\S+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(--(?:[a-z]{1,20}-){0,4}(?:password|token|secret|api-key)\s+)(?:" + _QUOTED + r"|\S+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)([?&](?:key|auth|sig|signature|code)=)[^&\s]+"), r"\1[REDACTED]"),
+    (re.compile(r"://(?:[^\s/:@]{0,200}:[^\s/]{1,500}|[^\s/:@]{20,500})@"), "://[REDACTED]@"),
+    (re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|sk-[\w-]{20,}"
+                r"|xox[abeoprs]-[\w-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})"), "[REDACTED_TOKEN]"),
+    (re.compile(r"(?<![\w-])eyJ[\w-]{10,}\.[\w-]{5,}\.[\w-]*"), "[REDACTED_JWT]"),
+    (re.compile(r"(?<![A-Za-z0-9_/.-])(?<!sha256:)[0-9a-fA-F]{32,}(?![A-Za-z0-9])"), "[REDACTED_HEX]"),
 ]
 
 RO_ANN = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -1849,7 +1861,7 @@ def get_pbs_task_log(upid: str, max_lines: int = 100) -> dict[str, Any]:
 
 @mcp.tool(annotations=EXEC_ANN)
 def run_in_container(vmid: int, command: str) -> dict[str, Any]:
-    """Run a shell command inside an enrolled LXC via direct SSH as unprivileged 'ai-ops' (no sudo/docker, protected folders blocked by ACL, 60s timeout). Can read the CT's system journal unless deny_logs is set, e.g. `journalctl -u nginx --since -1h -n 200 --no-pager`. Long output keeps the end."""
+    """Run a shell command inside an enrolled LXC via direct SSH as unprivileged 'ai-ops' (no sudo/docker, protected folders blocked by ACL, 60s timeout). Can read the CT's system journal if the admin allowed it, e.g. `journalctl -u nginx --since -1h -n 200 --no-pager`. Long output keeps the end."""
     rid = secrets.token_hex(8)
     require_not_frozen("exec", vmid, request_id=rid)
     if not isinstance(command, str) or not command.strip() or len(command) > 2000 or "\x00" in command:
@@ -1878,7 +1890,7 @@ def run_in_container(vmid: int, command: str) -> dict[str, Any]:
 
 @mcp.tool(annotations=RESTART_ANN)
 def restart_service(vmid: int, service: str) -> dict[str, Any]:
-    """Restart a non-critical .service unit inside an 'ops'-enrolled LXC via ct-ops-broker (ssh/networking/targets blocked). Checks again after 5 seconds: healthy=false means it failed or keeps crashing, then logs holds the last journal lines (unless deny_logs is set)."""
+    """Restart a non-critical .service unit inside an 'ops'-enrolled LXC via ct-ops-broker (ssh/networking/targets blocked). Checks again after 5 seconds: healthy=false means it failed or keeps crashing, then logs holds the last journal lines (if the admin allowed journal access)."""
     rid = secrets.token_hex(8)
     require_not_frozen("restart", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
@@ -1960,7 +1972,7 @@ def repair_packages(vmid: int) -> dict[str, Any]:
 
 @mcp.tool(annotations=RESTART_ANN)
 def cleanup(vmid: int, target: str, dry_run: bool = True) -> dict[str, Any]:
-    """Free disk space inside an 'ops'-enrolled LXC via ct-ops-broker. target: 'apt' (package cache), 'journal' (archived logs older than 14 days) or 'docker' (untagged images and build cache, never volumes). Only previews unless dry_run=False."""
+    """Free disk space inside an 'ops'-enrolled LXC via ct-ops-broker. target: 'apt' (package cache), 'journal' (archived logs older than 14 days, deletes them for good, needs journal access) or 'docker' (untagged images and build cache, never volumes; after a Compose update this removes the previous image, so make sure the new one works first). Only previews unless dry_run=False."""
     rid = secrets.token_hex(8)
     verb = "plan-cleanup" if dry_run else "cleanup"
     require_not_frozen(verb, vmid, request_id=rid)
@@ -1974,7 +1986,7 @@ def cleanup(vmid: int, target: str, dry_run: bool = True) -> dict[str, Any]:
 
 @mcp.tool(annotations=RO_ANN)
 def disk_usage(vmid: int, path: str = "/") -> dict[str, Any]:
-    """Show the largest folders and files (up to 3 levels below path, from 1 MiB, root view, names and sizes only) inside an 'ops'-enrolled LXC via ct-ops-broker, plus free space, inodes, journal and Docker usage. Stays on one filesystem and skips protected folders; call again with a deeper path to drill down."""
+    """Show the largest folders and files (up to 3 levels below path, from 1 MiB, root view, names and sizes only) inside an 'ops'-enrolled LXC via ct-ops-broker, plus free space, inodes, journal and Docker usage. Stays on one filesystem, skips protected folders and hides names inside /root and /home/<user>; call again with a deeper path to drill down."""
     rid = secrets.token_hex(8)
     require_not_frozen("disk-usage", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
