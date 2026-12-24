@@ -243,7 +243,7 @@ uninstall() {
 
 # Wrapped in main() so that an incomplete download never runs half a script
 main() {
-  local host_ip cert sni storage tmpl_storage template bridge vlan ip gw="" net secret i web
+  local host_ip cert sni storage tmpl_storage arch template bridge vlan ip gw="" net secret i web
 
   printf '\n%s╭%s╮%s\n   %sProxmox MCP%s  •  %s\n%s╰%s╯%s\n\n' \
     "$BL" "$RULE" "$CL" "$BD" "$CL" "$(L "Gateway einrichten" "Set up the gateway")" "$BL" "$RULE" "$CL"
@@ -299,8 +299,9 @@ main() {
   trap cleanup EXIT
 
   run "$(L "Template-Liste aktualisieren" "Update the template list")" pveam update
-  template="$(pveam available --section system | awk '$2 ~ /^debian-13-standard/ {print $2}' | sort -V | tail -n1)"
-  [[ -n "$template" ]] || die "$(L "Kein Debian-13-Template gefunden." "Found no Debian 13 template.")"
+  arch="$(dpkg --print-architecture)"
+  template="$(pveam available --section system | awk -v a="_${arch}\\." '$2 ~ /^debian-13-standard/ && $2 ~ a {print $2}' | sort -V | tail -n1)"
+  [[ -n "$template" ]] || die "$(L "Kein Debian-13-Template ($arch) gefunden." "Found no Debian 13 template ($arch).")"
   run "$(L "$template laden" "Download $template")" pveam download "$tmpl_storage" "$template"
 
   net="name=eth0,bridge=$bridge,ip=$ip${gw:+,gw=$gw}${vlan:+,tag=$vlan}"
