@@ -355,6 +355,24 @@ def test_rules(b: Browser) -> None:
     assert b.post("/api/rule", vmid=105, category="app", mode="ask", password=PASSWORD) == (200, None)
     assert b.post("/api/rule", vmid=110, category="app", mode="auto", password=PASSWORD) == (400, "invalid")
 
+    def rules():
+        return next(c for c in b.call("/api/state")[1]["containers"] if c["vmid"] == 105)["rules"]
+
+    before = rules()
+    changes = {"app": "auto", "system": "never"}
+    assert b.post("/api/rule", vmid=105, before=before, modes=changes) == (403, "password_wrong")
+    assert b.post("/api/rule", vmid=105, before=before, modes={**changes, "root": "auto"}, password=PASSWORD) == (400, "invalid")
+    assert b.post("/api/rule", vmid=105, before=before, modes={"restart": "never", "unknown": "ask"}) == (400, "invalid")
+    assert rules() == before, "a rejected profile must not change any rule"
+    assert b.post("/api/rule", vmid=105, before=before, modes=changes, password=PASSWORD) == (200, None)
+    assert rules() == {**before, **changes}
+    events = b.call("/api/state")[1]["events"][:2]
+    assert {e["detail"]["category"]: e["detail"]["mode"] for e in events if e["verb"] == "rule"} == changes
+    assert b.post("/api/rule", vmid=105, before=before, modes={"app": "never"}) == (409, "rules_changed")
+    assert b.post("/api/rule", vmid=105, before=rules(), modes={"app": "ask"}) == (200, None)
+    assert b.post("/api/rule", vmid=105, before=rules(), modes={"system": "auto"}, password=PASSWORD) == (200, None)
+    assert rules() == before
+
 
 def test_snapshots(b: Browser) -> None:
     """Before larger changes: reuse a recent one, otherwise make one. No snapshot, no change."""

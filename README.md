@@ -213,7 +213,7 @@ pve-mcp doctor
 
 Open the website of the gateway and click **Connect AI**. The installer prints the address and the password.
 
-Choose your program (Claude Code, Codex, Claude Desktop, Cursor, VS Code, Pi, Mistral Vibe or any other) and your system. You get one block to paste into the terminal, or a link that opens the program. The block contains the certificate of the gateway and the password of the AI, so do not show it to anybody. You can paste it again at any time, it only replaces its own entries.
+Choose **Copy prompt** and paste it into your trusted AI agent. The prompt asks the agent to configure the MCP server and trust the gateway certificate. The preview hides the access password. The copied prompt contains it, so keep it private.
 
 Then ask your AI: *Which containers are running on my Proxmox?* Monitoring now works for the whole cluster. For work inside a container, connect it as described below.
 
@@ -231,13 +231,13 @@ Then ask your AI: *Which containers are running on my Proxmox?* Monitoring now w
 
 ## The website
 
-<img src="assets/website.png" width="100%" alt="The website of the gateway: two requests of the AI, an app update and a root command with the exact text, each with Deny and Allow">
+<img src="assets/website.png" width="100%" alt="Requests to update an app, change VM memory and run a root command, with the exact command and target IDs">
 
 Open `https://<GATEWAY_IP>:8444` on your computer or phone. The installer prints the password. The browser warns once, because the certificate comes from your own gateway. The page speaks English and German.
 
-- **Requests:** what the AI wants to do, with the exact command. You allow or deny it. An allowed action starts by itself, the AI does not have to wait for it.
-- **Containers:** what the AI may do where, and which folders are locked.
-- **Connect AI:** one block to paste for your program.
+- **Requests** shows the target name and ID, the proposed changes and the exact command for root access. Select the guest name to review its rules.
+- **All guests** lets you search by name or ID. Select a guest to see its access level, permissions and protected folders. Guests marked **Proxmox only** have no access configured inside the guest.
+- **Connect AI** walks you through the setup prompt, connection test and container enrollment. The optional host journal section explains how to grant or revoke read access on the Proxmox host.
 - **Notifications:** a message to your phone when something waits for you. It uses the free app [ntfy](https://ntfy.sh) and only says that something is waiting, never what or where. A button in the message opens the website. Set `MCP_NTFY_SERVER` in `/etc/proxmox-mcp/env` to use your own server.
 - **History:** everything the AI has done, and what you have answered.
 - **Emergency stop:** locks the AI out of all containers at once.
@@ -253,6 +253,8 @@ Open `https://<GATEWAY_IP>:8444` on your computer or phone. The installer prints
 | Change memory and CPU | always ask | never |
 
 You set this for each container. Root commands are never automatic, and each one needs your password again. In containers with `Fixed actions only` they are off.
+
+Open **Permission profile** on a guest to change several rules together. **Diagnosis only** blocks all listed actions. **Ask first** requires approval for each action. **Automatic** allows the actions that support it without asking and requests approval for the rest. Blocked root commands remain blocked. Profiles leave shell access, log access, snapshot settings and running jobs unchanged. Review the proposed changes before applying them. Granting more access requires your password.
 
 **Containers and VMs as a whole.** The last three rows also cover guests that are not connected, VMs included. The AI cannot get into those, but it can ask to start them or to give them more memory. The request shows the old and the new value. This needs a token of its own, which only the website can read. The installer offers to set it up, `pve-mcp guest-control` does it later. The gateway cannot switch itself off.
 

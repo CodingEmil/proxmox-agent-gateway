@@ -3,7 +3,7 @@
 
 const TEXT = {
   de: {
-    title: "Proxmox Gateway", requests: "Anfragen", containers: "Container", menu: "Menü", close: "Schließen", language: "English", history: "Verlauf", logout: "Abmelden",
+    title: "Proxmox Gateway", requests: "Anfragen", guests: "Gäste", containers: "Container", menu: "Menü", close: "Schließen", language: "English", history: "Verlauf", logout: "Abmelden",
     password: "Passwort", login: "Anmelden", loginIntro: "Hier entscheidest du, was die KI auf deinem Proxmox darf.",
     loginHelp: "Passwort vergessen? Im Gateway-Container: pve-mcp web-password",
     err_password_wrong: "Das Passwort stimmt nicht.", err_password_locked: "Zu viele Versuche. Bitte 15 Minuten warten.",
@@ -14,11 +14,11 @@ const TEXT = {
     stopDo: "Jetzt aussperren", stopped: "Not-Aus ist aktiv: Die KI kommt in keinen Container.", resume: "Not-Aus aufheben",
     cancel: "Abbrechen", confirm: "Bestätigen", confirmPassword: "Bitte bestätige mit deinem Passwort.",
     none: "Keine offenen Anfragen", noneText: "Wenn die KI etwas Wichtiges tun will, erscheint es hier.",
-    requestsLead: "Was die KI tun möchte und worauf sie von dir wartet.", historyLead: "Was die KI getan hat und was du entschieden hast.", allow: "Erlauben", deny: "Ablehnen", reason: "Begründung der KI", exact: "Genau dieser Befehl wird ausgeführt",
+    requestsLead: "Was die KI tun möchte und worauf sie von dir wartet.", historyLead: "Was die KI getan hat und was du entschieden hast.", deny: "Ablehnen", reason: "Begründung der KI", exact: "Genau dieser Befehl wird ausgeführt",
     inContainer: "in {name}",
     running: "Läuft gerade", recent: "Zuletzt", output: "Ausgabe", cmd: "Befehl", today: "Heute", yesterday: "Gestern",
     st_approved: "Startet", st_running: "Läuft", st_done: "Fertig", st_failed: "Fehlgeschlagen", st_denied: "Abgelehnt", st_expired: "Abgelaufen",
-    auto: "ohne Nachfrage", rules: "Was die KI hier darf", access: "Zugang", noContainersText: "Im Gateway-Container verbinden mit: pve-mcp add",
+    auto: "ohne Nachfrage", access: "Zugang", noContainersText: "Im Gateway-Container verbinden mit: pve-mcp add",
     a_update: "Systemupdates installieren", a_repair: "Unterbrochenes Update reparieren", "a_app-update": "App aktualisieren",
     a_restart: "Dienst neu starten: {service}", a_cleanup: "Speicher aufräumen: {target}", "a_root-exec": "Befehl als root ausführen",
     a_compose_up: "Docker-App aktualisieren: {project}", a_compose_pull: "Neue Version laden: {project}", a_compose_restart: "Docker-App neu starten: {project}",
@@ -28,8 +28,8 @@ const TEXT = {
     c_restart: "Neustarts", c_system: "Systemupdates und Aufräumen", c_app: "App-Updates", c_root: "Root-Befehle",
     d_restart: "Dienste und Docker-Apps", d_system: "Pakete, Reparatur, Speicherplatz", d_app: "Neue Versionen deiner Apps", d_root: "Jeder Befehl einzeln, nie automatisch",
     m_auto: "Ohne Nachfrage", m_ask: "Immer fragen", m_never: "Nie",
-    readOnly: "Nur Diagnose: Die KI kann hier nichts ändern.", own: "Eigene Befehle", shell: "Ja, ohne root", noShell: "Nein, nur feste Aktionen",
-    logs: "Logs", logsYes: "Lesbar", logsNo: "Gesperrt", composeApps: "Docker-Apps", locked: "Gesperrte Ordner", open: "Offene Ordner", nothingLocked: "Keine", change: "Ändern", changeHow: "Im Gateway-Container:",
+    own: "Eigene Befehle", shell: "Ja, ohne root", noShell: "Nein, nur feste Aktionen",
+    logs: "Logs", logsYes: "Lesbar", logsNo: "Gesperrt", composeApps: "Docker-Apps", locked: "Gesperrte Ordner", open: "Offene Ordner", nothingLocked: "Keine", changeHow: "Im Gateway-Container:",
     noHistory: "Noch nichts passiert",
     e_exec: "Befehl ohne root", e_login: "Anmeldung an der Website", e_rule: "Regel geändert", e_freeze: "Not-Aus aktiviert", e_unfreeze: "Not-Aus aufgehoben",
     e_allowed: "Von dir erlaubt", e_denied: "Von dir abgelehnt", e_ask: "Freigabe angefragt", e_start: "Gestartet", e_refused: "Verweigert",
@@ -39,9 +39,23 @@ const TEXT = {
     n_start: "Schaltet den Container oder die VM ein.", n_stop: "Danach ist alles darin nicht erreichbar, bis er wieder läuft.", n_pull: "Wie Stecker ziehen: Ungespeicherte Daten können verloren gehen.", n_resources: "Der Container übernimmt das sofort.", n_resources_vm: "Die VM übernimmt das meist erst nach einem Neustart.",
     c_start: "Einschalten", c_stop: "Ausschalten und neu starten", c_resources: "RAM und CPU", d_start: "Den ganzen Container oder die VM", d_stop: "Den ganzen Container oder die VM", d_resources: "Zuteilung in Proxmox ändern",
     memory: "RAM", cores: "CPU-Kerne", unlimited: "unbegrenzt", afterRestart: "Gilt nach dem nächsten Neustart", guestProblem: "Die Liste der Container und VMs ist nicht aktuell:", others: "Weitere Gäste", power: "Status", on: "Läuft", off: "Aus",
-    onlyOutside: "Nicht verbunden: Die KI kommt nicht hinein. Sie sieht nur Status und Auslastung.", connectCt: "Container verbinden", connectCtHow: "Im Gateway-Container ausführen:", noControl: "Start, Stopp, RAM und CPU sind nicht eingerichtet. Im Gateway-Container:",
+    connectCt: "Container verbinden", connectCtHow: "Im Gateway-Container ausführen:", noControl: "Start, Stopp, RAM und CPU sind nicht eingerichtet. Im Gateway-Container:",
     connect: "KI verbinden", connectLead: "Kopiere den Prompt und füge ihn in deinen KI-Agenten ein — er richtet die Verbindung selbst ein.",
-    hostLogsTitle: "Proxmox-Host-Journal (optional)", hostLogsText: "Die KI darf auch das Host-Journal lesen (Dienste, Kernel, ZFS, Backups — nur lesend, Geheimnisse geschwärzt). Im Gateway-Container ein- oder ausschalten:",
+    hostLogsTitle: "Proxmox-Host-Journal", hostLogsText: "Optional kann die KI auch Protokolle des Hosts lesen, etwa von Diensten, Kernel und Backups.",
+    hostGuide: "Leserecht einrichten oder entziehen", grant: "Freigabe vorbereiten", revoke: "Entzug vorbereiten",
+    hostHow: "Führe einen dieser Befehle im Gateway-Container aus. Prüfe danach die ausgegebenen Befehle und führe sie in der Shell des Proxmox-Hosts aus. Erst dort ändern sich die Rechte.",
+    prompt: "Prompt kopieren", preview: "Vorschau ohne Passwort", secret: "Die Kopie enthält das Zugangspasswort. Nur an deinen vertrauten Agenten weitergeben.",
+    testAi: "Verbindung testen", testHow: "Frage deinen Agenten, welche Container auf Proxmox laufen.", seen: "KI-Aktivität im Verlauf erkannt", unseen: "Noch keine KI-Aktivität im Verlauf",
+    addHow: "Für Logs und Updates den Assistenten im Gateway-Container starten. Dort wählst du Container und Zugriffsrechte aus.",
+    listTitle: "Container und VMs", search: "Name oder ID suchen", noMatches: "Kein Gast gefunden", guest: "Gast", allGuests: "Alle Gäste",
+    listLead: "Wähle einen Gast, um Zugänge und Freigaben zu prüfen.", via: "Nur Proxmox", ops: "Verwaltung", unprivileged: "Diagnose", unknown: "Unbekannt",
+    outside: "Über Proxmox", inside: "Im Container", accessHint: "„Nur Proxmox“ bedeutet, dass die KI je nach Regel den Gast von außen steuern kann. Sie hat keinen Zugang im Gast.",
+    light: "Helle Ansicht", dark: "Dunkle Ansicht", review: "Befehl prüfen", once: "Einmal erlauben",
+    blocked: "Durch die aktuelle Regel gesperrt.", setValue: "Auf {value} ändern", changeMemory: "Arbeitsspeicher ändern", changeCores: "CPU-Kerne ändern",
+    profiles: "Berechtigungsprofil", profile_never: "Nur Diagnose", profile_ask: "Mit Freigabe", profile_auto: "Automatisch", apply: "Profil anwenden",
+    profileInfo: "Gilt für die Aktionsregeln unten. Shell-Zugang, Logs, Snapshots und laufende Aufgaben bleiben unverändert. Gesperrte Root-Befehle bleiben gesperrt.",
+    profileConfirm: "Diese Regeln ändern sich für {name}", err_rules_changed: "Die Regeln haben sich geändert. Bitte erneut prüfen.",
+    err_clipboard: "Kopieren fehlgeschlagen. Prüfe die Browser-Berechtigung für die Zwischenablage.",
     copy: "Kopieren", copied: "Kopiert", noAi: "Noch keine KI verbunden", noAiText: "Verbinde zuerst dein KI-Programm, zum Beispiel Claude oder Cursor. Das dauert etwa eine Minute.",
     c_snapshot: "Snapshot vor Änderungen", d_snapshot: "Vor Updates und Root-Befehlen, nach 3 Tagen gelöscht", m_on: "Automatisch", m_off: "Nie", snapNew: "Snapshot {name} erstellt", snapOld: "Snapshot {name} von vor {hours} Stunden genutzt", snapNone: "Ohne Snapshot",
     notify: "Benachrichtigung", notifyLead: "Eine Nachricht aufs Handy, wenn die KI auf dich wartet.", notifyOn: "Einschalten", notifyOff: "Ausschalten",
@@ -54,7 +68,7 @@ const TEXT = {
     askedBecause: "Läuft sonst ohne Nachfrage. Diesmal ist aber kein Snapshot möglich.",
   },
   en: {
-    title: "Proxmox Gateway", requests: "Requests", containers: "Containers", menu: "Menu", close: "Close", language: "Deutsch", history: "History", logout: "Sign out",
+    title: "Proxmox Gateway", requests: "Requests", guests: "Guests", containers: "Containers", menu: "Menu", close: "Close", language: "Deutsch", history: "History", logout: "Sign out",
     password: "Password", login: "Sign in", loginIntro: "Decide here what the AI may do on your Proxmox.",
     loginHelp: "Forgot the password? In the gateway container: pve-mcp web-password",
     err_password_wrong: "That password is not correct.", err_password_locked: "Too many attempts. Please wait 15 minutes.",
@@ -65,11 +79,11 @@ const TEXT = {
     stopDo: "Lock out now", stopped: "Emergency stop is active: the AI cannot enter any container.", resume: "Lift emergency stop",
     cancel: "Cancel", confirm: "Confirm", confirmPassword: "Please confirm with your password.",
     none: "No open requests", noneText: "When the AI wants to do something important, it shows up here.",
-    requestsLead: "What the AI wants to do and where it waits for you.", historyLead: "What the AI has done and what you have decided.", allow: "Allow", deny: "Deny", reason: "Reason given by the AI", exact: "Exactly this command will run",
+    requestsLead: "What the AI wants to do and where it waits for you.", historyLead: "What the AI has done and what you have decided.", deny: "Deny", reason: "Reason given by the AI", exact: "Exactly this command will run",
     inContainer: "in {name}",
     running: "Running now", recent: "Recent", output: "Output", cmd: "Command", today: "Today", yesterday: "Yesterday",
     st_approved: "Starting", st_running: "Running", st_done: "Done", st_failed: "Failed", st_denied: "Denied", st_expired: "Expired",
-    auto: "without asking", rules: "What the AI may do here", access: "Access", noContainersText: "Connect one in the gateway container with: pve-mcp add",
+    auto: "without asking", access: "Access", noContainersText: "Connect one in the gateway container with: pve-mcp add",
     a_update: "Install system updates", a_repair: "Repair an interrupted update", "a_app-update": "Update the app",
     a_restart: "Restart a service: {service}", a_cleanup: "Free disk space: {target}", "a_root-exec": "Run a command as root",
     a_compose_up: "Update a Docker app: {project}", a_compose_pull: "Download a new version: {project}", a_compose_restart: "Restart a Docker app: {project}",
@@ -79,8 +93,8 @@ const TEXT = {
     c_restart: "Restarts", c_system: "System updates and cleanup", c_app: "App updates", c_root: "Root commands",
     d_restart: "Services and Docker apps", d_system: "Packages, repair, disk space", d_app: "New versions of your apps", d_root: "Every command one by one, never automatic",
     m_auto: "Without asking", m_ask: "Always ask", m_never: "Never",
-    readOnly: "Diagnosis only: the AI cannot change anything here.", own: "Own commands", shell: "Yes, without root", noShell: "No, fixed actions only",
-    logs: "Logs", logsYes: "Readable", logsNo: "Locked", composeApps: "Docker apps", locked: "Locked folders", open: "Open folders", nothingLocked: "None", change: "Change", changeHow: "In the gateway container:",
+    own: "Own commands", shell: "Yes, without root", noShell: "No, fixed actions only",
+    logs: "Logs", logsYes: "Readable", logsNo: "Locked", composeApps: "Docker apps", locked: "Locked folders", open: "Open folders", nothingLocked: "None", changeHow: "In the gateway container:",
     noHistory: "Nothing has happened yet",
     e_exec: "Command without root", e_login: "Website sign-in", e_rule: "Rule changed", e_freeze: "Emergency stop activated", e_unfreeze: "Emergency stop lifted",
     e_allowed: "Allowed by you", e_denied: "Denied by you", e_ask: "Approval requested", e_start: "Started", e_refused: "Refused",
@@ -90,9 +104,23 @@ const TEXT = {
     n_start: "Switches the container or VM on.", n_stop: "Everything in it is unavailable until it runs again.", n_pull: "Like pulling the plug: unsaved data can be lost.", n_resources: "The container takes this at once.", n_resources_vm: "The VM usually takes this after a restart.",
     c_start: "Switch on", c_stop: "Switch off and restart", c_resources: "Memory and CPU", d_start: "The whole container or VM", d_stop: "The whole container or VM", d_resources: "Change what Proxmox assigns",
     memory: "Memory", cores: "CPU cores", unlimited: "unlimited", afterRestart: "Applies after the next restart", guestProblem: "The list of containers and VMs is not up to date:", others: "Other guests", power: "Status", on: "Running", off: "Off",
-    onlyOutside: "Not connected: the AI cannot get in. It only sees status and load.", connectCt: "Connect container", connectCtHow: "Run in the gateway container:", noControl: "Start, stop, memory and CPU are not set up. In the gateway container:",
+    connectCt: "Connect container", connectCtHow: "Run in the gateway container:", noControl: "Start, stop, memory and CPU are not set up. In the gateway container:",
     connect: "Connect AI", connectLead: "Copy the prompt and paste it into your AI agent — it sets up the connection itself.",
-    hostLogsTitle: "Proxmox host journal (optional)", hostLogsText: "The AI can also read the Proxmox host journal (services, kernel, ZFS, backups — read-only, secrets redacted). Turn on or off in the gateway container:",
+    hostLogsTitle: "Proxmox host journal", hostLogsText: "Optionally let the AI read host logs, including services, the kernel and backups.",
+    hostGuide: "Grant or revoke read access", grant: "Prepare to grant access", revoke: "Prepare to revoke access",
+    hostHow: "Run one of these commands in the gateway container. Review the commands it prints and run those in the Proxmox host shell. Only that last step changes permissions.",
+    prompt: "Copy prompt", preview: "Preview without password", secret: "The copy includes the access password. Share it only with your trusted agent.",
+    testAi: "Test the connection", testHow: "Ask your agent which containers are running on Proxmox.", seen: "AI activity recorded in history", unseen: "No AI activity in history yet",
+    addHow: "For logs and updates, run the wizard in the gateway container. Choose the containers and their permissions there.",
+    listTitle: "Containers and VMs", search: "Search by name or ID", noMatches: "No matching guests", guest: "Guest", allGuests: "All guests",
+    listLead: "Choose a guest to review access and approvals.", via: "Proxmox only", ops: "Management", unprivileged: "Diagnosis", unknown: "Unknown",
+    outside: "Through Proxmox", inside: "Inside the container", accessHint: "With Proxmox only, the AI can manage the guest from outside according to its rules. It has no access inside the guest.",
+    light: "Light mode", dark: "Dark mode", review: "Review command", once: "Allow once",
+    blocked: "Blocked by the current rule.", setValue: "Change to {value}", changeMemory: "Change memory", changeCores: "Change CPU cores",
+    profiles: "Permission profile", profile_never: "Diagnosis only", profile_ask: "Ask first", profile_auto: "Automatic", apply: "Apply profile",
+    profileInfo: "Applies to the action rules below. Shell access, logs, snapshots and running tasks stay unchanged. Blocked root commands stay blocked.",
+    profileConfirm: "Rule changes for {name}", err_rules_changed: "Rules have changed. Please review them again.",
+    err_clipboard: "Copy failed. Check your browser’s clipboard permission.",
     copy: "Copy", copied: "Copied", noAi: "No AI connected yet", noAiText: "First connect your AI program, for example Claude or Cursor. It takes about a minute.",
     c_snapshot: "Snapshot before changes", d_snapshot: "Before updates and root commands, deleted after 3 days", m_on: "Automatic", m_off: "Never", snapNew: "Made snapshot {name}", snapOld: "Used snapshot {name} from {hours} hours ago", snapNone: "Without snapshot",
     notify: "Notifications", notifyLead: "A message to your phone when the AI is waiting for you.", notifyOn: "Turn on", notifyOff: "Turn off",
@@ -118,7 +146,10 @@ const ICONS = {
   inbox: [["polyline", {"points": "22 12 16 12 14 15 10 15 8 12 2 12"}], ["path", {"d": "M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"}]],
   history: [["path", {"d": "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"}], ["path", {"d": "M3 3v5h5"}], ["path", {"d": "M12 7v5l4 2"}]],
   box: [["path", {"d": "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"}], ["path", {"d": "m3.3 7 8.7 5 8.7-5"}], ["path", {"d": "M12 22V12"}]],
-  menu: [["line", {"x1": "4", "x2": "20", "y1": "12", "y2": "12"}], ["line", {"x1": "4", "x2": "20", "y1": "6", "y2": "6"}], ["line", {"x1": "4", "x2": "20", "y1": "18", "y2": "18"}]],
+  moon: [["path", { d: "M20.8 14.5A9 9 0 0 1 9.5 3a9 9 0 1 0 11.3 11.5Z" }]],
+  sun: [["path", { d: "M17 12a5 5 0 1 0-10 0 5 5 0 1 0 10 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4" }]],
+  search: [["path", { d: "M18 10.5a7.5 7.5 0 1 0-15 0 7.5 7.5 0 1 0 15 0M16 16l5 5" }]],
+  menu: [["path", { d: "M4 6h16M4 12h16M4 18h16" }]],
   x: [["path", {"d": "M18 6 6 18"}], ["path", {"d": "m6 6 12 12"}]],
   check: [["path", {"d": "M20 6 9 17l-5-5"}]],
   shield: [["path", {"d": "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"}]],
@@ -135,6 +166,13 @@ const ICONS = {
   alert: [["path", {"d": "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"}], ["path", {"d": "M12 9v4"}], ["path", {"d": "M12 17h.01"}]],
 };
 const local = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch { /* private window */ } } };
+const systemTheme = matchMedia("(prefers-color-scheme: dark)");
+function applyTheme() {
+  document.documentElement.dataset.theme = local.get("theme") || (systemTheme.matches ? "dark" : "light");
+}
+applyTheme();
+systemTheme.addEventListener("change", () => { applyTheme(); updateThemeButton(); });
+let guestQuery = "";
 let lang = local.get("lang") || (navigator.language.toLowerCase().startsWith("de") ? "de" : "en");
 let data = null, shown = "", offline = false, timer = 0, problem = "";
 let unlocking = "", unlockingSnapshot = ""; // root request whose password field is open, and the choice made before
@@ -169,8 +207,9 @@ const explain = (err) => (TEXT[lang]["err_" + err.message] ? t("err_" + err.mess
 
 // ---- Password form, used inside a request and in the dialog ----
 function passwordForm({ label, kind, password, cancel, run, before = [] }) {
-  const help = h("p", { class: "help", id: "pw-help" }, password ? t("confirmPassword") : "");
-  const field = h("input", { type: "password", id: "pw", name: "password", autocomplete: "off", required: true, "aria-describedby": "pw-help" });
+  const id = before.length ? "dialog-pw" : "pw";
+  const help = h("p", { class: "help", id: id + "-help" }, password ? t("confirmPassword") : "");
+  const field = h("input", { type: "password", id, name: "password", autocomplete: "off", required: true, "aria-describedby": id + "-help" });
   const submit = h("button", { type: "submit", class: `button ${kind}` }, label);
   return h("form", {
     async onsubmit(event) {
@@ -185,14 +224,14 @@ function passwordForm({ label, kind, password, cancel, run, before = [] }) {
         if (password) { field.setAttribute("aria-invalid", "true"); field.value = ""; field.focus(); }
       } finally { submit.disabled = false; }
     },
-  }, before, password ? h("div", { class: "field" }, h("label", { for: "pw" }, t("password")), field, help) : help,
+  }, before, password ? h("div", { class: "field" }, h("label", { for: id }, t("password")), field, help) : help,
   h("div", { class: "actions" }, button(t("cancel"), cancel), submit));
 }
-function ask({ title, text, label, danger, password, run }) {
+function ask({ title, text, label, danger, password, run, extra }) {
   const dialog = document.getElementById("dialog");
   dialog.replaceChildren(passwordForm({
     label, password, kind: danger ? "destructive" : "primary", cancel: () => dialog.close(),
-    before: [h("div", {}, h("h2", { id: "dialog-title" }, title), text && h("p", { class: "muted" }, text))],
+    before: [h("div", {}, h("h2", { id: "dialog-title" }, title), text && h("p", { class: "muted" }, text)), extra],
     run: async (pw) => { await run(password ? pw : undefined); dialog.close(); await refresh(); },
   }));
   dialog.setAttribute("aria-labelledby", "dialog-title");
@@ -222,15 +261,21 @@ function byDay(items, stamp, row) {
 }
 const section = (title, ...content) => h("section", { class: "section" }, h("h2", {}, title), content);
 function fold(key, label, text) {
-  const el = h("details", { "data-key": key }, h("summary", {}, icon("chevron"), label), h("pre", { tabindex: "0" }, text));
+  return disclosure(key, label, h("pre", { tabindex: "0" }, text));
+}
+function disclosure(key, label, ...children) {
+  const el = h("details", { "data-key": key }, h("summary", {}, icon("chevron"), label), children);
   el.open = opened.has(key);
-  el.addEventListener("toggle", () => { el.open ? opened.add(key) : opened.delete(key); });
+  if (el.open) el.classList.add("restored");
+  el.addEventListener("toggle", () => {
+    if (el.open) opened.add(key);
+    else { opened.delete(key); el.classList.remove("restored"); }
+  });
   return el;
 }
 const empty = (name, title, text, more) => h("div", { class: "group empty" }, icon(name), h("h2", {}, title), text && h("p", {}, text), more);
 
 // ---- Requests ----
-const KIND_ICON = { root: "terminal", app: "app", system: "system", restart: "restart", start: "power", stop: "power", resources: "gauge" };
 function decide(r, decision, password, snapshot) {
   return api("/api/requests/" + r.id, { decision, ...(password === undefined ? {} : { password }), ...(snapshot ? { snapshot } : {}) });
 }
@@ -275,21 +320,33 @@ async function attempt(event, work) {
   try { await work(); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
   refresh();
 }
-function approval(r, here) {
-  const root = r.category === "root";
+const KIND_ICON = { root: "terminal", app: "app", system: "system", restart: "restart", start: "power", stop: "power", resources: "gauge" };
+function approval(r) {
+  const root = r.category === "root", stop = r.action.action === "stop";
+  const guest = guestOf(r.vmid), vm = (r.context.type || guest?.type) === "qemu";
+  const keys = r.category === "resources" ? ["memory", "cores"].filter((key) => key in r.action) : [];
+  const title = keys.length === 1 ? t(keys[0] === "memory" ? "changeMemory" : "changeCores") : actionTitle(r.action);
+  const allowLabel = root ? t("review") : keys.length === 1 ? t("setValue", { value: amount(keys[0], r.action[keys[0]]) }) : t("once");
+  const target = [guest?.name && h("bdi", {}, guest.name), guest?.name && " · ", (vm ? "VM " : "CT ") + r.vmid];
+  const blocked = data.frozen || guest?.rules[r.category] === "never";
   return h("article", { class: "approval" + (root ? " root" : ""), "aria-labelledby": "r" + r.id },
-    h("header", {}, icon(KIND_ICON[r.category]),
-      h("div", {}, h("h2", { id: "r" + r.id }, actionTitle(r.action)), !here && h("p", { class: "muted" }, place(r.action.verb, r.vmid))), time(r.created)),
+    h("header", {}, icon(KIND_ICON[r.category]), h("div", {},
+      h("h2", { id: "r" + r.id }, title),
+      guest ? h("a", { class: "target", href: guestLink(guest) }, target) : h("span", { class: "muted" }, target)),
+      time(r.created)),
     root && h("pre", { tabindex: "0", "aria-label": t("exact") }, r.action.command),
+    keys.length > 0 && h("dl", { class: "values" }, keys.map((key) => [
+      h("dt", {}, t(key)), h("dd", {}, h("span", { class: "muted" }, amount(key, r.context.before?.[key]), " → "), amount(key, r.action[key]))])),
     r.reason && h("div", { class: "reason" }, h("p", { class: "muted small" }, t("reason")), h("p", {}, r.reason)),
     r.context.no_snapshot && h("p", { class: "risk" }, icon("alert"), h("span", {}, t("askedBecause"), " ", t("s_" + r.context.no_snapshot.reason), " ", r.context.no_snapshot.reason === "error" && r.context.no_snapshot.detail)),
-    r.category === "resources" && h("dl", { class: "values" }, changes(r).map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
-    root || r.action.action === "stop" ? h("p", { class: "risk" }, icon("alert"), h("span", {}, t(root ? "n_root" : "n_pull"))) : h("p", { class: "muted" }, t("n_" + r.category + (r.category === "resources" && r.context.type === "qemu" ? "_vm" : ""))),
-    unlocking === r.id
-      ? passwordForm({ label: t("allow"), kind: "primary", password: true, cancel: () => { unlocking = ""; render(true); }, run: async (pw) => { await decide(r, "allow", pw, unlockingSnapshot); unlocking = ""; await refresh(true); } })
+    (root || stop) && h("p", { class: "risk" }, icon("alert"), h("span", {}, t(root ? "n_root" : "n_pull"))),
+    blocked ? h("p", { class: "muted" }, t(data.frozen ? "err_frozen" : "blocked"))
+      : !root && !stop && h("p", { class: "muted" }, t("n_" + r.category + (keys.length && vm ? "_vm" : ""))),
+    unlocking === r.id && !blocked
+      ? passwordForm({ label: t("once"), kind: "primary", password: true, cancel: () => { unlocking = ""; render(true); }, run: async (pw) => { await decide(r, "allow", pw, unlockingSnapshot); unlocking = ""; await refresh(true); } })
       : h("div", { class: "actions" },
         button(t("deny"), (e) => attempt(e, () => decide(r, "deny")), "", { "data-key": "deny" + r.id }),
-        button(t("allow"), (e) => allow(r, e), "primary", { "data-key": "allow" + r.id })));
+        button(root ? [icon("lock"), allowLabel] : allowLabel, (e) => allow(r, e), stop ? "" : "primary", { "data-key": "allow" + r.id, disabled: !!blocked })));
 }
 
 const STATES = { done: ["good", "check"], failed: ["bad", "x"], denied: ["", "x"], expired: ["", "history"], running: ["wait", "restart"], approved: ["wait", "restart"] };
@@ -326,35 +383,63 @@ async function loadGuide() {
   render(true);
 }
 async function copy(text, event) {
-  const target = event.currentTarget;
-  try { await navigator.clipboard.writeText(text); } catch { // older browsers
-    const area = h("textarea", {}); area.value = text; document.body.append(area); area.select(); document.execCommand("copy"); area.remove();
+  const target = event.currentTarget, label = target.lastChild.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const area = h("textarea", { class: "clipboard" });
+    area.value = text;
+    document.body.append(area);
+    try {
+      area.select();
+      if (!document.execCommand("copy")) throw new Error();
+    } catch {
+      problem = t("err_clipboard");
+      render(true);
+      return;
+    } finally { area.remove(); }
   }
-  target.lastChild.textContent = t("copied");
-  setTimeout(() => { target.lastChild.textContent = t("copy"); }, 2000);
+  target.disabled = true;
+  target.classList.add("copied");
+  target.replaceChildren(icon("check"), h("span", {}, t("copied")));
+  setTimeout(() => {
+    target.classList.remove("copied");
+    target.replaceChildren(icon("copy"), h("span", {}, label));
+    target.disabled = false;
+  }, 2000);
 }
+const copyButton = (text, prompt = false) => button([icon("copy"), h("span", {}, t(prompt ? "prompt" : "copy"))],
+  (e) => copy(text, e), prompt ? "primary" : "");
+const command = (text) => h("div", { class: "copybox command" }, h("pre", { tabindex: "0" }, text), copyButton(text));
+
 function connectPage() {
   const key = new URLSearchParams({ lang }).toString();
   if (connectState.guide?.key !== key && connectState.key !== key) loadGuide();
   const guide = connectState.guide?.key === key ? connectState.guide : null;
-  const covered = (code) => (guide.secret ? code.replaceAll(guide.secret, "\u2022".repeat(12)) : code);
-  const step = guide?.steps?.[0];
+  const code = guide?.steps?.[0]?.code;
+  const step = (title, ...content) => h("li", {}, h("h2", {}, title), content);
   return [heading(t("connect"), t("connectLead")),
-    step ? section(step.title, step.text && h("p", { class: "muted" }, step.text),
-      step.code && h("div", { class: "copybox" }, h("pre", { tabindex: "0" }, covered(step.code)),
-        h("button", { type: "button", class: "button primary", onclick: (e) => copy(step.code, e) }, icon("copy"), h("span", {}, t("copy")))))
-      : h("div", { class: "bone" }),
-    section(t("hostLogsTitle"), h("p", { class: "muted" }, t("hostLogsText")),
-      h("div", { class: "copybox" }, h("pre", { tabindex: "0" }, "pve-mcp host-logs"),
-        h("button", { type: "button", class: "button", onclick: (e) => copy("pve-mcp host-logs", e) }, icon("copy"), h("span", {}, t("copy")))))];
+    h("ol", { class: "steps" },
+      step(t("prompt"), h("p", { class: "risk" }, icon("lock"), t("secret")),
+        code && guide.secret ? [fold("prompt", t("preview"), code.replaceAll(guide.secret, "••••••••••••")), copyButton(code, true)]
+          : h("div", { class: "bone" })),
+      step(t("testAi"), h("p", {}, t("testHow")), h("p", { class: data.ai_seen ? "state good" : "muted" },
+        data.ai_seen && icon("check"), t(data.ai_seen ? "seen" : "unseen"))),
+      step(t("connectCt"), h("p", {}, t("addHow")), command("pve-mcp add"),
+        h("a", { class: "shortcut", href: "#/guests" }, t("allGuests"), icon("chevron")))),
+    h("section", { class: "section" }, h("h2", {}, t("hostLogsTitle")), h("p", {}, t("hostLogsText")),
+      disclosure("host", t("hostGuide"), h("div", { class: "section" }, h("p", {}, t("hostHow")),
+        h("h3", {}, t("grant")), command("pve-mcp host-logs"), h("h3", {}, t("revoke")), command("pve-mcp host-logs --remove")))),
+    h("a", { class: "shortcut", href: "#/notify" }, icon("bell"), t("notify"), icon("chevron"))];
 }
 
 // ---- Notifications ----
 function notifyPage() {
   const set = (body) => (e) => attempt(e, () => api("/api/notify", { ...body, lang }));
-  if (!data.notify) return [heading(t("notify"), t("notifyLead")), h("div", { class: "group empty" }, icon("bell"), h("p", {}, t("notifyHow")), button(t("notifyOn"), set({ on: true }), "primary"))];
+  const notifyHeading = () => heading(t("notify"), t("notifyLead"));
+  if (!data.notify) return [notifyHeading(), h("div", { class: "group empty" }, icon("bell"), h("p", {}, t("notifyHow")), button(t("notifyOn"), set({ on: true }), "primary"))];
   const step = (title, text, ...more) => h("li", {}, h("h2", {}, t(title)), h("p", { class: "muted" }, t(text)), more);
-  return [heading(t("notify"), t("notifyLead")),
+  return [notifyHeading(),
     data.notify.problem && h("div", { class: "notice", role: "status" }, icon("alert"), h("p", {}, t("pushProblem"), " ", data.notify.problem)),
     h("ol", { class: "steps" },
       step("ntfyApp", "ntfyAppText", h("p", {}, h("a", { class: "button", href: "https://ntfy.sh", target: "_blank", rel: "noreferrer" }, icon("external"), "ntfy.sh"))),
@@ -368,6 +453,37 @@ function notifyPage() {
     h("p", {}, button(t("notifyOff"), set({ on: false })))];
 }
 
+// ---- Guest inventory and access ----
+const powerLabel = (c) => t(c.status === "running" ? "on" : c.status === "stopped" ? "off" : "unknown");
+const accessLabel = (c) => t(c.access || "via");
+const guestLink = (c) => "#/ct/" + c.vmid;
+function guestsPage() {
+  const guests = [...data.containers, ...data.guests].sort((a, b) => a.vmid - b.vmid);
+  const waiting = new Map();
+  for (const r of data.pending) waiting.set(r.vmid, (waiting.get(r.vmid) || 0) + 1);
+  const rows = guests.map((c) => h("a", { class: "guest", href: guestLink(c), "data-key": "guest" + c.vmid },
+    h("span", { class: "identity" }, h("span", { class: "spot" }, icon(c.type === "qemu" ? "vm" : "box")),
+      h("span", {}, h("bdi", {}, c.name || kindOf(c.vmid)),
+        h("span", { class: "tag" }, c.name && kindOf(c.vmid), h("span", { class: "compact" }, c.name && " · ", powerLabel(c))))),
+    h("span", { class: "power " + (c.status === "running" ? "on" : "") }, powerLabel(c)),
+    h("span", { class: "access " + (c.access || "") }, accessLabel(c)), count(waiting.get(c.vmid)), icon("chevron")));
+  const none = h("p", { class: "row muted", role: "status" }, t("noMatches"));
+  function filter() {
+    const query = guestQuery.trim().toLowerCase();
+    rows.forEach((row, i) => { row.hidden = !(guests[i].name + " " + kindOf(guests[i].vmid)).toLowerCase().includes(query); });
+    none.hidden = rows.some((row) => !row.hidden);
+  }
+  filter();
+  return [heading(t("listTitle"), t("listLead")),
+    guests.length > 0 && h("div", { class: "section" },
+      h("label", { class: "search" }, icon("search"), h("input", { type: "search", placeholder: t("search"), "aria-label": t("search"),
+        "data-key": "search", value: guestQuery, oninput(e) { guestQuery = e.target.value; filter(); } })),
+      h("div", { class: "group inventory" }, h("div", { class: "guest caption" }, h("span", {}, t("guest")), h("span", { class: "power" }, t("power")), h("span", {}, t("access"))), rows, none),
+      data.guests.length > 0 && h("p", { class: "muted small" }, t("accessHint"))),
+    !data.guest_control && h("div", { class: "group row section" }, t("noControl"), command("pve-mcp guest-control")),
+    h("div", { class: "group row section" }, h("h2", {}, t("connectCt")), h("p", { class: "muted" }, t("addHow")), command("pve-mcp add"))];
+}
+
 // ---- One container ----
 const STRICT = { auto: 0, ask: 1, never: 2, off: 0, on: 1 };
 function rule(c, category) {
@@ -376,7 +492,7 @@ function rule(c, category) {
     const body = { vmid: c.vmid, category, mode };
     if (STRICT[mode] < STRICT[now]) {
       render(true); // shows the new choice only after it is saved
-      return ask({ title: `${t("c_" + category)}: ${t("m_" + mode)}`, text: t("inContainer", { name: nameOf(c.vmid) }), label: t("confirm"), password: true, run: (password) => api("/api/rule", { ...body, password }) });
+      return ask({ title: `${t("c_" + category)}: ${t("m_" + mode)}`, text: nameOf(c.vmid) + " · " + kindOf(c.vmid), label: t("confirm"), password: true, run: (password) => api("/api/rule", { ...body, password }) });
     }
     problem = "";
     try { await api("/api/rule", body); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
@@ -387,27 +503,51 @@ function rule(c, category) {
     h("div", { class: "segments" }, data.choices[category].map((mode) => h("label", {},
       h("input", { type: "radio", name: group, value: mode, checked: mode === now, "data-key": group + mode, onchange: () => choose(mode) }), h("span", {}, t("m_" + mode))))));
 }
+function profiles(c) {
+  function preset(profile) {
+    const modes = {};
+    for (const [category, current] of Object.entries(c.rules)) {
+      if (category === "snapshot" || (category === "root" && current === "never")) continue;
+      const mode = data.choices[category].includes(profile) ? profile : "ask";
+      if (mode !== current) modes[category] = mode;
+    }
+    const changes = Object.entries(modes);
+    const apply = () => ask({
+      title: t("profile_" + profile), text: t("profileConfirm", { name: nameOf(c.vmid) + " · " + kindOf(c.vmid) }),
+      extra: h("ul", { class: "profile-preview" }, changes.map(([cat, mode]) => h("li", {},
+        h("strong", {}, t("c_" + cat)), h("span", {}, t("m_" + c.rules[cat]), " → ", t("m_" + mode))))),
+      label: t("apply"), password: changes.some(([cat, mode]) => STRICT[mode] < STRICT[c.rules[cat]]),
+      run: (password) => api("/api/rule", { vmid: c.vmid, before: c.rules, modes, password }),
+    });
+    return button([!changes.length && icon("check"), t("profile_" + profile)], apply, "", { disabled: !changes.length, "aria-pressed": !changes.length });
+  }
+  return disclosure("profiles" + c.vmid, t("profiles"), h("div", { class: "section" },
+    h("div", { class: "profiles" }, ["never", "ask", "auto"].map(preset)), h("p", { class: "muted small" }, t("profileInfo"))));
+}
+
 function containerPage(c) {
   const waiting = data.pending.filter((r) => r.vmid === c.vmid);
   const mine = [...data.running, ...data.recent].filter((r) => r.vmid === c.vmid).slice(0, 8);
   const folders = (list) => h("ul", { class: "group paths" }, list.map((p) => h("li", {}, icon("lock"), p)));
   const connected = "access" in c;
-  const setup = !data.guest_control && h("p", { class: "muted small" }, t("noControl"), " ", h("code", {}, "pve-mcp guest-control"));
-  const power = c.status && [h("dt", {}, t("power")), h("dd", {}, c.status === "running" ? t("on") : t("off"))];
-  return [heading(nameOf(c.vmid), kindOf(c.vmid)),
-    waiting.length > 0 && h("div", { class: "section" }, waiting.map((r) => approval(r, true))),
-    section(t("rules"), connected && c.access !== "ops" && h("p", { class: "group row" }, t("readOnly")),
-      Object.keys(c.rules).length > 0 && h("div", { class: "group" }, Object.keys(c.rules).map((cat) => rule(c, cat))), setup),
-    !connected && section(t("access"), h("dl", { class: "group facts" }, power, h("dt", {}, t("own")), h("dd", {}, t("onlyOutside"))),
-      c.type !== "qemu" && h("div", { class: "copybox" }, h("pre", { tabindex: "0" }, `pve-mcp add ${c.vmid}`),
-        h("button", { type: "button", class: "button", onclick: (e) => copy(`pve-mcp add ${c.vmid}`, e) }, icon("copy"), h("span", {}, t("copy")))),
-      c.type !== "qemu" && h("p", { class: "muted small" }, t("connectCtHow"))),
-    connected && section(t("access"), h("dl", { class: "group facts" }, power,
+  const categories = Object.keys(c.rules);
+  const exterior = ["start", "stop", "resources"];
+  const rules = (title, items) => items.length > 0 && section(t(title), h("div", { class: "group" }, items.map((cat) => rule(c, cat))));
+  return [h("div", { class: "section" }, h("a", { class: "shortcut back", href: "#/guests" }, icon("chevron"), t("allGuests")),
+      heading(nameOf(c.vmid), [kindOf(c.vmid), powerLabel(c), accessLabel(c)].join(" · "))),
+    waiting.length > 0 && h("div", { class: "section" }, waiting.map(approval)),
+    !connected && h("section", { class: "group row section" }, h("h2", {}, t("access")), h("p", {}, t("accessHint")),
+      c.type !== "qemu" && [h("p", { class: "muted" }, t("connectCtHow")), command("pve-mcp add " + c.vmid)]),
+    categories.length > 0 && profiles(c),
+    rules("inside", categories.filter((cat) => !exterior.includes(cat))),
+    rules("outside", categories.filter((cat) => exterior.includes(cat))),
+    !data.guest_control && h("div", { class: "group row section" }, t("noControl"), command("pve-mcp guest-control")),
+    connected && section(t("access"), h("dl", { class: "group facts" },
       h("dt", {}, t("own")), h("dd", {}, c.shell ? t("shell") : t("noShell")),
       h("dt", {}, t("logs")), h("dd", {}, c.logs ? t("logsYes") : t("logsNo")),
       c.compose.length > 0 && [h("dt", {}, t("composeApps")), h("dd", {}, c.compose.join(", "))],
-      c.open.length > 0 && [h("dt", {}, t("open")), h("dd", {}, c.open.map((p) => h("div", {}, h("code", {}, p))))],
-      h("dt", {}, t("change")), h("dd", {}, t("changeHow"), " ", h("code", {}, `pve-mcp add ${c.vmid}`)))),
+      c.open.length > 0 && [h("dt", {}, t("open")), h("dd", {}, c.open.map((p) => h("div", {}, h("code", {}, p))))]),
+      h("p", { class: "muted small" }, t("changeHow")), command("pve-mcp add " + c.vmid)),
     connected && section(t("locked"), c.protect.length ? folders(c.protect) : h("p", { class: "muted" }, t("nothingLocked"))),
     mine.length > 0 && section(t("recent"), h("ul", { class: "group" }, mine.map((r) => requestEntry(r, true))))];
 }
@@ -438,33 +578,73 @@ function route() {
   const [, page, id] = location.hash.split("/");
   const c = page === "ct" && [...data.containers, ...data.guests].find((x) => String(x.vmid) === id);
   return c ? { key: "ct" + c.vmid, title: nameOf(c.vmid), page: () => containerPage(c) }
+    : page === "guests" ? { key: "guests", title: t("guests"), page: guestsPage }
     : page === "connect" ? { key: "connect", title: t("connect"), page: connectPage }
     : page === "notify" ? { key: "notify", title: t("notify"), page: notifyPage }
     : page === "history" ? { key: "history", title: t("history"), page: historyPage } : { key: "requests", title: t("requests"), page: requestsPage };
 }
 const count = (n) => n > 0 && h("span", { class: "count" }, String(n));
+function updateThemeButton() {
+  const toggle = document.getElementById("theme");
+  if (!toggle) return;
+  const dark = document.documentElement.dataset.theme === "dark";
+  toggle.replaceChildren(icon(dark ? "sun" : "moon"));
+  toggle.title = t(dark ? "light" : "dark");
+  toggle.setAttribute("aria-label", toggle.title);
+}
+function themeButton() {
+  return button("", () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    local.set("theme", next);
+    document.documentElement.dataset.theme = next;
+    updateThemeButton();
+    document.getElementById("theme").classList.add("switched");
+  }, "square ghost", { id: "theme", "data-key": "theme" });
+}
+function languageButton() {
+  return button([icon("globe"), h("span", {}, t("language"))], switchLanguage, data ? "nav-row" : "ghost", {
+    lang: lang === "de" ? "en" : "de", "data-key": "language", "aria-label": t("language"), title: t("language") });
+}
+function emergencyButton(kind) {
+  const stop = () => ask({ title: t("stopTitle"), text: t("stopText"), label: t("stopDo"), danger: true, run: () => api("/api/freeze", { on: true }) });
+  return !data.frozen && button([icon("stop"), h("span", {}, t("stop"))], stop, kind + " stop");
+}
 function sidebar(current) {
   const link = (key, href, symbol, label, extra) => h("a", { class: "nav-row", href, "aria-current": current === key ? "page" : null, "data-key": "nav" + key }, icon(symbol), h("span", {}, label), extra);
-  const waiting = (vmid) => data.pending.filter((r) => r.vmid === vmid).length;
-  const guest = (c) => link("ct" + c.vmid, `#/ct/${c.vmid}`, c.type === "qemu" ? "vm" : "box", nameOf(c.vmid), count(waiting(c.vmid)) || h("span", { class: "number" }, String(c.vmid)));
-  return h("aside", { class: "sidebar" },
-    h("div", { class: "brand" }, h("img", { src: "/icon.svg", alt: "", width: "20", height: "20" }), t("title")),
-    h("nav", { "aria-label": t("menu") }, link("requests", "#/requests", "inbox", t("requests"), count(data.pending.length)), link("history", "#/history", "history", t("history")), link("connect", "#/connect", "plug", t("connect")), link("notify", "#/notify", "bell", t("notify")),
-      h("h2", {}, t("containers")),
+  const guest = (c) => link("ct" + c.vmid, guestLink(c), c.type === "qemu" ? "vm" : "box", nameOf(c.vmid),
+    [h("span", { class: "number" }, String(c.vmid)), count(data.pending.filter((r) => r.vmid === c.vmid).length)]);
+  return h("aside", { class: "sidebar", id: "sidebar" },
+    h("div", { class: "brand" }, h("img", { src: "/icon.svg", alt: "", width: "20", height: "20" }), t("title"), themeButton()),
+    h("nav", { "aria-label": t("menu"), onclick(e) {
+      if (e.target.closest("a") && document.querySelector(".shell.open")) menu(false);
+    } },
+      link("requests", "#/requests", "inbox", t("requests"), count(data.pending.length)),
+      link("history", "#/history", "history", t("history")),
+      link("connect", "#/connect", "plug", t("connect")),
+      link("notify", "#/notify", "bell", t("notify")),
+      h("h2", {}, t("containers")), link("guests", "#/guests", "search", t("allGuests")),
       data.containers.length ? data.containers.map(guest) : h("p", { class: "row muted small" }, t("noContainersText")),
       data.guests.length > 0 && [h("h2", {}, t("others")), data.guests.map(guest)]),
-    h("footer", {},
-      !data.frozen && h("button", { type: "button", class: "nav-row stop", onclick: () => ask({ title: t("stopTitle"), text: t("stopText"), label: t("stopDo"), danger: true, run: () => api("/api/freeze", { on: true }) }) }, icon("stop"), h("span", {}, t("stop"))),
-      h("button", { type: "button", class: "nav-row", lang: lang === "de" ? "en" : "de", onclick: switchLanguage }, icon("globe"), h("span", {}, t("language"))),
-      h("button", { type: "button", class: "nav-row", async onclick() { await api("/api/logout", {}).catch(() => {}); showLogin(); } }, icon("logout"), h("span", {}, t("logout")))));
+    h("footer", {}, emergencyButton("nav-row"),
+      languageButton(),
+      button([icon("logout"), h("span", {}, t("logout"))], async () => {
+        await api("/api/logout", {}).catch(() => {}); showLogin();
+      }, "nav-row")));
+}
+function menu(open) {
+  const shell = document.querySelector(".shell");
+  if (!shell) return;
+  shell.classList.toggle("open", open);
+  const toggle = shell.querySelector(".topbar button");
+  toggle.setAttribute("aria-expanded", String(open));
+  shell.querySelector(".workspace").inert = open;
+  (open ? shell.querySelector("nav a[aria-current]") : toggle)?.focus({ preventScroll: true });
 }
 function switchLanguage() {
   lang = lang === "de" ? "en" : "de";
   local.set("lang", lang);
   data ? render(true) : showLogin();
 }
-function menu(open) { document.querySelector(".shell")?.classList.toggle("open", open); }
-
 function render(force) {
   const r = route();
   document.documentElement.lang = lang;
@@ -473,18 +653,39 @@ function render(force) {
   // Nothing new, or a password is being typed: leave the page alone
   if (!force && (state === shown || document.querySelector("main .field input"))) return;
   shown = state;
-  const focus = document.activeElement?.closest("[data-key]")?.dataset.key;
-  const wasOpen = document.querySelector(".shell.open");
-  document.getElementById("app").replaceChildren(h("div", { class: "shell" + (wasOpen ? " open" : "") }, sidebar(r.key), h("button", { type: "button", class: "scrim", "aria-label": t("close"), onclick: () => menu(false) }),
-    h("div", {}, h("div", { class: "topbar" }, h("button", { type: "button", class: "button ghost", "aria-label": t("menu"), onclick: () => menu(true) }, icon("menu")), h("span", {}, r.title), r.key !== "requests" && count(data.pending.length)),
-      h("main", {}, h("div", { class: "column" },
+  const focused = document.activeElement;
+  const focus = focused?.closest("[data-key]")?.dataset.key;
+  const cursor = focus === "search" ? [focused.selectionStart, focused.selectionEnd] : null;
+  const oldNav = document.querySelector(".sidebar nav");
+  const scroll = oldNav?.scrollTop || 0;
+  const wasOpen = !!document.querySelector(".shell.open");
+  const moved = document.querySelector(".column")?.dataset.route !== r.key;
+  const previous = new Set([...document.querySelectorAll(".approval")].map((el) => el.getAttribute("aria-labelledby")));
+  document.getElementById("app").replaceChildren(h("div", { class: "shell" + (wasOpen ? " open" : "") },
+    sidebar(r.key), h("button", { type: "button", class: "scrim", "aria-label": t("close"), onclick: () => menu(false) }),
+    h("div", { class: "workspace", inert: wasOpen },
+      h("div", { class: "topbar" }, button(icon("menu"), () => menu(true), "ghost", {
+        "aria-label": t("menu"), "aria-controls": "sidebar", "aria-expanded": String(wasOpen) }),
+        h("a", { href: "#/requests" }, t("title"), count(data.pending.length)), emergencyButton("ghost")),
+      h("main", {}, h("div", { class: "column" + (moved ? " enter" : ""), "data-route": r.key },
         offline && h("div", { class: "notice", role: "alert" }, icon("alert"), h("p", {}, t("offline"))),
         data.guest_problem && h("div", { class: "notice", role: "status" }, icon("alert"), h("p", {}, t("guestProblem"), " ", data.guest_problem)),
         problem && h("div", { class: "notice", role: "alert" }, icon("alert"), h("p", {}, problem), h("button", { type: "button", class: "button ghost", "aria-label": t("close"), onclick: () => { problem = ""; render(); } }, icon("x"))),
-        data.frozen && h("div", { class: "notice", role: "alert" }, icon("stop"), h("p", {}, t("stopped"), data.frozen === "cli" && [" ", t("err_frozen_by_cli")]),
+        data.frozen && h("div", { id: "frozen", class: "notice", role: "alert" }, icon("stop"), h("p", {}, t("stopped"), data.frozen === "cli" && [" ", t("err_frozen_by_cli")]),
           data.frozen === "web" && button(t("resume"), () => ask({ title: t("resume"), label: t("resume"), password: true, run: (password) => api("/api/freeze", { on: false, password }) }))),
         r.page())))));
-  if (focus) document.querySelector(`[data-key="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
+  document.querySelector(".sidebar nav").scrollTop = scroll;
+  if (!moved) {
+    for (const card of document.querySelectorAll(".approval")) {
+      if (!previous.has(card.getAttribute("aria-labelledby"))) card.classList.add("enter");
+    }
+  }
+  updateThemeButton();
+  if (focus) {
+    const el = document.querySelector(`[data-key="${CSS.escape(focus)}"]`);
+    el?.focus({ preventScroll: true });
+    if (cursor) el?.setSelectionRange(...cursor);
+  }
 }
 
 async function refresh(force) {
@@ -492,7 +693,13 @@ async function refresh(force) {
   try {
     data = await api("/api/state");
     offline = false;
-    if (unlocking && !data.pending.some((r) => r.id === unlocking)) { unlocking = ""; force = true; }
+    if (unlocking) {
+      const row = data.pending.find((r) => r.id === unlocking);
+      if (!row || data.frozen || guestOf(row.vmid)?.rules.root === "never") {
+        unlocking = "";
+        force = true;
+      }
+    }
   } catch (err) {
     if (err.status === 401) return showLogin();
     offline = true;
@@ -501,12 +708,29 @@ async function refresh(force) {
   timer = setTimeout(refresh, document.hidden ? 20000 : 3000);
 }
 addEventListener("visibilitychange", () => { if (!document.hidden && data) refresh(); });
-addEventListener("hashchange", () => { if (!data) return; unlocking = ""; problem = ""; menu(false); render(true); scrollTo(0, 0); });
-addEventListener("keydown", (e) => { if (e.key === "Escape") menu(false); });
+addEventListener("hashchange", () => {
+  if (!data) return;
+  unlocking = problem = "";
+  document.getElementById("dialog").close();
+  document.querySelector(".shell")?.classList.remove("open");
+  connectState.key = "";
+  connectState.guide = null;
+  render(true);
+  scrollTo(0, 0);
+});
 
+addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && document.querySelector(".shell.open") && !document.querySelector("dialog[open]")) menu(false);
+});
+matchMedia("(max-width: 60rem)").addEventListener("change", () => {
+  if (document.querySelector(".shell.open")) menu(false);
+});
 function showLogin() {
   clearTimeout(timer);
   data = null;
+  connectState.key = guestQuery = "";
+  connectState.guide = null;
+  opened.clear();
   shown = unlocking = problem = "";
   document.documentElement.lang = lang;
   document.title = t("title");
@@ -528,7 +752,8 @@ function showLogin() {
         } finally { submit.disabled = false; }
       },
     }, h("div", { class: "field" }, h("label", { for: "pw" }, t("password")), field, help), submit),
-    button(t("language"), switchLanguage, "ghost")));
+    h("div", { class: "login-controls" }, languageButton(), themeButton())));
+  updateThemeButton();
   field.focus();
 }
 

@@ -300,15 +300,22 @@ class Store:
         self.tasks.add(task)  # the event loop keeps only a weak reference
         task.add_done_callback(self.tasks.discard)
 
-    def set_mode(self, vmid: int, category: str, mode: str) -> None:
-        self.db.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?)", (vmid, category, mode))
-        self.event("rule", vmid, True, {"category": category, "mode": mode})
+    def set_modes(self, vmid: int, changes: dict[str, str]) -> None:
+        # A profile and its audit entries must take effect together.
+        with self.db:
+            for category, mode in changes.items():
+                self.db.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?)", (vmid, category, mode))
+                self._record("rule", vmid, True, {"category": category, "mode": mode})
+        self.notify()
 
     def event(self, verb: str, vmid: int | None, ok: bool, detail: dict) -> None:
+        self._record(verb, vmid, ok, detail)
+        self.notify()
+
+    def _record(self, verb: str, vmid: int | None, ok: bool, detail: dict) -> None:
         self.db.execute("INSERT INTO events (ts, verb, vmid, ok, detail) VALUES (?,?,?,?,?)",
                         (time.time(), verb[:60], vmid, int(ok), json.dumps(detail)[:2000]))
         self.db.execute("DELETE FROM events WHERE n <= (SELECT max(n) FROM events) - ?", (KEEP_EVENTS,))
-        self.notify()
 
     def expire(self) -> None:
         now = time.time()
@@ -674,13 +681,28 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
 
     async def rule(request: Request) -> Response:
         data = await body(request)
-        vmid, category, mode = data.get("vmid"), data.get("category"), data.get("mode")
-        if type(vmid) is not int or not isinstance(category, str) or category not in store.rules(vmid) \
-                or mode not in (SNAPSHOT_MODES if category == "snapshot" else CATEGORIES[category][1]):
+        vmid = data.get("vmid")
+        if type(vmid) is not int:
             return error("invalid", 400)
-        if STRICTNESS[mode] < STRICTNESS[store.rules(vmid)[category]] and (fail := await confirm(request, data)):
+        current = store.rules(vmid)
+        if "modes" in data:
+            changes = data["modes"]
+            if not isinstance(changes, dict) or not changes or "category" in data or "mode" in data:
+                return error("invalid", 400)
+            if data.get("before") != current:
+                return error("rules_changed", 409)
+        elif isinstance(data.get("category"), str):
+            changes = {data["category"]: data.get("mode")}
+        else:
+            return error("invalid", 400)
+        for category, mode in changes.items():
+            if category not in current or mode not in (SNAPSHOT_MODES if category == "snapshot" else CATEGORIES[category][1]):
+                return error("invalid", 400)
+        if any(STRICTNESS[m] < STRICTNESS[current[c]] for c, m in changes.items()) and (fail := await confirm(request, data)):
             return fail
-        store.set_mode(vmid, category, mode)
+        if store.rules(vmid) != current:  # password verification can yield to another admin
+            return error("rules_changed", 409)
+        store.set_modes(vmid, changes)
         return JSONResponse({"ok": True})
 
     async def notify(request: Request) -> Response:
