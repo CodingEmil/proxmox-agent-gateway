@@ -1,0 +1,33 @@
+[Unit]
+Description=Website of the Proxmox MCP gateway (approvals, rules, history)
+After=network.target nftables.service
+Before=proxmox-mcp.service
+
+[Service]
+EnvironmentFile=-/etc/proxmox-mcp/env
+User=proxmox-mcp-web
+StateDirectory=proxmox-mcp-web
+# The MCP server checks the emergency stop file in here, the database is readable only for this user
+StateDirectoryMode=0711
+RuntimeDirectory=proxmox-mcp-web
+LoadCredential=approval_key:/etc/proxmox-mcp/approval_key
+LoadCredential=web_password:/etc/proxmox-mcp/web_password
+# Empty as long as guest control is not set up (pve-mcp guest-control)
+LoadCredential=guest_token:/etc/proxmox-mcp/guest_token
+# For the instructions that connect an AI client
+LoadCredential=bearer:/etc/proxmox-mcp/bearer
+LoadCredential=key:/etc/proxmox-mcp/server.key
+ExecStartPre=+/usr/local/sbin/proxmox-mcp-filter
+ExecStart=/opt/proxmox-mcp/bin/python -B /opt/proxmox-mcp/web.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

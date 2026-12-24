@@ -9,12 +9,12 @@
 <text x="72.4" y="64.7" textLength="33.6" lengthAdjust="spacingAndGlyphs" font-weight="700">NAME</text>
 <text x="181.6" y="64.7" textLength="16.8" lengthAdjust="spacingAndGlyphs" font-weight="700">IP</text>
 <text x="307.6" y="64.7" textLength="25.2" lengthAdjust="spacingAndGlyphs" font-weight="700">PVE</text>
-<text x="383.2" y="64.7" textLength="50.4" lengthAdjust="spacingAndGlyphs" font-weight="700">ZUGANG</text>
+<text x="383.2" y="64.7" textLength="50.4" lengthAdjust="spacingAndGlyphs" font-weight="700">ACCESS</text>
 <text x="500.8" y="64.7" textLength="25.2" lengthAdjust="spacingAndGlyphs" font-weight="700">SSH</text>
 <text x="626.8" y="64.7" textLength="50.4" lengthAdjust="spacingAndGlyphs" font-weight="700">BROKER</text>
-<text x="694.0" y="64.7" textLength="50.4" lengthAdjust="spacingAndGlyphs" font-weight="700">SCHUTZ</text>
-<text x="761.2" y="64.7" textLength="109.2" lengthAdjust="spacingAndGlyphs" font-weight="700">LETZTER CHECK</text>
-<text x="912.4" y="64.7" textLength="109.2" lengthAdjust="spacingAndGlyphs" font-weight="700">LETZTES AUDIT</text>
+<text x="694.0" y="64.7" textLength="50.4" lengthAdjust="spacingAndGlyphs" font-weight="700">LOCKED</text>
+<text x="761.2" y="64.7" textLength="84.0" lengthAdjust="spacingAndGlyphs" font-weight="700">LAST CHECK</text>
+<text x="912.4" y="64.7" textLength="84.0" lengthAdjust="spacingAndGlyphs" font-weight="700">LAST AUDIT</text>
 <text x="22.0" y="85.7" textLength="1117.2" lengthAdjust="spacingAndGlyphs" fill="#8b949e">─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</text>
 <text x="22.0" y="106.7" textLength="25.2" lengthAdjust="spacingAndGlyphs" font-weight="700">110</text>
 <text x="72.4" y="106.7" textLength="25.2" lengthAdjust="spacingAndGlyphs">web</text>
@@ -67,12 +67,12 @@
 <text x="761.2" y="190.7" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#8b949e">-</text>
 <text x="912.4" y="190.7" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#8b949e">-</text>
 <text x="22.0" y="232.7" textLength="8.4" lengthAdjust="spacingAndGlyphs" font-weight="700">5</text>
-<text x="38.8" y="232.7" textLength="92.4" lengthAdjust="spacingAndGlyphs">LXCs gesamt</text>
-<text x="148.0" y="232.7" textLength="8.4" lengthAdjust="spacingAndGlyphs">•</text>
-<text x="173.2" y="232.7" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950" font-weight="700">3</text>
-<text x="190.0" y="232.7" textLength="277.2" lengthAdjust="spacingAndGlyphs">verbunden (1 ops, 2 unprivileged)</text>
-<text x="484.0" y="232.7" textLength="8.4" lengthAdjust="spacingAndGlyphs">•</text>
-<text x="509.2" y="232.7" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#8b949e">2</text>
-<text x="526.0" y="232.7" textLength="67.2" lengthAdjust="spacingAndGlyphs">isoliert</text>
+<text x="38.8" y="232.7" textLength="109.2" lengthAdjust="spacingAndGlyphs">LXCs in total</text>
+<text x="164.8" y="232.7" textLength="8.4" lengthAdjust="spacingAndGlyphs">•</text>
+<text x="190.0" y="232.7" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950" font-weight="700">3</text>
+<text x="206.8" y="232.7" textLength="277.2" lengthAdjust="spacingAndGlyphs">connected (1 ops, 2 unprivileged)</text>
+<text x="500.8" y="232.7" textLength="8.4" lengthAdjust="spacingAndGlyphs">•</text>
+<text x="526.0" y="232.7" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#8b949e">2</text>
+<text x="542.8" y="232.7" textLength="67.2" lengthAdjust="spacingAndGlyphs">isolated</text>
 </g>
 </svg>

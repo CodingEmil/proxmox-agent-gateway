@@ -11,6 +11,7 @@
   <a href="#how-it-works">How it works</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#everyday-use">Everyday use</a> ·
+  <a href="#the-website">Website</a> ·
   <a href="#tools">Tools</a> ·
   <a href="#security-model">Security model</a> ·
   <a href="#comparison">Comparison</a>
@@ -25,8 +26,12 @@ You decide per container what the AI may do:
 | Level | In the wizard | What the AI can do | Example |
 |---|---|---|---|
 | Not connected | | See status, metrics and backups only | Is `media` covered by a backup? |
-| `unprivileged` | Diagnose | Also run commands as a normal user, without root, and read the system log if you allow it | Why is the disk in `web` full? |
-| `ops` | Wartung | Also restart services, install and repair updates, find large folders, free disk space and manage Docker Compose | Restart the stack in `app` |
+| `unprivileged` | Diagnosis | Also run commands as a normal user, without root, and read the system log if you allow it | Why is the disk in `web` full? |
+| `ops` | Maintenance | Everything from Diagnosis, plus restart services, install and repair updates, update apps from community scripts, find large folders, free disk space and manage Docker Compose | Restart the stack in `app` |
+
+On the [website of the gateway](#the-website) you allow or deny what matters: app updates and every single root command wait there for your answer.
+
+A fourth choice, `Fixed actions only` (`ops, no shell`), allows the maintenance actions but no commands of the AI's own. Use it for containers with storage that cannot be locked, for example a NAS share.
 
 `pve-mcp status` shows who has access to what. The overview also appears whenever you open a root shell on the gateway:
 
@@ -34,13 +39,13 @@ You decide per container what the AI may do:
 
 | Column | Meaning |
 |---|---|
-| `ZUGANG` | Level from the table above. `-` means not connected, `none (self)` is the gateway. |
+| `ACCESS` | Level from the table above. `-` means not connected, `none (self)` is the gateway. |
 | `SSH` · `BROKER` | Result of the last check: `✓` works, `✗` failed, `·` not checked or not used |
-| `SCHUTZ` | Number of folders locked for the AI |
-| `LETZTER CHECK` | Last connection test, by `pve-mcp add` or `pve-mcp check` |
-| `LETZTES AUDIT` | Last action by the AI in this container and whether it succeeded |
+| `LOCKED` | Number of folders locked for the AI |
+| `LAST CHECK` | Last connection test, by `pve-mcp add` or `pve-mcp check` |
+| `LAST AUDIT` | Last action by the AI in this container and whether it succeeded |
 
-The command line tool speaks German. The MCP tools and this documentation are in English.
+The installer, the command line and the website speak English and German. The installer asks which one you want, `pve-mcp language de` changes it later.
 
 ## How it works
 
@@ -49,11 +54,13 @@ The command line tool speaks German. The MCP tools and this documentation are in
 - **Monitoring** uses the Proxmox API with a read-only token.
 - **Shell access** goes from the gateway directly into the container over SSH, never through the host.
 - **Maintenance** uses a second key and a small broker in the container that accepts only fixed actions.
+- **Approvals** are made on a website that runs as a user of its own. The part the AI talks to can ask, but not answer.
 - **Everything else is refused.** The AI can list a container that is not connected, but cannot open a shell in it.
 
 | From | To | Port |
 |---|---|---|
 | AI client | Gateway | TCP 8443 |
+| Your browser | Website of the gateway | TCP 8444 |
 | Gateway | Proxmox VE | TCP 8006 |
 | Gateway | Proxmox Backup Server (optional) | TCP 8007 |
 | Gateway | Connected containers | TCP 22 |
@@ -66,37 +73,38 @@ Paste this into the **Proxmox host shell** as root:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-agent-gateway/master/install.sh)"
 ```
 
-The script asks for container number, storage, network and the computers that may connect, then does the rest:
+The script asks for language, container number, storage and network, then does the rest:
 
 - creates a small unprivileged Debian 13 container (1 core, 512 MB RAM, 4 GB disk)
 - installs the gateway in it with new keys and a TLS certificate
 - creates the user `ai-agent@pve` with a token that can only read (`PVEAuditor`)
 - checks everything with `pve-mcp doctor`
+- asks whether the AI may request to start, stop and resize guests, and creates a separate token for that
+- sets up the website and prints its address and password
 - lets you tick the containers the AI may enter and connects them one after another, without pasting keys
 
 The list shows running, unprivileged Debian and Ubuntu containers on this host. The script places the temporary key through `pct exec` and installs `openssh-server` if it is missing. For containers on other cluster nodes, use `pve-mcp add` on the gateway.
 
-On the host it leaves only the container, its Debian template and the API user. If a step fails, it removes the token and offers to delete the unfinished container.
+On the host it leaves only the container, its Debian template, the API users and a role. If a step fails, it removes the token and offers to delete the unfinished container.
 
 Give the gateway a fixed IP address, because its certificate and keys are tied to it. The certificate is valid for ten years. For a new address, install a new gateway.
 
-Enter the IP address of the computer running your AI client, or `alle` to allow every address. With `alle`, only the bearer secret protects the gateway, so never forward its port to the internet. To change this later, edit `MCP_ALLOWED_CLIENTS` in `/etc/proxmox-mcp/env` (`*` means all) and run `systemctl restart proxmox-mcp`.
+Every device in your home network can reach the gateway, a long random password protects it. Never forward its ports to the internet. To let in only some computers, set `MCP_ALLOWED_CLIENTS` in `/etc/proxmox-mcp/env` to their addresses and run `systemctl restart proxmox-mcp`.
 
-At the end the script helps you [connect your AI client](#connect-your-ai-client) and prints the command that shows the bearer secret.
+At the end the script prints the address and password of the website. There you [connect your AI client](#connect-your-ai-client).
 
 <details>
-<summary>Try a local checkout, or uninstall</summary>
+<summary>Uninstall, or try a local checkout</summary>
 
 From a checkout on the host, `bash install.sh` installs the files of that checkout instead of the version on GitHub.
 
-To remove a gateway, first disconnect its containers with `pve-mcp remove`. Then run this on the host, here for container 200:
+To remove everything, run this in the **Proxmox host shell**:
 
 ```bash
-pct stop 200
-pct destroy 200
-pveum user token remove ai-agent@pve gw200
-pveum user delete ai-agent@pve   # only if no other gateway uses it
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-agent-gateway/master/install.sh)" bash uninstall
 ```
+
+It disconnects all containers, lifts the folder locks, deletes the gateway and removes its API users and role, unless another gateway uses them. Containers with `Diagnosis` cannot be cleaned up from outside. Run `pve-mcp remove <number>` for them first if the users `ai-ops` should not stay there.
 
 </details>
 
@@ -132,11 +140,13 @@ cd proxmox-agent-gateway
 install -d -m 0755 /etc/proxmox-mcp /opt/proxmox-mcp
 python3 -m venv /opt/proxmox-mcp
 /opt/proxmox-mcp/bin/pip install 'mcp>=1,<2' uvicorn
-install -m 0644 server.py /opt/proxmox-mcp/
+install -d -m 0755 /opt/proxmox-mcp/web
+install -m 0644 server.py web.py guests.py connect.py /opt/proxmox-mcp/
+install -m 0644 web/* /opt/proxmox-mcp/web/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
 ln -sf /usr/local/sbin/pve-mcp /usr/bin/pve-mcp   # `pct enter` has no /usr/local/sbin in PATH
-install -m 0644 proxmox-mcp.service /etc/systemd/system/
+install -m 0644 proxmox-mcp.service proxmox-mcp-web.service proxmox-mcp-check.service proxmox-mcp-check.timer /etc/systemd/system/
 install -m 0640 env.example /etc/proxmox-mcp/env
 # Show the container overview in every new root shell
 grep -qs 'pve-mcp status' /root/.bashrc || echo '[[ $- == *i* ]] && timeout --foreground 10 pve-mcp status' >> /root/.bashrc
@@ -182,7 +192,7 @@ nano /etc/proxmox-mcp/pve.pem    # paste the certificate from step 1
 | `PVE_SERVER_HOSTNAME` | Name in the Proxmox certificate, usually the node name such as `pve` |
 | `MCP_HOST_IP` | IP address of the gateway |
 | `MCP_ALLOWED_HOSTS` | Replace the example IP with the gateway IP, keep the `127.0.0.1` and `localhost` entries |
-| `MCP_ALLOWED_CLIENTS` | IPv4 addresses of the computers running your AI client. Keep `127.0.0.1`. A firewall rule blocks everyone else. `*` alone allows every address, so only the bearer protects the gateway. |
+| `MCP_ALLOWED_CLIENTS` | Who may reach the MCP server: `lan` for private networks, or a list of addresses. A firewall rule blocks everyone else. `*` allows every address, so only the bearer protects the gateway. |
 
 If Proxmox uses its own certificate, for example from Let's Encrypt, put the CA of that certificate into `pve.pem` instead.
 
@@ -190,7 +200,8 @@ If Proxmox uses its own certificate, for example from Let's Encrypt, put the CA 
 
 ```bash
 systemctl daemon-reload
-systemctl enable --now proxmox-mcp.service
+pve-mcp web-password    # sets up the website and prints its password
+systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
 pve-mcp doctor
 ```
 
@@ -200,21 +211,14 @@ pve-mcp doctor
 
 ### Connect your AI client
 
-Run this in the gateway, for example after `pct enter 200` on the host:
+Open the website of the gateway and click **Connect AI**. The installer prints the address and the password.
 
-```bash
-pve-mcp client-config
-```
+Choose **Copy prompt** and paste it into your trusted AI agent. The prompt asks the agent to configure the MCP server and trust the gateway certificate. The preview hides the access password. The copied prompt contains it, so keep it private.
 
-Choose your program: Claude Code, Codex, Pi, Mistral Vibe, Cursor, VS Code or Claude Desktop. Then choose how to set it up:
-
-- **Prompt for the agent:** paste it into the program and the agent does the setup. You enter the bearer secret yourself in a separate terminal, so it never ends up in the chat. Not available for Claude Desktop.
-- **Step-by-step guide** for Windows or for macOS and Linux.
-
-Both contain the CA certificate and the exact commands. Neither prints the bearer secret. To see it, run `cat /etc/proxmox-mcp/bearer` in the gateway. To skip the menus, pass both choices, for example `pve-mcp client-config codex prompt`.
+Then ask your AI: *Which containers are running on my Proxmox?* Monitoring now works for the whole cluster. For work inside a container, connect it as described below.
 
 <details>
-<summary>Other MCP clients</summary>
+<summary>Other MCP clients, by hand</summary>
 
 | Setting | Value |
 |---|---|
@@ -225,7 +229,39 @@ Both contain the CA certificate and the exact commands. Neither prints the beare
 
 </details>
 
-Then ask your AI to list the Proxmox nodes. Monitoring now works for the whole cluster. For a shell inside a container, connect it as described next.
+## The website
+
+<img src="assets/website.png" width="100%" alt="Requests to update an app, change VM memory and run a root command, with the exact command and target IDs">
+
+Open `https://<GATEWAY_IP>:8444` on your computer or phone. The installer prints the password. The browser warns once, because the certificate comes from your own gateway. The page speaks English and German.
+
+- **Requests** shows the target name and ID, the proposed changes and the exact command for root access. Select the guest name to review its rules.
+- **All guests** lets you search by name or ID. Select a guest to see its access level, permissions and protected folders. Guests marked **Proxmox only** have no access configured inside the guest.
+- **Connect AI** walks you through the setup prompt, connection test and container enrollment. The optional host journal section explains how to grant or revoke read access on the Proxmox host.
+- **Notifications:** a message to your phone when something waits for you. It uses the free app [ntfy](https://ntfy.sh) and only says that something is waiting, never what or where. A button in the message opens the website. Set `MCP_NTFY_SERVER` in `/etc/proxmox-mcp/env` to use your own server.
+- **History:** everything the AI has done, and what you have answered.
+- **Emergency stop:** locks the AI out of all containers at once.
+
+| Kind of action | Default | Can be changed to |
+|---|---|---|
+| Restarts | without asking | always ask, never |
+| System updates, repair, cleanup | without asking | always ask, never |
+| App updates (community scripts, `docker compose up`) | always ask | without asking, never |
+| Root commands | always ask | never |
+| Start a container or VM | always ask | without asking, never |
+| Shut down, restart or switch off a container or VM | always ask | never |
+| Change memory and CPU | always ask | never |
+
+You set this for each container. Root commands are never automatic, and each one needs your password again. In containers with `Fixed actions only` they are off.
+
+Open **Permission profile** on a guest to change several rules together. **Diagnosis only** blocks all listed actions. **Ask first** requires approval for each action. **Automatic** allows the actions that support it without asking and requests approval for the rest. Blocked root commands remain blocked. Profiles leave shell access, log access, snapshot settings and running jobs unchanged. Review the proposed changes before applying them. Granting more access requires your password.
+
+**Containers and VMs as a whole.** The last three rows also cover guests that are not connected, VMs included. The AI cannot get into those, but it can ask to start them or to give them more memory. The request shows the old and the new value. This needs a token of its own, which only the website can read. The installer offers to set it up, `pve-mcp guest-control` does it later. The gateway cannot switch itself off.
+
+An unanswered request expires after 24 hours. Private networks can open the website by default. Set `MCP_WEB_CLIENTS` in `/etc/proxmox-mcp/env` to a list of addresses for less, and never forward the port to the internet. New password: `pve-mcp web-password` on the gateway.
+
+> [!IMPORTANT]
+> Do not give the password to the AI, and do not save it in a browser that the AI can control.
 
 ## Everyday use
 
@@ -235,11 +271,21 @@ Then ask your AI to list the Proxmox nodes. Monitoring now works for the whole c
 pve-mcp add
 ```
 
-The container must be an unprivileged Debian or Ubuntu LXC with `openssh-server`. The wizard shows one line to paste into the container's root console. Compare the fingerprint, then choose what the AI may do:
+The container must be an unprivileged Debian or Ubuntu LXC with `openssh-server`. The wizard shows one line to paste into the container's root console. Compare the fingerprint. The wizard then looks at the container, recognizes the apps in it and proposes what to allow and what to lock. Press Enter to accept, or choose `Customize` to decide on every folder:
 
-<img src="assets/wizard.svg" width="760" alt="The pve-mcp add wizard asks for the access level and suggests folders to lock">
+<img src="assets/wizard.svg" width="760" alt="The pve-mcp add wizard recognizes Immich, locks photos, database and passwords and asks whether to accept">
 
-Mounted storage, home directories and folders with readable secrets are preselected. Folders marked `□ offen` keep their normal Linux permissions. The wizard also asks whether the AI may read the logs of this container. Choose `Nein` if they contain credentials or private data. To change or unlock something later, run the wizard again for the same container.
+**When in doubt, a folder is locked.** Updates, restarts and Compose logs work without reading it. The wizard recognizes apps and folders in five ways:
+
+- **Docker** reports which folders each app really uses, also when the Compose file only says `${UPLOAD_LOCATION}`.
+- **Community scripts** leave an updater behind that names the app. Every app from [community-scripts.org](https://community-scripts.org) is recognized this way.
+- **A list of known apps** such as Immich, Nextcloud, Paperless, Vaultwarden and Jellyfin explains what is in them. It also covers installations without Docker. An app that is not on the list is locked all the same.
+- **File endings** are counted to recognize photos, documents or databases. No file is opened, and no file name leaves the container.
+- **Storage** mounted from the host or a NAS. If it cannot be locked inside the container, the wizard proposes `Fixed actions only`.
+
+The gateway checks once a day whether new folders have appeared that nobody has decided on. `pve-mcp status` then tells you to run `pve-mcp add` again.
+
+The wizard also asks whether the AI may read the logs of this container. Choose `No` if they contain credentials or private data. To change or unlock something later, run the wizard again for the same container.
 
 <details>
 <summary>What happens in the background</summary>
@@ -276,8 +322,8 @@ To skip the questions about rights and folders, pass them as options:
 pve-mcp add 121 --ops --compose app=/opt/app --protect /opt/secret --yes
 ```
 
-- A folder that overlaps a managed Compose project cannot be locked as a whole. Its `.env`, `*.key` and `*.pem` files are locked individually, up to two levels deep.
-- Bind mounts owned by a host user cannot be locked from inside the container. The wizard warns you. Use host permissions instead.
+- The folder of a managed Compose project cannot be locked as a whole, but its subfolders can. The wizard locks them by default, for example `library` and `postgres` of Immich. `.env`, `*.key` and `*.pem` files are locked individually, up to two levels deep.
+- Bind mounts owned by a host user, NFS and SMB shares and ZFS datasets without ACLs cannot be locked from inside the container. The wizard then proposes access without a shell. With `--yes` this happens only together with `--ops`, otherwise it prints a warning. `--no-shell` chooses it directly.
 - `--ip 198.51.100.10` helps if discovery fails, `--deny-logs` locks the system journal and Compose logs for the AI. `--yes` never grants more log access than before: only the wizard opens the journal or lifts a lock.
 - Privileged LXCs, the gateway itself and entries marked `none` are rejected.
 - If the final check fails, the entry is already saved. Fix the connection and repeat `pve-mcp check 110`.
@@ -295,13 +341,34 @@ bash enroll-ct.sh --mcp-ip 192.0.2.157 \
   --pubkey "$(cat ai_ops_key.pub)" --protect /opt/secret
 ```
 
-For maintenance, place `ct-ops-broker` and `broker_key.pub` alongside the installer and append `--ops --broker-pubkey "$(cat broker_key.pub)" --compose app=/opt/app`. Never copy private keys. The journal stays locked unless you append `--allow-journal`.
+This gives access for diagnosis. Maintenance needs a key that belongs to this container, use the wizard for that. The journal stays locked unless you append `--allow-journal`.
 
 On the gateway, verify and pin the reported key as `<target-ip> ssh-ed25519 <key>` in `ct_known_hosts`. Register the VMID, host, tier and matching policy in `targets.json`, then run `pve-mcp check 110`. [targets.example.json](targets.example.json) shows the format.
 
 </details>
 
-After a gateway update, run `pve-mcp add` once more for each connected container. Only then does it get the new broker and the log access you choose. Until then the container keeps the old rules, including journal access it already had. `pve-mcp doctor` lists the containers that are still missing this step.
+### Update everything
+
+```bash
+pve-mcp upgrade
+```
+
+It shows what is new, updates the gateway and then every connected container with maintenance rights. Your rights, locked folders and keys stay as they are. If the new version does not start, the old one comes back by itself. `pve-mcp upgrade --check` only looks.
+
+Containers with `Diagnosis` have no maintenance access, so nothing can update them from outside. The command lists them, run `pve-mcp add` there once. `pve-mcp doctor` also shows containers that are not up to date.
+
+<details>
+<summary>Your gateway does not know the command yet</summary>
+
+Run this once in the gateway container:
+
+```bash
+python3 -c "import urllib.request as u; exec(u.urlopen('https://raw.githubusercontent.com/CodingEmil/proxmox-agent-gateway/master/pve-mcp').read())" upgrade
+```
+
+It also sets up the website and prints its password. After that, run `pve-mcp add` once for each connected container. From then on `pve-mcp upgrade` does everything.
+
+</details>
 
 ### All commands
 
@@ -310,19 +377,23 @@ After a gateway update, run `pve-mcp add` once more for each connected container
 | `pve-mcp add [VMID]` | Connect a container, or change its rights and locked folders |
 | `pve-mcp status` | Show all containers with rights, connection and last AI action (`--json` for scripts) |
 | `pve-mcp check VMID` | Test the connection to a container (`--all` for every one) |
-| `pve-mcp remove VMID` | Disconnect a container and delete the AI users in it |
+| `pve-mcp remove VMID` | Disconnect a container and delete the AI users in it (`--all` for every one) |
 | `pve-mcp freeze` | **Emergency stop:** lock the AI out of all containers at once. Monitoring keeps running. |
 | `pve-mcp unfreeze` | Lift the emergency stop |
 | `pve-mcp doctor` | Check the whole gateway |
-| `pve-mcp client-config [APP]` | Connect an AI client: guide or ready-made prompt for the agent |
+| `pve-mcp client-config` | Show where to connect an AI client, and the settings for doing it by hand |
+| `pve-mcp upgrade` | Update the gateway and all connected containers (`--check` only looks) |
+| `pve-mcp web-password` | Set up the website or give it a new password (`--ask` to choose it yourself) |
+| `pve-mcp guest-control` | Let the AI ask to start, stop and resize containers and VMs, and make snapshots before changes (`--remove` turns it off) |
+| `pve-mcp language en` | Change the language of the command line (`en` or `de`) |
 | `pve-mcp token-help` | Print the commands for Proxmox tokens with minimal rights |
 | `pve-mcp pbs-init` | Connect a Proxmox Backup Server (optional, read-only) |
 
-After `remove`, existing ACL entries can remain in the container. `remove --keep-users` clears only the gateway records and leaves the AI users and their keys in the container.
+`remove --keep-users` clears only the gateway records and leaves the AI users and their keys in the container.
 
 ## Tools
 
-All **28 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
+All **33 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
 
 ### Cluster monitoring · 15
 
@@ -379,18 +450,32 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 |---|---|---|
 | `run_in_container(vmid, command)` | Exit code, `request_id` and bounded output as `ai-ops`. Reads the system journal with `journalctl` if you allowed it. Maximum 2,000 command characters, long output keeps the end. Blocked during `FREEZE`. | `unprivileged` or `ops` |
 
-### Safe maintenance broker · 8
+### Safe maintenance broker · 11
+
+All changes follow the rules on the [website](#the-website). If one has to wait for you, the tool returns `state: waiting_for_approval` with a `job_id`.
 
 | Signature | Action | Access |
 |---|---|---|
 | `restart_service(vmid, service)` | Restart a systemd service subject to protected-unit and alias checks. Looks again after 5 seconds: `healthy=false` reports a failure or crash loop, with the last log lines if journal access is allowed | `ops` |
 | `update_container(vmid, dry_run=False)` | Noninteractive `apt-get update` & `upgrade` with pre/post `systemctl --failed` diff (`dry_run=True` runs read-only `apt-get -s upgrade`) | `ops` |
+| `update_app(vmid, dry_run=False)` | Run the official updater of an app installed with a [community script](https://community-scripts.org), with old and new versions in the result. Only if you allowed it for this container (`dry_run=True` shows the app and its versions) | `ops` |
 | `compose_action(vmid, project, action, service="", dry_run=False, since="", lines=80)` | Run `ps`, `logs`, `pull`, `up` or `restart` with pre/post service & container diff (`dry_run=True` previews images & running services without leaking `.env`). `since` (`30m`, `24h`) and `lines` (up to 500) apply to `logs` | `ops` |
 | `docker_status(vmid)` | All Docker containers, also outside registered projects: state, exit code, OOM kill, restarts, health. Never environment variables | `ops` |
 | `disk_usage(vmid, path="/")` | Largest folders and files below `path` seen as root (names and sizes only), free space, inodes, journal and Docker usage. Skips locked folders, also when they are bind-mounted at a second path, and hides names inside `/root` and `/home/<user>` | `ops` |
 | `cleanup(vmid, target, dry_run=True)` | Free space in `apt` (package cache), `journal` (archived logs older than 14 days, only with journal access) or `docker` (untagged images and build cache, never volumes). After a Compose update the previous image is untagged: cleaning up removes the local way back. Only previews unless `dry_run=False` | `ops` |
 | `repair_packages(vmid)` | Finish an interrupted package update (`dpkg --configure -a`, `apt-get -f install`), never removes packages | `ops` |
+| `job_status(vmid, job_id="")` | State of a change that waits for approval or takes long: `waiting_for_approval`, `running`, `finished` with the full result, `denied`, `expired` or `interrupted`. Waits up to 40 seconds. Without `job_id` it reports the last job | `ops` |
+| `run_as_root(vmid, command, reason)` | Ask for one command as root, for example to edit a configuration file. Runs only after you have read and allowed exactly this command on the website | `ops` + approval |
 | `check_container_policy(vmid)` | Check account groups, ACLs, parent directories and Compose permissions | `ops` |
+
+**Long changes run as jobs.** `update_container`, `update_app`, `repair_packages` and Compose `pull` and `up` run in their own systemd unit inside the container, for up to one hour, app updates for up to three. They survive a lost connection and a restart of the gateway. The tool waits up to 40 seconds and returns the result, or `state: running` with a `job_id` for `job_status`. While a job runs, the broker refuses other changes in that container. `pve-mcp freeze` does not stop a running job.
+
+### Containers and VMs from the outside · 2
+
+| Signature | Action | Access |
+|---|---|---|
+| `guest_power(vmid, action, reason)` | `start`, `shutdown`, `reboot` or `stop` (like pulling the plug) a container or VM, also one that is not connected | approval |
+| `set_guest_resources(vmid, reason, memory_mib=0, cores=0)` | Change memory and CPU cores. `after_restart: true` means a VM needs a restart | approval |
 
 ### MCP prompts & resources · 3 + 2
 
@@ -406,7 +491,9 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 
 **Folder locks are enforced by Linux.** Enrollment rejects symlinks, paths owned by `ai-ops` and parent directories writable by that account. It applies `setfacl -m u:ai-ops:---` to each protected path and tests read denial. Protect alternate paths to the same data separately.
 
-**Log access is a choice per container.** If you answer yes in the wizard, `ai-ops` joins the group `systemd-journal` and can read the journal of its own container, but not the one of the host. Containers connected before this question existed keep their Compose logs, the journal stays locked until you answer it. Logs can contain credentials and personal data that the redaction does not recognize, and they are sent to your AI provider. Through `run_in_container` the AI can read the journal in any encoding, so there the redaction is no barrier. `deny_logs` covers the journal, Compose logs and the log lines of `restart_service`. It does not cover log files that every user can read, such as `/var/log/dpkg.log` or the log folder of an app: lock those with `--protect`.
+**No detour over the network.** A locked database folder is useless if the AI can log in to the database. Inside the container `ai-ops` is therefore cut off from Docker networks and from the usual database ports (`ai-ops-firewall.service`, nftables). Other ports on `localhost` stay reachable for health checks. Bridges with a name of their own and databases on unusual ports are not covered. Passwords written directly into a Compose file make the file unreadable for `ai-ops`.
+
+**Log access is a choice per container.** If you answer yes in the wizard, `ai-ops` joins the group `systemd-journal` and can read the journal of its own container, but not the one of the host. Containers connected before this question existed keep their Compose logs, the journal stays locked until you answer it. Logs can contain credentials and personal data that the redaction does not recognize, and they are sent to your AI provider. Through `run_in_container` the AI can read the journal in any encoding, so there the redaction is no barrier. `deny_logs` covers the journal, Compose logs and the log lines of `restart_service`. It also locks the folders in `/var/log`, where many apps write their own logs. It does not cover single files such as `/var/log/dpkg.log`, or folders that appear later.
 
 **Commands have limits.** The forced command `ai-ops-exec` attempts `ulimit -u 64` after the UID switch, applies a 60-second timeout with a 5-second kill grace period and attempts stray-process cleanup. The gateway also bounds capture and serializes work per VMID.
 
@@ -415,17 +502,35 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 
 **Maintenance runs as root inside the target.** A separate key forces `ai-broker` (new UID **49151**) through sudo into `ct-ops-broker`. The broker allowlists verbs and Compose projects. Service restarts use a denylist for protected units. Review what each service or Compose project executes before granting `ops`.
 
-**Emergency kill-switch & Anti-SSRF.** `pve-mcp freeze` creates `/etc/proxmox-mcp/FREEZE` (`0644 root:root`), checked fail-closed via `os.stat` on every SSH/broker call without restarting the gateway (monitoring stays online; running operations are not aborted). Target entries in `targets.json` must be literal IPv4 addresses — hostnames, loopback/link-local ranges, the gateway IP, `PVE_HOST` and discovered cluster node IPs are refused fail-closed.
+**The AI cannot approve itself.** The website is a separate process with its own user, password and key. The MCP server hands in requests over a Unix socket that offers no way to answer them. The website signs every change: the exact action, the container and an expiry time of ten minutes. The broker in the container checks this signature before it starts anything, and each container has a key of its own. An approval works once. So even a compromised MCP server can change nothing that your rules do not allow. If the website is not running, all changes are refused.
+
+**Updates use the same lock.** `pve-mcp upgrade` runs as root on the gateway, signs the new broker with the key of each container and hands it over through the old one. The MCP server cannot do that. The new version comes from this repository on GitHub over HTTPS, like the installer.
+
+**Power, memory, CPU and snapshots use a token that the MCP server does not have.** Its role holds only `VM.Audit`, `VM.PowerMgmt`, `VM.Config.Memory`, `VM.Config.CPU` and `VM.Snapshot`, and `pve-mcp doctor` reports anything beyond that. The website process carries out these actions itself after your answer. If the configuration was changed in the meantime, Proxmox refuses the old request. By default the token covers all guests, `pve-mcp guest-control` shows how to limit it to some.
+
+**An approved root command can do everything in that container.** It can read locked folders, and the AI sees the output. The website shows the command exactly as it will run and refuses invisible characters, but it cannot judge it. An AI that controls your signed-in browser could click `Allow` for an app update. Root commands, looser rules and lifting the emergency stop therefore ask for the password again.
+
+**App updates run code from the internet.** `update_app` starts `/usr/bin/update` as root, exactly like you would by typing `update`. It downloads the current script of the community project. The AI can neither choose the script nor pass anything to it, and the broker accepts only an updater of the community scripts that nobody but root can change. Questions get their safe default. An app that insists on an answer has to be updated by hand. The wizard shows the permission in its proposal, `Customize` turns it off.
+
+**Emergency kill-switch & Anti-SSRF.** `pve-mcp freeze` creates `/etc/proxmox-mcp/FREEZE` (`0644 root:root`), the button on the website a file of its own. Both are checked fail-closed via `os.stat` on every SSH/broker call without restarting the gateway (monitoring stays online; running operations are not aborted). Target entries in `targets.json` must be literal IPv4 addresses — hostnames, loopback/link-local ranges, the gateway IP, `PVE_HOST` and discovered cluster node IPs are refused fail-closed.
 
 **Treat tool output as untrusted.** Filenames and logs can contain prompt injections. `sanitize_text()` (byte-identical on gateway and broker) truncates, strips invisible Unicode bidi/zero-width/tag characters and redacts secrets. Keep authorization in `targets.json`, SSH restrictions, ACLs and broker policy. Every SSH/broker call carries a 16-hex `request_id` correlated across gateway `/var/lib/proxmox-mcp/audit.jsonl` and target `/var/log/ct-ops-broker-audit.jsonl`.
 
-### Optional pre-change snapshots
+### Snapshots before changes
 
-Fresh enrollments default to `snapshot_before_change: false`. Enable it per VMID for package updates, package repair and Compose `pull` or `up`. A failed snapshot or a locked container (`lock` set) stops the operation fail-closed.
+Before updates, package repairs, `docker compose up` and root commands the website recommends a snapshot of the container. You decide:
 
-1. Scope a separate token to `/vms/<vmid>` with `VM.Snapshot` and `VM.Audit` (see `pve-mcp token-help`). Never grant `VM.Snapshot.Rollback`. Set `PVE_SNAP_TOKEN_ID` if the ID differs from `ai-snap@pve!snap`.
-2. Store the secret in `/etc/proxmox-mcp/snap_token`. Add `LoadCredential=snap_token:/etc/proxmox-mcp/snap_token` under `[Service]` in a systemd drop-in, reload systemd and restart the gateway service.
-3. Set the target flag to `true`. The gateway prunes matching `ai-` snapshots beyond `keep_snapshots` (default 5) only when at least 24 hours old, and skips pruning if `protection=1` is set on the guest. **Proxmox permits deletion with `VM.Snapshot`.** The age check lives in `server.py`.
+- When you allow something, it asks: **run with snapshot** or **without**. If none is possible, it warns you, says why, and you can run it anyway.
+- Changes that run without asking get a snapshot whenever that is possible. If it is not, for example while a backup is running, they wait for your answer this one time.
+- For each container you can set it to **automatic**, **always ask** or **never**.
+
+This needs guest control (the installer asks, or `pve-mcp guest-control`). Without it, changes that run without asking have no snapshot.
+
+- **An existing snapshot counts.** If there is a complete one from the last 24 hours, for example your nightly one, no new one is made. A rollback then also undoes everything that changed since. Backups (`vzdump` or PBS) are not snapshots and do not count.
+- **Old ones are deleted.** After three days the website deletes the snapshots that it has made, and no others.
+- **If you have chosen a snapshot and it fails, the change does not start.** The AI can ask again, and you can then run it without one.
+
+The AI has no access to snapshots: neither its token nor its tools can make, delete or roll back one.
 
 > [!WARNING]
 > **Keep off-host PBS backups and back up bind mounts separately.** Container snapshots exclude host bind mounts. Package upgrades and Compose deployments can break applications. Rollback stays human-only. An administrator can stop the CT, run `pct rollback <VMID> <snapshot>` and start it again from the Proxmox console.
@@ -445,20 +550,22 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 Run from the checkout on Linux or WSL. The standalone CLI check also works without a live cluster.
 
 ```bash
-python3 tests/selfcheck.py          # 16 broker, 15 CLI, 15 server and 3 installer checks
+python3 tests/selfcheck.py          # 18 broker, 17 CLI, 16 server and 3 installer checks
+python3 tests/web_test.py           # Website and approvals over real HTTPS, needs the packages mcp and uvicorn (14 checks)
 pve-mcp --selftest                  # Installed CLI only (14 checks)
 sudo python3 tests/container_test.py  # Real enrollment over SSH in throwaway Debian 12 and 13 containers (about 30 seconds)
-python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (28 tools, 3 prompts, 2 resources)
+python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (33 tools, 3 prompts, 2 resources)
 ```
 
 | Suite | Coverage |
 |---|---|
-| **Broker · 16** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff`, log tail and redaction, crash loop detection, `disk-usage` path policy, cleanup preview and `deny_logs` |
-| **CLI · 15** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup, wizard suggestions and log consent |
-| **Server · 15** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial, disk growth trend |
-| **Installer · 3** | `install.sh` copies existing files and writes every required setting, firewall rule for listed clients, all clients and invalid input, temporary key handling |
-| **Live** | Missing bearer rejection, MCP initialization, exact 28-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
-| **Container · 10** | Real `enroll-ct.sh`, SSH and broker: user rights, locked home, process cleanup with parallel connections, journal consent and its withdrawal, crash loop, protected units, bind mounts, cleanup, package repair, downgrade and uninstall. Not covered: Docker and the Proxmox API |
+| **Broker · 18** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff`, log tail and redaction, crash loop detection, `disk-usage` path policy, cleanup preview and `deny_logs`, jobs, app updates |
+| **CLI · 17** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup, wizard suggestions, log consent, upgrade and complete translation |
+| **Server · 16** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial, disk growth trend, snapshot reuse and job replies |
+| **Website · 14** | Login, cookies, foreign origins and hosts, guessing the password, automatic and approved actions, denial, signatures bound to action, container and time, rules, the blocks that connect AI clients, snapshots, notifications, starting and resizing guests against a small stand-in for the Proxmox API, emergency stop, website not running |
+| **Installer · 3** | `install.sh` copies existing files and writes every required setting, firewall rule for listed clients, all clients and invalid input, temporary key handling, uninstall |
+| **Live** | Missing bearer rejection, MCP initialization, exact 33-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
+| **Container · 19** | Real `enroll-ct.sh`, SSH and broker: user rights, locked home, process cleanup with parallel connections, journal consent and its withdrawal, crash loop, protected units, bind mounts, cleanup, package repair, locked data folders in a Compose project, jobs, app detection, app updates, signed root commands, upgrade, removal without a key, network guard, access without a shell, downgrade and uninstall. Not covered: Docker and the Proxmox API |
 
 `container_test.py` never runs on your Proxmox host or a real container. It needs a Linux machine or WSL with systemd and `apt install systemd-container debootstrap debian-archive-keyring`. The first run downloads the base images to `/var/cache/proxmox-mcp-test` (about 640 MB). `--keep` leaves the containers running for debugging.
 
@@ -469,10 +576,13 @@ Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses lo
 | Location | Role |
 |---|---|
 | [install.sh](install.sh) | Creates and sets up the gateway container from the Proxmox host |
-| [server.py](server.py) · [service](proxmox-mcp.service) · [filter](proxmox-mcp-filter) | HTTPS gateway, systemd credentials and nftables |
+| [server.py](server.py) · [service](proxmox-mcp.service) · [daily check](proxmox-mcp-check.timer) · [filter](proxmox-mcp-filter) | HTTPS gateway, systemd credentials and nftables |
+| [web.py](web.py) · [guests.py](guests.py) · [connect.py](connect.py) · [web/](web) · [service](proxmox-mcp-web.service) | Website: approvals, rules and history. Look based on [T3 Code](https://github.com/pingdotgg/t3code), [licenses](web/LICENSES.txt) of font and icons |
 | [pve-mcp](pve-mcp) · [enroll-ct.sh](enroll-ct.sh) · [ct-ops-broker](ct-ops-broker) | Gateway CLI, target installer and privileged maintenance |
 | [env.example](env.example) · [targets.example.json](targets.example.json) | Gateway configuration and per-VMID policy |
 | [tests/selfcheck.py](tests/selfcheck.py) | Offline and live verification |
+| [tests/web_test.py](tests/web_test.py) | Website and approvals end to end |
+| [tests/gateway_test.sh](tests/gateway_test.sh) | Installation, both services under systemd, upgrade and rollback, only on a CI runner |
 | [tests/container_test.py](tests/container_test.py) | Enrollment and broker in real throwaway containers |
 | [assets/render.py](assets/render.py) | Renders the terminal pictures above from the real CLI output |
 

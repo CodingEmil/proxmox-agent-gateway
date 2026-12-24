@@ -58,15 +58,17 @@ AUDITS = {"110": {"ts": "2026-05-04T09:40", "verb": "exec", "ok": True}, "121": 
 def main() -> None:
     rows = cli.build_rows(GUESTS, IPS, TARGETS, STATUS, AUDITS, "192.0.2.157")
     svg("status.svg", "pve-mcp status", cli.render_table(rows, True) + "\n\n" + cli.status_footer(rows, True))
-    items, locked, _ = cli.folder_choices(
-        {"/home/max": {"uid": 1000, "open": True, "secret": False}, "/mnt/photos": {"uid": 0, "open": True, "secret": False},
-         "/opt/vault": {"uid": 0, "open": True, "secret": True}, "/opt/web": {"uid": 0, "open": True, "secret": False}},
-        ["/mnt/photos"], [], [])
-    rights = [("Diagnose", "Befehle als normaler Benutzer, ohne root"),
-              ("Wartung", "zusätzlich Dienste neu starten, Updates, Docker Compose")]
+    folder = {"uid": 0, "open": True, "secret": False, "must": False, "nolock": False, "content": ""}
+    server, db = "ghcr.io/immich-app/immich-server:release", "ghcr.io/immich-app/postgres:14"
+    scan = {"folders": {p: folder for p in ("/opt/immich", "/opt/immich/postgres", "/mnt/photos", "/home/max")},
+            "compose": {"/opt/immich": True}, "script": "", "images": [server, db],
+            "mounts": [(server, "/data", "/mnt/photos"), (db, "/var/lib/postgresql/data", "/opt/immich/postgres")]}
+    compose = {"immich": "/opt/immich"}
+    items, locked, _, _ = cli.folder_choices(scan, [], [], ["/opt/immich"])
     svg("wizard.svg", "pve-mcp add", "\n".join(
-        cli.menu_lines("Was darf die KI in diesem Container?", rights, 0, set(), None, 90, 30, True) + [""]
-        + cli.menu_lines("Welche Ordner soll die KI NICHT lesen dürfen?", items, 1, locked, ("■ gesperrt", "□ offen   "), 90, 30, True)))
+        cli.summary_lines(cli.find_apps(scan), True, True, compose, [items[i] for i in sorted(locked)]) + [""]
+        + cli.menu_lines("Does this look right?", [("Accept the proposal", "you can change it at any time"),
+                                           ("Customize", "choose rights and folders one by one")], 0, set(), None, 90, 30, True)))
 
 
 if __name__ == "__main__":

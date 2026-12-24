@@ -23,11 +23,13 @@ This is a private project without guaranteed response times and without a bug bo
 ## What counts as a vulnerability
 
 - access to the gateway without the bearer, or past the firewall rule
-- a change to Proxmox or its backup server through a monitoring tool, or access to the Proxmox host
+- a change to Proxmox or its backup server without an approval, more than power, memory and CPU with one, or access to the Proxmox host
 - root rights, or commands outside the allowed ones, through `ct-ops-broker`
 - a way for `ai-ops` around folder locks, `deny_logs`, missing journal consent or the forced command
 - a compromised container that gains control over the gateway or other containers
 - a secret of the gateway in tool output, logs or audit entries
+- an app update, a root command, a change to a guest as a whole or a looser rule without the password holder, or an approval that works for another action, container or a second time
+- access to the website without its password
 - an AI action that works although `FREEZE` is active, except for one that was already running
 
 ## Known limits
@@ -37,6 +39,7 @@ These follow from the design and are described in the [security model](README.md
 - Anyone with the bearer and network access can use every right you granted.
 - The AI can run any command as the unprivileged user `ai-ops` and read every file that all users can read.
 - The redaction of secrets in logs is best effort. With journal access the AI can encode logs and get around it. Lock the logs of sensitive containers.
+- A root command that you allow can do anything in that container. Read it first.
 - `ops` can restart services and update packages, which can cause an outage.
 - Tool output can contain prompt injections. The rights per container limit the damage, not the text filter.
 
@@ -44,4 +47,4 @@ A new way to get more out of these limits than described is still worth a report
 
 ## Emergency
 
-Run `pve-mcp freeze` on the gateway. It locks the AI out of all containers at once, monitoring keeps running. Commands that are already running are not stopped.
+Press the emergency stop on the website or run `pve-mcp freeze` on the gateway. It locks the AI out of all containers at once, monitoring keeps running. Commands that are already running are not stopped.

@@ -9,6 +9,12 @@ Needs: apt install systemd-container debootstrap debian-archive-keyring
 The base images are built once in /var/cache/proxmox-mcp-test (delete a folder there to rebuild it). Each run
 works on an overlay of them, so nothing a test does survives. Docker and the Proxmox API are not covered.
 """
+import argparse
+import base64
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shlex
@@ -17,13 +23,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = Path("/var/cache/proxmox-mcp-test")
 SUITES = {"bookworm": 12, "trixie": 13}
-PACKAGES = "systemd,systemd-sysv,dbus,libpam-systemd,openssh-server,sudo,python3,acl,procps,iproute2"
+APPROVAL_KEY = "5e" * 32
+PACKAGES = "systemd,systemd-sysv,dbus,libpam-systemd,openssh-server,sudo,python3,acl,procps,iproute2,nftables"
 
 
 def sh(*args, check=True, timeout=60, stdin=None) -> subprocess.CompletedProcess:
@@ -71,10 +79,15 @@ class Container:
         (self.fs / "opt/enroll").mkdir(parents=True)
         for f in ("enroll-ct.sh", "ct-ops-broker"):
             shutil.copy(ROOT / f, self.fs / "opt/enroll" / f)
+        (self.fs / "opt/enroll/approval_key").write_text(APPROVAL_KEY)
+        # No name server: sudo looks up its own host name and would wait minutes for one that is out of reach
+        (self.fs / "etc/hosts").write_text(f"127.0.0.1 localhost {self.name}\n")
+        (self.fs / "etc/resolv.conf").unlink(missing_ok=True)
+        (self.fs / "etc/resolv.conf").write_text("")
         self.log = (self.tmp / "boot.log").open("w")
         self.proc = subprocess.Popen(
             ["systemd-nspawn", "-q", "-D", str(self.fs), "-M", self.name, "-b", "--network-veth", "--private-users=no",
-             "--register=no", "--console=pipe", "--link-journal=no"],
+             "--register=no", "--resolv-conf=off", "--console=pipe", "--link-journal=no"],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT)
         self.leader = wait_for(self._find_leader, "container init")
         wait_for(lambda: self.root("systemctl is-system-running", check=False).stdout.strip() in ("running", "degraded"),
@@ -92,10 +105,10 @@ class Container:
             raise AssertionError("systemd-nspawn ended: " + (self.tmp / "boot.log").read_text()[-1500:])
         return sh("pgrep", "-P", str(self.proc.pid), check=False).stdout.strip().split("\n")[0]
 
-    def root(self, script: str, check=True, timeout=60) -> subprocess.CompletedProcess:
+    def root(self, script: str, check=True, timeout=60, stdin=None) -> subprocess.CompletedProcess:
         """Run as root inside the container."""
         return sh("nsenter", "-t", self.leader, "-a", "env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root",
-                  "bash", "-c", script, check=check, timeout=timeout)
+                  "bash", "-c", script, check=check, timeout=timeout, stdin=stdin)
 
     def enroll(self, *args: str, check=True) -> subprocess.CompletedProcess:
         keys = ["--mcp-ip", self.host_ip, "--pubkey", (self.tmp / "ai.pub").read_text().strip()]
@@ -121,6 +134,24 @@ class Container:
         p = self.ssh("broker", "ai-broker", stdin=json.dumps(req) + "\n")
         assert p.returncode == 0, (req, p.stdout, p.stderr)
         return json.loads(p.stdout)
+
+    def change(self, **action) -> dict:
+        """One signed change. Long ones run as a job, wait for the result."""
+        job_id = os.urandom(8).hex()
+        if action["verb"] in ("restart", "cleanup"):
+            return self.broker(**action, request_id=job_id, approval=self.sign(action, job_id))
+        res = self.approved(action, job_id)
+        return res if "error" in res else self.broker(verb="job", job_id=job_id, wait=45)["result"]
+
+    def sign(self, job: dict, job_id: str, expires_in: int = 300) -> dict:
+        """The signature that the website would make."""
+        expires = int(time.time()) + expires_in
+        text = json.dumps({"id": job_id, "job": job, "expires": expires}, sort_keys=True, separators=(",", ":"))
+        return {"expires": expires, "mac": hmac.new(APPROVAL_KEY.encode(), text.encode(), hashlib.sha256).hexdigest()}
+
+    def approved(self, job: dict, job_id: str, expires_in: int = 300) -> dict:
+        """Start a signed job."""
+        return self.broker(verb="start", job=job, request_id=job_id, approval=self.sign(job, job_id, expires_in))
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -187,16 +218,22 @@ def check_ops(c: Container) -> None:
 
 
 def check_restart(c: Container) -> None:
+    action, rid = {"verb": "restart", "service": "cron"}, "77" * 8
+    assert c.broker(**action, request_id=rid)["error"] == "policy_denied", "restart without signature"
+    assert c.broker(**{**action, "service": "ssh"}, request_id=rid, approval=c.sign(action, rid))["error"] == "policy_denied"
     unit = "[Service]\nExecStart=/bin/bash -c '{}'\nRestart=always\nRestartSec=1\n"
     (c.fs / "etc/systemd/system/crash.service").write_text(unit.format("echo DB_PASSWORD=hunter2 boom; exit 3"))
     (c.fs / "etc/systemd/system/good.service").write_text(unit.format("sleep 1000"))
     c.root("systemctl daemon-reload && systemctl start good")
-    good, crash = c.broker(verb="restart", service="good"), c.broker(verb="restart", service="crash")
+    good, crash = c.change(verb="restart", service="good"), c.change(verb="restart", service="crash")
+    again = {"verb": "restart", "service": "good"}
+    first, second = (c.broker(**again, request_id=rid, approval=c.sign(again, rid)) for _ in range(2))
+    assert first["healthy"] and "error" in second, "an approval works once"
     assert good["healthy"] is True and "logs" not in good, good
     assert crash["healthy"] is False and "boom" in crash["logs"] and "hunter2" not in crash["logs"], crash
     for unit in ("ssh", "sshd", "systemd-poweroff", "systemd-reboot", "systemd-journald", "dbus", "user@0", "poweroff.target",
                  "systemd-halt", "systemd-kexec", "systemd-soft-reboot", "console-getty", "rescue", "emergency"):
-        res = c.broker(verb="restart", service=unit)
+        res = c.change(verb="restart", service=unit)
         assert "error" in res, (unit, res)
     assert c.root("systemctl is-system-running", check=False).stdout.strip() in ("running", "degraded")
 
@@ -222,11 +259,11 @@ def check_cleanup(c: Container) -> None:
     assert c.broker(verb="cleanup", target="apt")["dry_run"] is True
     assert c.broker(verb="cleanup", target="apt", dry_run="false")["dry_run"] is True
     assert (c.fs / "var/cache/apt/archives/x_1_all.deb").exists(), "preview deleted something"
-    res = c.broker(verb="cleanup", target="apt", dry_run=False)
+    res = c.change(verb="cleanup", target="apt", dry_run=False)
     assert res["exit_code"] == 0 and not (c.fs / "var/cache/apt/archives/x_1_all.deb").exists(), res
-    assert c.broker(verb="cleanup", target="journal", dry_run=False)["exit_code"] == 0
+    assert c.change(verb="cleanup", target="journal", dry_run=False)["exit_code"] == 0
     assert "MARKER-JOURNAL" in c.root("journalctl -t app --no-pager").stdout, "recent log lines deleted"
-    assert "error" in c.broker(verb="cleanup", target="/srv", dry_run=False)
+    assert "error" in c.change(verb="cleanup", target="/srv", dry_run=False)
 
 
 def check_repair(c: Container) -> None:
@@ -234,22 +271,237 @@ def check_repair(c: Container) -> None:
     c.root("mkdir -p /tmp/p/DEBIAN && printf 'Package: mcp-demo\\nVersion: 1\\nArchitecture: all\\nMaintainer: t <t@example.com>\\n"
            "Description: demo\\n' > /tmp/p/DEBIAN/control && dpkg-deb -b /tmp/p /tmp/p.deb && dpkg --unpack /tmp/p.deb")
     assert c.root("dpkg --audit").stdout, "test setup: nothing to repair"
-    res = c.broker(verb="repair")
+    res = c.change(verb="repair")
     assert res["exit_code"] == 0 and not c.root("dpkg --audit").stdout, res
     assert "install ok installed" in c.root("dpkg -s mcp-demo").stdout
+
+
+def check_compose_data_folders(c: Container) -> None:
+    """Layout of the Immich template: photos and a private database inside the Compose folder."""
+    c.root("mkdir -p /opt/immich/library/thumbs /opt/immich/postgres /opt/immich/cfg && cd /opt/immich && "
+           "echo 'services: {}' > docker-compose.yml && echo DB_PASSWORD=x > .env && echo photo > library/thumbs/a.jpg && "
+           "chown 999 postgres && chmod 700 postgres && chmod 777 library/thumbs")
+    enroll = ("--ops", "--allow-journal", "--compose", "immich=/opt/immich", "--protect", "/srv/private")
+    c.enroll(*enroll)
+    assert c.ai("cat /opt/immich/library/thumbs/a.jpg").stdout == "photo\n", "test setup: photos should be readable"
+    res = c.broker(verb="check")
+    assert not res["ok"] and "writable_path_inside_compose_dir" in str(res), res
+    c.enroll(*enroll, "--protect", "/opt/immich/library")
+    res = c.broker(verb="check")
+    assert res.get("ok") is True, res
+    assert c.ai("cat /opt/immich/library/thumbs/a.jpg").returncode != 0, "photos readable"
+    assert c.ai("ls /opt/immich/library").returncode != 0, "photo names readable"
+    assert "error" in c.broker(verb="disk-usage", path="/opt/immich/library")
+    # A folder ai-ops may enter but not list could hide something writable: still refused
+    c.root("chmod 711 /opt/immich/cfg")
+    assert c.broker(verb="check")["ok"] is False
+    c.root("chmod 755 /opt/immich/cfg && chown ai-ops /opt/immich/cfg && chmod 0 /opt/immich/cfg")
+    assert c.broker(verb="check")["ok"] is False, "ai-ops could chmod its own folder"
+    c.root("chown root /opt/immich/cfg && chmod 755 /opt/immich/cfg")
+
+
+def check_jobs(c: Container) -> None:
+    """A slow package update outlives the connection, blocks other changes and reports its result later."""
+    c.root("mkdir -p /tmp/s/DEBIAN && printf 'Package: mcp-slow\\nVersion: 1\\nArchitecture: all\\nMaintainer: t <t@example.com>\\n"
+           "Description: demo\\n' > /tmp/s/DEBIAN/control && printf '#!/bin/sh\\nsleep 6\\n' > /tmp/s/DEBIAN/postinst && "
+           "chmod 755 /tmp/s/DEBIAN/postinst && dpkg-deb -b /tmp/s /tmp/s.deb && dpkg --unpack /tmp/s.deb")
+    job = "ab" * 8
+    res = c.approved({"verb": "repair"}, job)
+    assert res == {"job_id": job, "state": "running", "request_id": job}, res
+    assert c.broker(verb="job", job_id=job)["state"] == "running"
+    assert "job_status" in c.change(verb="restart", service="good")["detail"], "restart in the middle of an update"
+    assert "error" in c.approved({"verb": "update"}, "cd" * 8)
+    assert "approval" in c.broker(verb="start", job={"verb": "update"}, request_id="ce" * 8)["detail"], "system update without signature"
+    assert c.root(f"systemctl restart ct-ops-job-{job}", check=False).returncode != 0, "needrestart could kill the job"
+    res = c.broker(verb="job", wait=40)
+    assert res["state"] == "finished" and res["job_id"] == job and res["result"]["exit_code"] == 0, res
+    assert "install ok installed" in c.root("dpkg -s mcp-slow").stdout
+    assert "error" in c.approved({"verb": "restart", "service": "good"}, "ef" * 8)
+    assert "error" in c.broker(verb="job", job_id="../../etc")
+    assert c.root("stat -c %a /var/lib/ct-ops-broker/jobs").stdout == "700\n"
+    # Killed job, as after stopping the container
+    c.root("dpkg --unpack /tmp/s.deb")
+    c.approved({"verb": "repair"}, "12" * 8)
+    c.root(f"systemctl kill -s KILL ct-ops-job-{'12' * 8}")
+    assert c.broker(verb="job", wait=20)["state"] == "interrupted"
+    assert c.change(verb="repair")["exit_code"] == 0
+
+
+FAKE_DOCKER = """#!/bin/sh
+case "$1 $2" in
+  "ps -aq") echo 1234 ;;
+  "inspect --type") printf 'A\\tghcr.io/immich-app/immich-server:release\\nM\\tghcr.io/immich-app/immich-server:release\\t/srv/fotos\\t/data\\n\\n' ;;
+  "compose ps") ;;
+  "compose config") printf 'services:\\n  db:\\n    image: postgres:16\\n    volumes:\\n      - type: bind\\n        source: /srv/pg\\n        target: /var/lib/postgresql/data\\n' ;;
+esac
+"""
+
+
+def check_app_detection(c: Container) -> None:
+    """The scan of `pve-mcp add` finds the folders of an app, its proposal can be enrolled, later folders are reported."""
+    loader = importlib.machinery.SourceFileLoader("pve_mcp_ct", str(ROOT / "pve-mcp"))
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader("pve_mcp_ct", loader))
+    loader.exec_module(cli)
+    (c.fs / "usr/bin/docker").write_text(FAKE_DOCKER)
+    c.root("chmod 755 /usr/bin/docker; mkdir -p /srv/fotos /srv/pg /opt/stacks/app/config /opt/stacks/daten; "
+           "echo 'services: {db: {environment: {POSTGRES_PASSWORD: hunter2}}}' > /opt/stacks/app/compose.yml; touch /srv/fotos/{1..25}.jpg")
+
+    def remote(cmd, data=b"", timeout=60, show=None):
+        p = c.root(cmd, check=False, timeout=timeout, stdin=data.decode())
+        return p.returncode, p.stdout
+    scan = cli.scan_ct(remote, [])
+    assert cli.find_apps(scan) == ["Immich"], scan
+    assert {m[2] for m in scan["mounts"]} == {"/srv/fotos", "/srv/pg"}, scan["mounts"]
+    assert scan["folders"]["/srv/fotos"]["content"] == cli.LABELS["photos"] and scan["compose"]["/opt/stacks/app"], scan
+    acc = cli.choose_access(argparse.Namespace(ops=True, no_shell=False, app_update=False, compose=["app=/opt/stacks/app"], protect=[]), remote, {}, {}, False)
+    assert acc.shell and {"/srv/fotos", "/srv/pg", "/opt/stacks/daten", "/opt/stacks/app/config"} <= set(acc.protect), acc
+    c.enroll("--ops", "--allow-journal", "--compose", "app=/opt/stacks/app", *[x for p in acc.protect for x in ("--protect", p)])
+    assert c.broker(verb="check").get("ok") is True, c.broker(verb="check")
+    assert "hunter2" not in c.ai("cat /opt/stacks/app/compose.yml 2>&1").stdout, "password in the Compose file is readable"
+    entry = {"open_paths": acc.left_open, "compose": acc.compose}
+
+    def new_open():
+        p = c.ai(f"sh -c {shlex.quote(cli.OPEN_SH)} sh /opt/stacks/app")
+        assert p.returncode == 0, p
+        return cli.new_open_folders(p.stdout, entry)
+    assert new_open() == [], new_open()
+    c.root("mkdir -p /srv/neu /opt/stacks/neu /opt/stacks/app/neu; setfacl -b /srv/fotos")
+    assert new_open() == ["/opt/stacks/app/neu", "/opt/stacks/neu", "/srv/fotos", "/srv/neu"], new_open()
+    c.root("rm -r /usr/bin/docker /srv/neu /opt/stacks /srv/pg")
+
+
+def check_app_update(c: Container) -> None:
+    updater = c.fs / "usr/bin/update"
+    updater.write_text("""#!/usr/bin/env bash
+export SCRIPT_SLUG="demo"
+export COMMUNITY_SCRIPTS_URL="https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main"
+[ "$PHS_SILENT" = 1 ] && [ "$HOME" = /root ] && [ "$(id -u)" = 0 ] || exit 9
+if : 2>/dev/null </dev/tty; then exit 8; fi
+read -r answer && exit 7
+printf '\\033[33mworking\\033[0m\\rdone\\n'; sleep 2; echo 1.1.0 > ~/.demo
+rm -r /srv/demo; mkdir /srv/demo
+""")
+    c.root("chmod 755 /usr/bin/update; echo 1.0.0 > /root/.demo; echo 1234 > /root/.pin; mkdir /srv/demo")
+    c.enroll("--ops", "--protect", "/srv/private")
+    assert "error" in c.broker(verb="plan-app-update") and "error" in c.broker(verb="app-update"), "runs without permission"
+    c.enroll("--ops", "--protect", "/srv/private", "--protect", "/srv/demo", "--app-update")
+    assert c.ai("ls /srv/demo").returncode != 0
+    plan = c.broker(verb="plan-app-update")
+    assert plan["app"] == "demo" and plan["versions"] == {"demo": "1.0.0"}, plan
+    job = "34" * 8
+    assert "approval" in c.broker(verb="start", job={"verb": "app-update"}, request_id=job)["detail"], "no signature"
+    res = c.approved({"verb": "app-update"}, job)
+    assert res.get("state") == "running", res
+    res = c.broker(verb="job", wait=30)["result"]
+    assert res["exit_code"] == 0 and res["changed"] == {"demo": ["1.0.0", "1.1.0"]} and res["stdout"].strip() == "done", res
+    assert c.ai("ls /srv/demo").returncode != 0, "a replaced folder lost its lock"
+    c.root("chmod 757 /usr/bin/update")
+    assert "error" in c.approved({"verb": "app-update"}, "56" * 8), "updater writable by others"
+    c.root("rm -r /usr/bin/update /srv/demo")
+
+
+def check_root_commands(c: Container) -> None:
+    """Root needs a signature for exactly this command. It works once, and folder locks survive it."""
+    assert c.root("stat -c '%a %U' /etc/ct-ops-broker/approval_key").stdout == "600 root\n"
+    assert c.ai("cat /etc/ct-ops-broker/approval_key").returncode != 0
+    c.root("mkdir -p /srv/demo")
+    c.enroll("--ops", "--protect", "/srv/private", "--protect", "/srv/demo")
+    cmd = {"verb": "root-exec", "command": "id -u; echo 'ü $HOME'; rm -r /srv/demo; mkdir /srv/demo"}
+    for res in (c.broker(verb="start", job=cmd, request_id="a1" * 8), c.broker(**cmd), c.approved(cmd, "a1" * 8, -5)):
+        assert res["error"] == "policy_denied", res
+    res = c.approved(cmd, "a1" * 8)
+    assert res.get("state") == "running", res
+    res = c.broker(verb="job", job_id="a1" * 8, wait=20)["result"]
+    assert res["exit_code"] == 0 and res["stdout"] == "0\nü $HOME\n", res
+    assert c.ai("ls /srv/demo").returncode != 0, "a replaced folder lost its lock"
+    assert "error" in c.approved(cmd, "a1" * 8), "approval used twice"
+    c.root("rm -r /srv/demo")
+
+
+def check_upgrade(c: Container) -> None:
+    """`pve-mcp upgrade` replaces the broker through the broker and keeps the rights."""
+    c.root("mkdir -p /srv/gone")
+    c.enroll("--ops", "--protect", "/srv/private", "--protect", "/srv/gone", "--deny-logs")
+    c.root("rm -r /srv/gone")
+    files = {f: (ROOT / f).read_bytes() for f in ("enroll-ct.sh", "ct-ops-broker")}
+    files["ct-ops-broker"] += b"# new version\n"
+    job = {"verb": "upgrade", "files": {k: base64.b64encode(zlib.compress(v)).decode() for k, v in files.items()},
+           "args": ["--lang", "de", "--mcp-ip", c.host_ip, "--pubkey", (c.tmp / "ai.pub").read_text().strip(), "--protect", "/srv/private",
+                    "--protect", "/srv/gone", "--ops", "--broker-pubkey", (c.tmp / "broker.pub").read_text().strip(), "--deny-logs"]}
+    assert c.broker(verb="start", job=job, request_id="b1" * 8)["error"] == "policy_denied", "upgrade without signature"
+    res = c.approved(job, "b1" * 8)
+    assert res.get("state") == "running", res
+    res = c.broker(verb="job", job_id="b1" * 8, wait=40)
+    assert res["result"]["exit_code"] == 0 and "Benutzer ai-ops bereit" in res["result"]["stdout"], res
+    assert c.root("tail -n 1 /usr/local/sbin/ct-ops-broker").stdout == "# new version\n"
+    assert c.root("cat /etc/ct-ops-broker/approval_key").stdout == APPROVAL_KEY
+    assert c.ai("cat /srv/private/f").returncode != 0 and c.ai("true").returncode == 0
+    cfg = json.loads(c.root("cat /etc/ct-ops-broker/config.json").stdout)
+    assert cfg["deny_logs"] is True and cfg["ops_enabled"] is True, cfg
+    assert not c.root("ls -d /var/lib/ct-ops-broker/ct-ops-upgrade-* 2>/dev/null", check=False).stdout, "temporary files left"
+
+
+def check_remote_uninstall(c: Container) -> None:
+    """`pve-mcp remove` without a pasted key: the broker removes itself and lifts the locks."""
+    c.enroll("--ops", "--protect", "/srv/private", "--deny-logs")
+    files = {f: base64.b64encode(zlib.compress((ROOT / f).read_bytes())).decode() for f in ("enroll-ct.sh", "ct-ops-broker")}
+    job = {"verb": "upgrade", "files": files, "args": ["--uninstall", "--unprotect", "/srv/private"]}
+    assert "error" in c.broker(verb="start", job=job, request_id="d1" * 8), "uninstall without signature"
+    assert c.approved(job, "d1" * 8).get("state") == "running"
+    wait_for(lambda: c.ssh("broker", "ai-broker", stdin="{}\n").returncode == 255, "the broker removes itself")
+    wait_for(lambda: c.root("getent passwd ai-ops ai-broker; ls -d /etc/ct-ops-broker /usr/local/sbin/ct-ops-broker 2>/dev/null",
+                            check=False).stdout == "", "nothing left")
+    wait_for(lambda: c.root("systemctl list-units --no-legend 'ct-ops-job-*'").stdout == "", "job ended")
+    assert "49150" not in c.root("getfacl -pn /srv/private /var/log/journal/.. 2>/dev/null").stdout, "lock left behind"
+    assert not c.root("ls -d /var/lib/ct-ops-broker 2>/dev/null", check=False).stdout, "files left behind"
+    c.enroll("--ops", "--protect", "/srv/private", "--allow-journal")  # connected again for the next checks
+
+
+def check_network_guard(c: Container) -> None:
+    listen = "import socket,time; s=[socket.create_server(('127.0.0.1',p)) for p in (5432,8099)]; time.sleep(60)"
+    c.root(f'setsid python3 -c "{listen}" >/dev/null 2>&1 </dev/null & sleep 1; '
+           "ip link add br-test type dummy; ip addr add 172.30.0.1/24 dev br-test; ip link set br-test up")
+
+    def connect(port_at: str) -> str:
+        return f"timeout 3 bash -c '</dev/tcp/{port_at}'"
+    assert c.root(connect("127.0.0.1/5432"), check=False).returncode == 0, "test setup: no listener"
+    assert c.ai(connect("127.0.0.1/8099")).returncode == 0, "health checks on loopback must work"
+    assert c.ai(connect("127.0.0.1/5432")).returncode == 1, "database reachable"
+    assert c.root(connect("172.30.0.2/80"), check=False).returncode != 1, "test setup: root is not rejected"
+    assert c.ai(connect("172.30.0.2/80")).returncode == 1, "Docker network reachable"
+    c.root("for i in {1..12}; do systemctl restart ai-ops-firewall || exit 1; done")  # wizard run several times
+    c.root("nft delete table inet ai_ops_guard")
+    assert "network guard" in str(c.broker(verb="check")), "check misses the guard"
+    c.root("systemctl restart ai-ops-firewall; ip link del br-test; pkill -f create_server")
+
+
+def check_fixed_actions_only(c: Container) -> None:
+    c.root("mkdir -p /srv/shared && chmod 777 /srv/shared")
+    c.enroll("--ops", "--no-shell", "--allow-journal", "--protect", "/srv/private", "--protect", "/srv/shared")
+    assert c.ai("true").returncode == 255, "shell still open"
+    assert c.broker(verb="check").get("ok") is True, c.broker(verb="check")
+    assert c.change(verb="restart", service="good")["healthy"] is True
+    assert "error" in c.broker(verb="disk-usage", path="/srv/shared")
+    assert c.root("nft list table inet ai_ops_guard", check=False).returncode != 0
+    assert c.root("bash /opt/enroll/enroll-ct.sh --mcp-ip 1.2.3.4 --pubkey x --no-shell", check=False).returncode != 0
 
 
 def check_deny_logs_again(c: Container) -> None:
     """Re-enrolling with --deny-logs takes the journal away, also from a process that is already running."""
     c.root("runuser -u ai-ops -- setsid journalctl -f >/dev/null 2>&1 </dev/null & sleep 0.5")
     assert c.root("pgrep -u ai-ops journalctl", check=False).returncode == 0, "test setup: no process"
+    c.root("mkdir -p /var/log/immich && echo IMG_1.jpg > /var/log/immich/web.log")
+    c.enroll("--protect", "/srv/private", "--ops", "--allow-journal")
+    assert c.ai("cat /var/log/immich/web.log").returncode == 0, "test setup: log should be readable"
+    c.root("runuser -u ai-ops -- setsid journalctl -f >/dev/null 2>&1 </dev/null & sleep 0.5")
     c.enroll("--protect", "/srv/private", "--ops", "--allow-journal", "--deny-logs")
     assert c.root("pgrep -u ai-ops", check=False).returncode == 1, "old process keeps the journal group"
     assert c.ai("id -Gn").stdout.split() == ["ai-ops"]
     assert "MARKER" not in c.ai("journalctl --no-pager 2>&1").stdout
-    crash = c.broker(verb="restart", service="crash")
+    assert c.ai("cat /var/log/immich/web.log").returncode != 0, "log file of an app is readable"
+    crash = c.change(verb="restart", service="crash")
     assert crash["healthy"] is False and "logs" not in crash, crash
-    assert "error" in c.broker(verb="cleanup", target="journal", dry_run=False)
+    assert "error" in c.change(verb="cleanup", target="journal", dry_run=False)
     assert c.broker(verb="check").get("ok") is True
     c.root("usermod -aG systemd-journal ai-ops")
     assert c.broker(verb="check").get("ok") is False, "check misses a forbidden group"
@@ -257,19 +509,21 @@ def check_deny_logs_again(c: Container) -> None:
 
 def check_downgrade_and_uninstall(c: Container) -> None:
     c.enroll("--unprotect", "/srv/private")
+    assert c.ai("cat /var/log/immich/web.log").returncode == 0, "log lock not lifted"
     assert c.ai("cat /srv/private/f").stdout == "geheim\n", "lock not lifted"
     assert c.ssh("broker", "ai-broker", stdin="{}\n").returncode == 255, "broker survives the downgrade"
     c.root("mkdir -p /root/.ssh && printf 'ssh-ed25519 AAAA admin\\nssh-ed25519 BBBB pve-mcp-enroll\\n' > /root/.ssh/authorized_keys")
     c.root("bash /opt/enroll/enroll-ct.sh --uninstall --remove-enroll-key")
     assert c.root("cat /root/.ssh/authorized_keys").stdout == "ssh-ed25519 AAAA admin\n"
     assert c.ai("true").returncode == 255
-    left = c.root("ls -d /home/ai-* /etc/ct-ops-broker /etc/sudoers.d/ai-broker /usr/local/sbin/* /etc/security/limits.d/ai-ops.conf "
+    left = c.root("ls -d /home/ai-* /etc/ct-ops-broker /var/lib/ct-ops-broker /etc/sudoers.d/ai-broker /usr/local/sbin/* /etc/systemd/system/ai-ops-firewall.service /etc/security/limits.d/ai-ops.conf "
                   "2>/dev/null; getent passwd ai-ops ai-broker", check=False).stdout
     assert not left, left
 
 
 CHECKS = [check_unprivileged, check_home_locked, check_process_cleanup, check_ops, check_restart, check_disk_usage,
-          check_cleanup, check_repair, check_deny_logs_again, check_downgrade_and_uninstall]
+          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands, check_upgrade, check_remote_uninstall,
+          check_network_guard, check_fixed_actions_only, check_deny_logs_again, check_downgrade_and_uninstall]
 
 
 def run_suite(suite: str, keep: bool) -> bool:

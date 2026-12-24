@@ -1,3 +1,4 @@
+import contextlib
 import datetime
 import functools
 import http.client
@@ -8,6 +9,7 @@ import os
 import re
 import secrets
 import select
+import socket
 import ssl
 import statistics
 import subprocess
@@ -18,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import anyio.to_thread
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -29,10 +32,13 @@ CREDS = Path(os.environ["CREDENTIALS_DIRECTORY"])
 STATE_DIR = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/proxmox-mcp"))
 AUDIT_LOG = STATE_DIR / "audit.jsonl"
 
+WEB_STATE = Path("/var/lib/proxmox-mcp-web")
+WEB_SOCKET = os.environ.get("MCP_WEB_SOCKET", "/run/proxmox-mcp-web/requests.sock")
+WEB_URL = f"https://{os.environ.get('MCP_HOST_IP', '127.0.0.1').strip()}:{os.environ.get('MCP_WEB_PORT') or '8444'}"
+
 PVE_HOST = os.environ.get("PVE_HOST", "192.0.2.10")
 PVE_PORT = int((os.environ.get("PVE_PORT") or "8006").strip() or "8006")
 PVE_TOKEN_ID = os.environ.get("PVE_TOKEN_ID", "ai-agent@pve!monitoring")
-PVE_SNAP_TOKEN_ID = os.environ.get("PVE_SNAP_TOKEN_ID", "ai-snap@pve!snap")
 PVE_SERVER_HOSTNAME = os.environ.get("PVE_SERVER_HOSTNAME", "pve.example.lan")
 
 PBS_HOST = os.environ.get("PBS_HOST", "").strip()
@@ -49,12 +55,14 @@ MCP_ALLOWED_HOSTS = [
     ).split(",") if h.strip()
 ]
 _raw_clients = os.environ.get("MCP_ALLOWED_CLIENTS", "127.0.0.1").strip()
-MCP_ALLOWED_CLIENTS = None if _raw_clients == "*" else {c.strip() for c in _raw_clients.split(",") if c.strip()}
+# Same words as in proxmox-mcp-filter, which already drops everyone else in the firewall
+LAN = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+MCP_ALLOWED_CLIENTS = None if _raw_clients == "*" else [ipaddress.ip_network(c) for c in (
+    "127.0.0.0/8", *(LAN if _raw_clients == "lan" else (c.strip() for c in _raw_clients.split(",") if c.strip())))]
 
 MAX_CAPTURE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 32_768
-MIN_SNAPSHOT_AGE_SECONDS = 24 * 3600
-MAX_SNAPSHOTS_PER_24H = 12
+JOB_WAIT_SECONDS = 40  # below the 60 s after which some MCP clients give up
 CLUSTER_IP_TTL_SECONDS = 300
 
 NODE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -72,7 +80,6 @@ PBS_UPID_RE = re.compile(
 )
 PBS_MAX_UPID_LEN = 512
 PBS_SNAPSHOT_READ_CAP = 8 * 1024 * 1024
-AI_SNAP_RE = re.compile(r"^ai-([0-9]{8}-[0-9]{6})-[a-z0-9_-]+$")
 GUEST_CONFIG_KEYS = (
     "hostname", "name", "ostype", "arch", "cores", "sockets", "memory", "swap",
     "onboot", "startup", "unprivileged", "features", "protection", "tags",
@@ -133,6 +140,18 @@ def get_vmid_lock(vmid: int) -> threading.Lock:
         return lock
 
 
+@contextlib.contextmanager
+def ct_lock(vmid: int):
+    """One operation per container at a time. Waits briefly instead of failing on parallel read-only calls."""
+    lock = get_vmid_lock(vmid)
+    if not lock.acquire(timeout=20):
+        raise RuntimeError(f"CT {vmid} is busy with another operation, try again shortly")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def sanitize_text(text: str, limit: int = MAX_OUTPUT_CHARS, tail: bool = False) -> str:
     """Strip control characters, redact secrets and cut to limit. tail=True keeps the end (newest log lines)."""
     truncated = len(text) > limit
@@ -162,6 +181,23 @@ def sanitize_value(value: Any, depth: int = 0) -> Any:
     return sanitize_text(str(value), 256)
 
 
+def ask_website(op: str, timeout: float = 5, **fields) -> dict[str, Any]:
+    """One question to the website process (web.py). It decides, this process only asks."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(WEB_SOCKET)
+            conn.sendall(json.dumps({"op": op, **fields}).encode() + b"\n")
+            with conn.makefile("rb") as fh:
+                res = json.loads(fh.readline(1_000_000))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("The approval service of the gateway does not answer. The admin should check: "
+                           f"systemctl status proxmox-mcp-web ({type(exc).__name__})") from exc
+    if "error" in res:
+        raise RuntimeError(f"Approval service: {sanitize_text(str(res['error']), 300)}")
+    return res
+
+
 def audit(verb: str, vmid: int | None, ok: bool, detail: dict | None = None,
           request_id: str | None = None) -> None:
     entry = {
@@ -178,11 +214,18 @@ def audit(verb: str, vmid: int | None, ok: bool, detail: dict | None = None,
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError:
         pass
+    with contextlib.suppress(RuntimeError):  # history on the website, the log file above is the record
+        ask_website("event", timeout=2, verb=verb, vmid=vmid, ok=ok, detail=entry["detail"])
 
 
 def freeze_state() -> dict[str, Any]:
-    """Fail-closed check for /etc/proxmox-mcp/FREEZE (never uses Path.exists())."""
-    path = CONFIG / "FREEZE"
+    """The emergency stop has two switches: `pve-mcp freeze` and the website."""
+    cli = read_freeze(CONFIG / "FREEZE")
+    return cli if cli["frozen"] else read_freeze(WEB_STATE / "FREEZE")
+
+
+def read_freeze(path: Path) -> dict[str, Any]:
+    """Fail-closed (never uses Path.exists())."""
     try:
         os.stat(path)
     except FileNotFoundError:
@@ -207,7 +250,7 @@ def require_not_frozen(verb: str, vmid: int | None, request_id: str | None = Non
     if st["frozen"]:
         audit("denied:frozen", vmid, False, {"verb": verb, "reason": st["reason"]}, request_id=request_id)
         detail = f": {st['reason']}" if st["reason"] else ""
-        raise PermissionError(f"Gateway is FROZEN (/etc/proxmox-mcp/FREEZE active){detail}")
+        raise PermissionError(f"Gateway is FROZEN (emergency stop by the admin){detail}")
 
 
 def run_bounded(args: list[str], timeout: int = 75, input_bytes: bytes | None = None,
@@ -347,21 +390,18 @@ def pbs_get(path: str, max_bytes: int = 4_000_000, timeout: float = 8.0, with_to
         conn.close()
 
 
-def pve_request(method: str, path: str, token_file: str = "token", token_id: str = PVE_TOKEN_ID,
-                form_data: dict[str, str] | None = None, *, with_total: bool = False):
-    cred = CREDS / token_file
+def pve_get(path: str, *, with_total: bool = False):
+    """Read-only: the only way from here to the Proxmox API."""
+    cred = CREDS / "token"
     if not cred.is_file():
-        raise RuntimeError(f"Proxmox credential '{token_file}' is not configured")
+        raise RuntimeError("Proxmox credential 'token' is not configured")
     token = cred.read_text().strip()
     if not token:
-        raise ValueError(f"Proxmox credential '{token_file}' is empty")
-    body = urllib.parse.urlencode(form_data).encode("utf-8") if form_data else None
-    req_headers = {"Authorization": f"PVEAPIToken={token_id}={token}"}
-    if body is not None:
-        req_headers["Content-Type"] = "application/x-www-form-urlencoded"
+        raise ValueError("Proxmox credential 'token' is empty")
+    req_headers = {"Authorization": f"PVEAPIToken={PVE_TOKEN_ID}={token}"}
     conn = Proxmox(PVE_HOST, PVE_PORT, timeout=15, context=tls)
     try:
-        conn.request(method, "/api2/json/" + path, body=body, headers=req_headers)
+        conn.request("GET", "/api2/json/" + path, headers=req_headers)
         response = conn.getresponse()
         raw = response.read(4_000_000)
         if response.status != 200:
@@ -373,7 +413,7 @@ def pve_request(method: str, path: str, token_file: str = "token", token_id: str
 
 
 def fetch(path: str):
-    return pve_request("GET", path)
+    return pve_get(path)
 
 
 def _api_error(exc: Exception) -> str:
@@ -388,7 +428,7 @@ def validate_vmid(vmid: int) -> None:
 def load_targets() -> dict:
     path = CONFIG / "targets.json"
     if not path.is_file():
-        return {"version": 1, "keep_snapshots": 5, "containers": {}}
+        return {"version": 1, "containers": {}}
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -506,81 +546,6 @@ def ssh_base_args(key_cred: str, user: str, host: str) -> list[str]:
     ]
 
 
-def resolve_lxc_node(vmid: int) -> str:
-    match = next((g for g in fetch("cluster/resources?type=vm") if g.get("vmid") == vmid), None)
-    if not match or match.get("type") != "lxc":
-        raise ValueError(f"Guest {vmid} is not an LXC")
-    node = match.get("node", "")
-    if not NODE_RE.fullmatch(node):
-        raise ValueError("Invalid node name")
-    return node
-
-
-def create_api_snapshot(vmid: int, label: str, keep: int) -> str:
-    """Optional host-free Proxmox API snapshot (requires dedicated snap_token scoped to /vms/<vmid>)."""
-    node = resolve_lxc_node(vmid)
-    # Check guest lock & protection before mutating snapshots (requires VM.Audit on snap_token)
-    cfg = pve_request("GET", f"nodes/{node}/lxc/{vmid}/config",
-                      token_file="snap_token", token_id=PVE_SNAP_TOKEN_ID)
-    if isinstance(cfg, dict) and cfg.get("lock"):
-        raise RuntimeError(f"CT {vmid} is currently locked ({cfg.get('lock')}) – aborting fail-closed")
-    is_protected = bool(isinstance(cfg, dict) and cfg.get("protection"))
-
-    now = datetime.datetime.now(datetime.timezone.utc)
-    existing = pve_request("GET", f"nodes/{node}/lxc/{vmid}/snapshot",
-                           token_file="snap_token", token_id=PVE_SNAP_TOKEN_ID)
-    ai_snaps = []
-    for s in existing:
-        name = s.get("name", "")
-        m = AI_SNAP_RE.fullmatch(name)
-        if m:
-            try:
-                ts = datetime.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S").replace(tzinfo=datetime.timezone.utc)
-                ai_snaps.append((name, ts))
-            except ValueError:
-                pass
-    recent_24h = [n for n, ts in ai_snaps if (now - ts).total_seconds() < MIN_SNAPSHOT_AGE_SECONDS]
-    if len(recent_24h) >= MAX_SNAPSHOTS_PER_24H:
-        raise RuntimeError(f"Snapshot rate limit ({MAX_SNAPSHOTS_PER_24H}/24h) reached for CT {vmid}")
-
-    safe_label = re.sub(r"[^a-z0-9_-]", "", label.lower())[:20] or "op"
-    snap_name = f"ai-{now.strftime('%Y%m%d-%H%M%S')}-{safe_label}"
-    upid = pve_request(
-        "POST",
-        f"nodes/{node}/lxc/{vmid}/snapshot",
-        token_file="snap_token",
-        token_id=PVE_SNAP_TOKEN_ID,
-        form_data={"snapname": snap_name, "description": f"Auto pre-change snapshot ({safe_label})"},
-    )
-    # Poll UPID until stopped & OK (fail-closed)
-    deadline = time.monotonic() + 60
-    encoded_upid = urllib.parse.quote(str(upid), safe="")
-    while time.monotonic() < deadline:
-        st = pve_request("GET", f"nodes/{node}/tasks/{encoded_upid}/status",
-                         token_file="snap_token", token_id=PVE_SNAP_TOKEN_ID)
-        if st.get("status") == "stopped":
-            if st.get("exitstatus") != "OK":
-                raise RuntimeError(f"Pre-change snapshot failed (fail-closed): {st.get('exitstatus')}")
-            break
-        time.sleep(1)
-    else:
-        raise RuntimeError("Pre-change snapshot timed out (fail-closed)")
-
-    # Age-safe pruning (>24h AND >keep), skipped when guest has protection=1
-    if not is_protected:
-        ai_snaps.append((snap_name, now))
-        ai_snaps.sort(key=lambda pair: pair[0])
-        if len(ai_snaps) > keep:
-            for old_name, old_ts in ai_snaps[:-keep]:
-                if (now - old_ts).total_seconds() >= MIN_SNAPSHOT_AGE_SECONDS:
-                    try:
-                        pve_request("DELETE", f"nodes/{node}/lxc/{vmid}/snapshot/{old_name}",
-                                    token_file="snap_token", token_id=PVE_SNAP_TOKEN_ID)
-                    except RuntimeError:
-                        pass
-    return snap_name
-
-
 def call_ct_broker(vmid: int, host: str, payload: dict[str, Any], timeout: int = 90,
                    request_id: str | None = None) -> dict[str, Any]:
     req_body = dict(payload)
@@ -617,6 +582,18 @@ mcp = FastMCP("Proxmox", stateless_http=True, json_response=True,
               transport_security=TransportSecuritySettings(
                   enable_dns_rebinding_protection=True,
                   allowed_hosts=MCP_ALLOWED_HOSTS))
+
+
+def tool(annotations: ToolAnnotations):
+    """Register a tool that runs in a worker thread. FastMCP calls plain functions in its event loop,
+    where one slow container would block every other request, monitoring included."""
+    def register(fn):
+        @functools.wraps(fn)
+        async def in_thread(*args, **kwargs):
+            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+        mcp.tool(annotations=annotations)(in_thread)
+        return fn
+    return register
 
 
 def compose_projects(entry: dict) -> list[str]:
@@ -709,25 +686,25 @@ def _read_recent_audit_entries(limit: int = 50) -> list[dict]:
 
 # ==================== Read-Only Proxmox API Tools (0 host scripts) ====================
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def list_guests() -> list[dict]:
     """List VMs and LXCs with status and resource usage. Sizes in bytes, uptime in seconds."""
     return select_api("cluster/resources?type=vm", "vmid name node type status cpu maxcpu mem maxmem disk maxdisk uptime")
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def list_nodes() -> list[dict]:
     """List node status, CPU fraction, memory and disk usage in bytes."""
     return select_api("nodes", "node status cpu maxcpu mem maxmem disk maxdisk uptime")
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def list_storage() -> list[dict]:
     """List storage capacity and usage in bytes by node."""
     return select_api("cluster/resources?type=storage", "storage node status disk maxdisk shared")
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def recent_tasks() -> list[dict]:
     """Return up to 30 recent visible tasks without raw logs (user names appear only inside failed-task UPIDs)."""
     raw_tasks = fetch("cluster/tasks")
@@ -742,7 +719,7 @@ def recent_tasks() -> list[dict]:
     return sorted(out, key=lambda task: task.get("starttime", 0), reverse=True)[:30]
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_node_health() -> dict[str, Any]:
     """Return Proxmox VE version, kernel, load average, CPU model, memory, swap, rootfs usage, and cached pending updates (if permitted) per online node."""
     ver = pick(fetch("version"), ("version", "release", "repoid"))
@@ -780,7 +757,7 @@ def get_node_health() -> dict[str, Any]:
     return {"cluster_version": ver, "nodes": nodes}
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_host_services() -> list[dict]:
     """List Proxmox host services and their systemd/active states per online node."""
     keys = ("service", "name", "state", "active-state", "unit-state", "desc")
@@ -793,7 +770,7 @@ def get_host_services() -> list[dict]:
     return rows
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_disk_health() -> dict[str, Any]:
     """Return physical disk SMART health/wearout and ZFS pool health per online node."""
     disk_keys = ("devpath", "type", "model", "size", "health", "wearout", "used", "gpt", "rpm")
@@ -822,7 +799,7 @@ def _host_timing(node: str) -> tuple[dict, int]:
     return clock, clock["time"] - uptime
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_host_diagnostics(node: str) -> dict[str, Any]:
     """Estimate boot time, show 24h CPU sample gaps and pre-boot averages, and list PCI devices. Gaps do not establish the cause of an outage."""
     _require_online_node(node)
@@ -863,7 +840,7 @@ def get_host_diagnostics(node: str) -> dict[str, Any]:
     return result
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_disk_smart(node: str, disk: str) -> dict[str, Any]:
     """Read SMART attributes for a physical devpath returned by get_disk_health. No self-tests."""
     if not isinstance(disk, str) or not re.fullmatch(r"/dev/[a-zA-Z0-9]{1,48}", disk):
@@ -882,18 +859,16 @@ def get_disk_smart(node: str, disk: str) -> dict[str, Any]:
             "attributes": attrs, "text": sanitize_text(data.get("text") or "", 8000), "untrusted": True}
 
 
-# journalctl -o short: only return selected host sources, never arbitrary service logs.
-HOST_LOG_SOURCE = re.compile(
-    r"^\S+\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\S+\s+"
-    r"(?:kernel|systemd-shutdown|smartd|zed|zfs-zed|upsmon|watchdog|pve-guests)(?:\[\d+\])?:"
-)
+HOST_SERVICE_RE = re.compile(r"^[a-zA-Z0-9._@-]{1,64}$")
 
 
-@mcp.tool(annotations=RO_ANN)
-def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80) -> dict[str, Any]:
-    """Read selected kernel, storage and shutdown messages for one hour before estimated boot or now. Requires existing Sys.Syslog. No exact boot ID."""
-    if window not in ("pre_boot", "recent") or type(max_lines) is not int or not 1 <= max_lines <= 100:
-        raise ValueError("Expected pre_boot/recent and 1-100 lines")
+@tool(RO_ANN)
+def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80, service: str = "") -> dict[str, Any]:
+    """Read host journal messages for one hour before estimated boot or now (optionally filtered by service name). Requires Sys.Syslog. Secrets are redacted."""
+    if window not in ("pre_boot", "recent") or type(max_lines) is not int or not 1 <= max_lines <= 200:
+        raise ValueError("Expected pre_boot/recent and 1-200 lines")
+    if service and (not isinstance(service, str) or not HOST_SERVICE_RE.match(service)):
+        raise ValueError("Invalid service filter")
     _require_online_node(node)
     clock, boot = _host_timing(node)
     end = boot - 1 if window == "pre_boot" else clock["time"]
@@ -904,10 +879,12 @@ def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80) -
     }
     result = {"node": node, "window": window, **query, "timezone": clock["timezone"],
               "estimated_boot": boot, "untrusted": True}
+    if service:
+        result["service"] = service
 
     def page(start: int):
         params = urllib.parse.urlencode({**query, "start": start, "limit": 500})
-        return pve_request("GET", f"nodes/{node}/syslog?{params}", with_total=True)
+        return pve_get(f"nodes/{node}/syslog?{params}", with_total=True)
 
     try:
         rows, total = page(0)
@@ -915,10 +892,11 @@ def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80) -
             rows, _ = page(total - 500)
     except (RuntimeError, ValueError, OSError, http.client.HTTPException) as exc:
         return {**result, "available": False, "error": _api_error(exc), "required_privilege": "Sys.Syslog"}
+    svc_pat = re.compile(rf"^\S+\s+\d{{1,2}}\s+\d{{2}}:\d{{2}}:\d{{2}}\s+\S+\s+{re.escape(service)}(?:\[\d+\])?:") if service else None
     lines = []
     for row in rows:
         line = row.get("t")
-        if not isinstance(line, str) or not HOST_LOG_SOURCE.match(line):
+        if not isinstance(line, str) or (svc_pat and not svc_pat.match(line)):
             continue
         if re.search(r"(?i)command line:|cmdline|private key|password|token|secret|authorization|cookie|://", line):
             continue
@@ -927,7 +905,7 @@ def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80) -
             "truncated": len(lines) > max_lines or (total > 500 if isinstance(total, int) else len(rows) >= 500)}
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_backup_status() -> dict[str, Any]:
     """Return backup jobs, uncovered guests, recent runs and latest visible backups. Check partial/errors before interpreting missing data."""
     errors = []
@@ -1028,7 +1006,7 @@ def get_backup_status() -> dict[str, Any]:
     }
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_network_status() -> list[dict]:
     """List host network interfaces and bridges per online node."""
     keys = ("iface", "type", "active", "exists", "method", "method6", "address", "cidr",
@@ -1042,7 +1020,7 @@ def get_network_status() -> list[dict]:
     return rows
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_guest_details(vmid: int) -> dict[str, Any]:
     """Return filtered config (without free-text notes), live metrics, and snapshots for a single VM or LXC by vmid."""
     validate_vmid(vmid)
@@ -1071,7 +1049,7 @@ def get_guest_details(vmid: int) -> dict[str, Any]:
     return {"vmid": vmid, "node": node, "type": gtype, "status": status, "config": config, "snapshots": snaps}
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_failed_task_log(node: str, upid: str, max_lines: int = 100) -> dict[str, Any]:
     """Return bounded, redacted tail log lines for a stopped Proxmox task whose exitstatus is not OK (e.g. failed backup or warning)."""
     if not isinstance(node, str) or not NODE_RE.fullmatch(node):
@@ -1091,7 +1069,7 @@ def get_failed_task_log(node: str, upid: str, max_lines: int = 100) -> dict[str,
         raise PermissionError("Task is not a failed/warning stopped task (only non-OK stopped tasks may be read)")
 
     log_path = f"nodes/{node}/tasks/{encoded}/log"
-    raw_log, total = pve_request("GET", f"{log_path}?start=0&limit={limit}", with_total=True)
+    raw_log, total = pve_get(f"{log_path}?start=0&limit={limit}", with_total=True)
     if type(total) is not int or total < len(raw_log):
         raise ValueError("Missing or invalid PVE task log length")
     truncated = total > limit
@@ -1112,7 +1090,7 @@ def get_failed_task_log(node: str, upid: str, max_lines: int = 100) -> dict[str,
     }
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_guest_metrics(vmid: int, timeframe: str = "day") -> dict[str, Any]:
     """Return server-aggregated RRD trend metrics (min/avg/max/last) for a VM or LXC over hour, day, week, or month, plus the disk growth per day (LXC only, None for 'hour')."""
     validate_vmid(vmid)
@@ -1183,7 +1161,7 @@ def get_guest_metrics(vmid: int, timeframe: str = "day") -> dict[str, Any]:
     }
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def list_enrolled_containers() -> list[dict]:
     """List LXCs enrolled in targets.json with access level, protected paths, compose projects, last pve-mcp check, last audit event and the gateway-wide FREEZE state (frozen=true blocks every command and maintenance tool; no keys or secrets)."""
     status = {}
@@ -1211,10 +1189,14 @@ def list_enrolled_containers() -> list[dict]:
         key=lambda kv: int(kv[0]),
     ):
         row = {"vmid": int(vmid), "frozen": frozen}
-        row.update(pick(entry, ("name", "host", "access", "deny_logs", "snapshot_before_change", "protect_paths")))
+        row.update(pick(entry, ("name", "host", "access", "deny_logs", "protect_paths")))
+        row["shell"] = entry.get("access") in ("unprivileged", "ops") and entry.get("shell") is not False
+        row["app_update"] = entry.get("access") == "ops" and entry.get("app_update") is True
         row["compose_projects"] = compose_projects(entry)
         check = status.get(vmid)
         row["last_check"] = pick(check, ("ts", "tcp22", "ssh", "broker", "ok")) if isinstance(check, dict) else None
+        if isinstance(check, dict) and check.get("new_open"):
+            row["admin_todo"] = f"New folders are not locked yet. Ask the admin to run `pve-mcp add {vmid}` on the gateway."
         row["last_audit"] = last_audit.get(vmid)
         rows.append(row)
     return rows
@@ -1505,7 +1487,7 @@ def summarize_pbs_snapshots(
     }
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_pbs_status() -> dict[str, Any]:
     """Return read-only Proxmox Backup Server health: version, host resources, pending updates (GET-only), datastores, GC/verify/prune/sync jobs, failed tasks (7d), and disks/ZFS."""
     if pbs_state() is not None:
@@ -1719,7 +1701,7 @@ def get_pbs_status() -> dict[str, Any]:
     }
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_pbs_backups(vmid: int | None = None) -> dict[str, Any]:
     """Return read-only PBS backup coverage and verification summary across datastores/namespaces, or latest 10 snapshots for a single vmid."""
     if pbs_state() is not None:
@@ -1816,7 +1798,7 @@ def get_pbs_backups(vmid: int | None = None) -> dict[str, Any]:
     return summarize_pbs_snapshots(scopes, pve_guests=pve_guests, vmid=vmid, degraded=degraded)
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_pbs_task_log(upid: str, max_lines: int = 100) -> dict[str, Any]:
     """Return bounded, redacted tail log lines for a stopped PBS task whose exitstatus is not OK."""
     if pbs_state() is not None:
@@ -1859,7 +1841,7 @@ def get_pbs_task_log(upid: str, max_lines: int = 100) -> dict[str, Any]:
 
 # ==================== Direct CT SSH Tools (host-free!) ====================
 
-@mcp.tool(annotations=EXEC_ANN)
+@tool(EXEC_ANN)
 def run_in_container(vmid: int, command: str) -> dict[str, Any]:
     """Run a shell command inside an enrolled LXC via direct SSH as unprivileged 'ai-ops' (no sudo/docker, protected folders blocked by ACL, 60s timeout). Can read the CT's system journal if the admin allowed it, e.g. `journalctl -u nginx --since -1h -n 200 --no-pager`. Long output keeps the end."""
     rid = secrets.token_hex(8)
@@ -1869,6 +1851,9 @@ def run_in_container(vmid: int, command: str) -> dict[str, Any]:
     if command.startswith("-"):  # second line of defence next to "--" in ssh_base_args
         raise ValueError("Invalid command: must not start with '-'")
     _, entry = require_target(vmid, ("unprivileged", "ops"), request_id=rid)
+    if entry.get("shell") is False:
+        audit("denied:no-shell", vmid, False, {}, request_id=rid)
+        raise PermissionError(f"CT {vmid} allows fixed actions only (update_container, compose_action, restart_service ...), no commands")
     lock = get_vmid_lock(vmid)
     if not lock.acquire(blocking=False):
         raise RuntimeError(f"CT {vmid} already has an active command running")
@@ -1888,136 +1873,363 @@ def run_in_container(vmid: int, command: str) -> dict[str, Any]:
         lock.release()
 
 
-@mcp.tool(annotations=RESTART_ANN)
+def job_reply(vmid: int, res: dict[str, Any]) -> dict[str, Any]:
+    """Turn a job state from the broker into a tool result: a finished job looks like a direct call."""
+    result = res.pop("result", None)
+    if res.get("state") == "finished" and isinstance(result, dict):
+        if "error" in result:
+            raise RuntimeError(f"{result['error']}: {result.get('detail') or result['error']} (job {res.get('job_id')})")
+        return {**res, **result}
+    if res.get("state") == "interrupted":
+        res["note"] = ("The job ended without a result, e.g. because the container was stopped. After an update "
+                       "run repair_packages and check the services.")
+    else:
+        res["note"] = (f"Still running in CT {vmid}, nothing is lost. Call job_status(vmid={vmid}, "
+                       f"job_id=\"{res.get('job_id')}\") until state is finished. Do not start it again.")
+    return res
+
+
+SNAPSHOT_FOR = ("update", "repair", "app-update", "compose-up", "root-exec")
+JOB_VERBS = ("update", "repair", "app-update", "root-exec")
+
+
+def is_job(action: dict[str, Any]) -> bool:
+    return action["verb"] in JOB_VERBS or action["verb"] == "compose" and action.get("action") in ("pull", "up")
+
+
+def action_name(action: dict[str, Any]) -> str:
+    if action["verb"] == "guest-power":
+        return f"guest-{action['action']}"
+    return f"compose-{action['action']}" if action["verb"] == "compose" else action["verb"]
+
+
+def run_job(vmid: int, entry: dict, job: dict[str, Any], request_id: str,
+            approval: dict[str, Any]) -> dict[str, Any]:
+    """Start a long change as a job inside the CT and wait a moment for it. Snapshot first."""
+    name = action_name(job)
+    with ct_lock(vmid):
+        # The website makes the snapshot with its own token. If that fails, the change does not start.
+        snap = ask_website("snapshot", timeout=360, id=request_id).get("snapshot") if name in SNAPSHOT_FOR else None
+        res = call_ct_broker(vmid, entry["host"], {"verb": "start", "job": job, "approval": approval}, timeout=45, request_id=request_id)
+    audit(f"{name}-start", vmid, True, {"project": job.get("project"), "snapshot": snap and snap.get("name")}, request_id=request_id)
+    try:
+        res = call_ct_broker(vmid, entry["host"], {"verb": "job", "job_id": request_id, "wait": JOB_WAIT_SECONDS},
+                             timeout=JOB_WAIT_SECONDS + 20, request_id=request_id)
+    except (RuntimeError, ValueError) as exc:  # the job itself is not affected
+        res["status_error"] = sanitize_text(str(exc), 300)
+    if res.get("state") == "running":
+        threading.Thread(target=follow_job, args=(vmid, request_id, job), daemon=True).start()
+    else:
+        audit_job(vmid, res, job, request_id)
+    return {**job_reply(vmid, res), "snapshot": snap}
+
+
+def follow_job(vmid: int, request_id: str, job: dict[str, Any]) -> None:
+    """Wait for the end of a job, also when nobody asks, and tell the website how it went."""
+    deadline = time.monotonic() + 4 * 3600
+    while time.monotonic() < deadline:
+        try:
+            _, entry = require_target(vmid, ("ops",), request_id=request_id)
+            res = call_ct_broker(vmid, entry["host"], {"verb": "job", "job_id": request_id, "wait": JOB_WAIT_SECONDS},
+                                 timeout=JOB_WAIT_SECONDS + 20, request_id=request_id)
+        except PermissionError as exc:  # disconnected in the meantime
+            return report(request_id, False, {"error": sanitize_text(str(exc), 300)})
+        except (RuntimeError, ValueError, OSError):
+            time.sleep(20)
+            continue
+        if res.get("state") in ("finished", "interrupted"):
+            audit_job(vmid, res, job, request_id)
+            try:
+                done = job_reply(vmid, res)
+            except RuntimeError as exc:
+                return report(request_id, False, {"error": sanitize_text(str(exc), 2000)})
+            return report(request_id, done.get("state") == "finished" and done.get("exit_code") == 0, done)
+    report(request_id, False, {"error": "No result after 4 hours"})
+
+
+def report(request_id: str, ok: bool, result: dict[str, Any]) -> None:
+    for _ in range(5):
+        try:
+            ask_website("finish", id=request_id, ok=ok, result=result)
+            return
+        except RuntimeError:
+            time.sleep(3)
+
+
+DIRECT_TIMEOUTS = {"restart": 70, "cleanup": 230, "compose": 90}
+
+
+def execute(vmid: int, action: dict[str, Any], request_id: str, approval: dict[str, Any]) -> dict[str, Any]:
+    """Run an approved action and report the outcome to the website."""
+    name = action_name(action)
+    try:
+        require_not_frozen(name, vmid, request_id=request_id)
+        _, entry = require_target(vmid, ("ops",), request_id=request_id)
+        if is_job(action):
+            res = run_job(vmid, entry, action, request_id, approval)
+            if res.get("state") == "running":
+                return res  # follow_job reports the end
+            done = res.get("state") == "finished" and res.get("exit_code") == 0
+        else:
+            with ct_lock(vmid):
+                res = call_ct_broker(vmid, entry["host"], {**action, "approval": approval}, timeout=DIRECT_TIMEOUTS[action["verb"]], request_id=request_id)
+            done = bool(res.get("healthy", res.get("exit_code") == 0))
+            audit(name, vmid, done, {k: res.get(k) for k in ("service", "project", "target") if res.get(k)} | {"rc": res.get("exit_code")},
+                  request_id=request_id)
+    except Exception as exc:
+        report(request_id, False, {"error": sanitize_text(str(exc), 2000)})
+        raise
+    report(request_id, done, res)
+    return res
+
+
+def change(vmid: int, action: dict[str, Any], request_id: str, reason: str = "") -> dict[str, Any]:
+    """Every change goes through here: the rules of the admin decide whether it runs, waits for an answer or is refused."""
+    require_not_frozen(action_name(action), vmid, request_id=request_id)
+    asked = ask_website("request", timeout=60, id=request_id, vmid=vmid, action=action, reason=reason)
+    if asked["state"] == "denied":
+        audit(f"denied:{action_name(action)}", vmid, False, {"reason": "rule"}, request_id=request_id)
+        raise PermissionError(f"{asked.get('detail')}. The admin can change this rule on {WEB_URL}")
+    if asked["state"] == "approved":
+        return execute(vmid, action, request_id, asked["approval"])
+    if asked["state"] == "pending":  # answer at once: the user learns only from the AI that there is something to decide
+        audit(f"ask:{action_name(action)}", vmid, True, {}, request_id=request_id)
+        return request_reply({**asked, "vmid": vmid})
+    return request_reply(ask_website("wait", timeout=JOB_WAIT_SECONDS + 10, id=asked["id"], wait=JOB_WAIT_SECONDS))
+
+
+def request_reply(row: dict[str, Any]) -> dict[str, Any]:
+    """What the AI learns about a request that needs or needed an answer from the admin."""
+    state, again = row["state"], f"job_status(vmid={row['vmid']}, job_id=\"{row['id']}\")"
+    if state in ("done", "failed"):
+        result = row.get("result") or {}
+        if "error" in result and "exit_code" not in result:
+            raise RuntimeError(f"{result['error']} (job {row['id']})")
+        return {"job_id": row["id"], **result, "state": "finished"}
+    notes = {
+        "pending": f"Not started. The admin has to allow this on {WEB_URL}. Tell the user, then call {again}. "
+                   "It starts by itself after the approval. Do not request it again.",
+        "approved": f"Allowed, starts in a moment. Call {again}.",
+        "running": f"Allowed and running, nothing is lost. Call {again} until state is finished.",
+        "denied": "The admin has denied this. Do not try to reach the same goal another way, ask the user.",
+        "expired": "Nobody answered in time, so this was not started. Ask the user whether it is still wanted.",
+    }
+    return {"job_id": row["id"], "state": "waiting_for_approval" if state == "pending" else state, "note": notes[state],
+            **({"approve_at": WEB_URL} if state == "pending" else {})}
+
+
+def approval_worker() -> None:
+    """Starts what the admin has allowed on the website, also if the AI no longer waits for it."""
+    resumed = False
+    while True:
+        try:
+            if not resumed:  # after a restart of this service: jobs in the containers have continued
+                for row in ask_website("running")["requests"]:
+                    if is_job(row["action"]):
+                        threading.Thread(target=follow_job, args=(row["vmid"], row["id"], row["action"]), daemon=True).start()
+                    else:
+                        report(row["id"], False, {"error": "The gateway was restarted during this action, the result is unknown"})
+                resumed = True
+            found = ask_website("claim", timeout=40, wait=30)
+        except RuntimeError:
+            time.sleep(5)
+            continue
+        if found.get("id"):
+            def start(req: dict = found) -> None:
+                with contextlib.suppress(Exception):  # execute() has reported it to the website
+                    execute(req["vmid"], req["action"], req["id"], req["approval"])
+            threading.Thread(target=start, daemon=True).start()
+
+
+def audit_job(vmid: int, res: dict[str, Any], job: dict[str, Any], request_id: str) -> None:
+    if res.get("state") not in ("finished", "interrupted"):
+        return
+    result = res.get("result") if isinstance(res.get("result"), dict) else {}
+    audit(action_name(job), vmid, result.get("exit_code") == 0,
+          {"rc": result.get("exit_code"), "state": res["state"]}, request_id=request_id)
+
+
+@tool(RO_ANN)
+def job_status(vmid: int, job_id: str = "") -> dict[str, Any]:
+    """Ask for a change that waits for the admin's approval or takes long (job_id from the earlier result, default: the last job in the LXC). Waits up to 40 seconds. state is waiting_for_approval, running, finished (with the full result), denied, expired or interrupted."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("job", vmid, request_id=rid)
+    validate_vmid(vmid)
+    if not re.fullmatch(r"(?:[a-f0-9]{8,32})?", job_id):
+        raise ValueError("Invalid job_id")
+    if job_id:
+        row = ask_website("wait", timeout=JOB_WAIT_SECONDS + 10, id=job_id, wait=JOB_WAIT_SECONDS)
+        if row["state"] != "unknown" and row.get("vmid") == vmid:
+            return request_reply(row)
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
+    # No lock: waiting here must not block other calls for this container
+    res = call_ct_broker(vmid, entry["host"], {"verb": "job", "job_id": job_id, "wait": JOB_WAIT_SECONDS},
+                         timeout=JOB_WAIT_SECONDS + 20, request_id=rid)
+    return job_reply(vmid, res)
+
+
+@tool(RESTART_ANN)
 def restart_service(vmid: int, service: str) -> dict[str, Any]:
     """Restart a non-critical .service unit inside an 'ops'-enrolled LXC via ct-ops-broker (ssh/networking/targets blocked). Checks again after 5 seconds: healthy=false means it failed or keeps crashing, then logs holds the last journal lines (if the admin allowed journal access)."""
     rid = secrets.token_hex(8)
     require_not_frozen("restart", vmid, request_id=rid)
-    _, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
-        res = call_ct_broker(vmid, entry["host"], {"verb": "restart", "service": service}, timeout=70, request_id=rid)
-        audit("restart", vmid, res.get("healthy", res.get("exit_code") == 0), {"service": res.get("service")}, request_id=rid)
-        return res
+    require_target(vmid, ("ops",), request_id=rid)
+    return change(vmid, {"verb": "restart", "service": service}, rid)
 
 
-@mcp.tool(annotations=OPS_NET_ANN)
+@tool(OPS_NET_ANN)
 def update_container(vmid: int, dry_run: bool = False) -> dict[str, Any]:
-    """Run apt-get update & upgrade inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff and optional API snapshot). Set dry_run=True to preview upgradable packages without modifying the CT."""
+    """Run apt-get update & upgrade inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff and a snapshot first where the storage can do it). Runs as a job: if state is running, ask job_status. Set dry_run=True to preview upgradable packages without modifying the CT."""
     rid = secrets.token_hex(8)
     require_not_frozen("plan-update" if dry_run else "update", vmid, request_id=rid)
-    targets, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
-        if dry_run:
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
+    if dry_run:
+        with ct_lock(vmid):
             res = call_ct_broker(vmid, entry["host"], {"verb": "plan-update"}, timeout=45, request_id=rid)
-            res["would_snapshot"] = bool(entry.get("snapshot_before_change", False))
-            audit("plan-update", vmid, res.get("exit_code") == 0, {"count": res.get("count")}, request_id=rid)
-            return res
-        snap = None
-        if entry.get("snapshot_before_change", False):
-            snap = create_api_snapshot(vmid, "update", int(targets.get("keep_snapshots", 5)))
-        res = call_ct_broker(vmid, entry["host"], {"verb": "update"}, timeout=330, request_id=rid)
-        res["snapshot"] = snap
-        audit("update", vmid, res.get("exit_code") == 0, {"snapshot": snap, "rc": res.get("exit_code")}, request_id=rid)
+        audit("plan-update", vmid, res.get("exit_code") == 0, {"count": res.get("count")}, request_id=rid)
         return res
+    return change(vmid, {"verb": "update"}, rid)
 
 
-@mcp.tool(annotations=OPS_NET_ANN)
+@tool(OPS_NET_ANN)
+def update_app(vmid: int, dry_run: bool = False) -> dict[str, Any]:
+    """Update the app of a container that was installed with a community script (community-scripts.org), e.g. Immich or Zigbee2MQTT, inside an 'ops'-enrolled LXC. Runs the official updater of that script, the same as the command `update`, with no arguments and safe defaults for its questions. The admin usually confirms it on the website first: if state is waiting_for_approval, tell the user. Runs as a job, up to 3 hours: ask job_status. changed lists old and new versions. dry_run=True only shows the app and its installed versions. System packages: update_container. Docker: compose_action."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("plan-app-update" if dry_run else "app-update", vmid, request_id=rid)
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
+    if entry.get("app_update") is not True:
+        audit("denied:app-update", vmid, False, {}, request_id=rid)
+        raise PermissionError(f"CT {vmid}: app updates are not allowed or there is no community script. The admin can run `pve-mcp add {vmid}`.")
+    if dry_run:
+        with ct_lock(vmid):
+            res = call_ct_broker(vmid, entry["host"], {"verb": "plan-app-update"}, timeout=30, request_id=rid)
+        audit("plan-app-update", vmid, True, {}, request_id=rid)
+        return res
+    return change(vmid, {"verb": "app-update"}, rid)
+
+
+@tool(OPS_NET_ANN)
 def compose_action(vmid: int, project: str, action: str, service: str = "", dry_run: bool = False,
                    since: str = "", lines: int = 80) -> dict[str, Any]:
-    """Run ps|logs|pull|up|restart for a registered Docker Compose project inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff on pull/up/restart). Set dry_run=True to preview images and running services without modifying containers. For logs: since (e.g. '30m', '24h') and lines per service (1-500)."""
+    """Run ps|logs|pull|up|restart for a registered Docker Compose project inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff on pull/up/restart). Set dry_run=True to preview images and running services without modifying containers. pull and up run as a job: if state is running, ask job_status. For logs: since (e.g. '30m', '24h') and lines per service (1-500)."""
     if action not in ("ps", "logs", "pull", "up", "restart"):
         raise ValueError(f"Unsupported compose action '{action}'")
     rid = secrets.token_hex(8)
     require_not_frozen("plan-compose" if dry_run else f"compose-{action}", vmid, request_id=rid)
-    targets, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
+    if action in ("pull", "up", "restart") and not dry_run:
+        return change(vmid, {"verb": "compose", "project": project, "action": action, "service": service}, rid)
+    with ct_lock(vmid):
         if dry_run:
             res = call_ct_broker(vmid, entry["host"], {"verb": "plan-compose", "project": project}, timeout=45, request_id=rid)
-            res["would_snapshot"] = bool(action in ("pull", "up") and entry.get("snapshot_before_change", False))
             audit("plan-compose", vmid, res.get("exit_code") == 0, {"project": project}, request_id=rid)
             return res
-        snap = None
-        if action in ("pull", "up") and entry.get("snapshot_before_change", False):
-            snap = create_api_snapshot(vmid, f"compose-{project}-{action}", int(targets.get("keep_snapshots", 5)))
-        timeout = 270 if action in ("pull", "up") else (90 if action == "restart" else 45)
         res = call_ct_broker(
             vmid, entry["host"],
             {"verb": "compose", "project": project, "action": action, "service": service, "since": since, "lines": lines},
-            timeout=timeout,
+            timeout=45,
             request_id=rid,
         )
         if action == "logs" and "since" not in res:
             res["legacy_broker"] = True  # old broker: ignored since and lines, always the last 80
-        res["snapshot"] = snap
         audit(f"compose-{action}", vmid, res.get("exit_code") == 0,
-              {"project": project, "snapshot": snap, "rc": res.get("exit_code")}, request_id=rid)
+              {"project": project, "rc": res.get("exit_code")}, request_id=rid)
         return res
 
 
-@mcp.tool(annotations=OPS_NET_ANN)
+@tool(OPS_NET_ANN)
 def repair_packages(vmid: int) -> dict[str, Any]:
-    """Finish an interrupted package update inside an 'ops'-enrolled LXC via ct-ops-broker (dpkg --configure -a, then apt-get -f install, never removes packages; with pre/post service diff and optional API snapshot)."""
+    """Finish an interrupted package update inside an 'ops'-enrolled LXC via ct-ops-broker (dpkg --configure -a, then apt-get -f install, never removes packages; with pre/post service diff and a snapshot first where the storage can do it). Runs as a job: if state is running, ask job_status."""
     rid = secrets.token_hex(8)
     require_not_frozen("repair", vmid, request_id=rid)
-    targets, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
-        snap = None
-        if entry.get("snapshot_before_change", False):
-            snap = create_api_snapshot(vmid, "repair", int(targets.get("keep_snapshots", 5)))
-        res = call_ct_broker(vmid, entry["host"], {"verb": "repair"}, timeout=330, request_id=rid)
-        res["snapshot"] = snap
-        audit("repair", vmid, res.get("exit_code") == 0, {"snapshot": snap, "rc": res.get("exit_code")}, request_id=rid)
-        return res
+    require_target(vmid, ("ops",), request_id=rid)
+    return change(vmid, {"verb": "repair"}, rid)
 
 
-@mcp.tool(annotations=RESTART_ANN)
+@tool(OPS_NET_ANN)
+def run_as_root(vmid: int, command: str, reason: str) -> dict[str, Any]:
+    """Ask the admin to allow one bash command as root inside an 'ops'-enrolled LXC, e.g. to edit a configuration file or install a package. The admin sees the exact command on the gateway's website and allows or denies it, nothing runs before that. Use it only if no other tool can do the job. Keep the command short and readable, one purpose, no encoding or downloads piped into a shell, and make a backup copy before editing a file. reason: one plain sentence for a person who may not know Linux, in the user's language. Up to 4000 characters, runs up to one hour. If state is waiting_for_approval, tell the user and ask job_status."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("root-exec", vmid, request_id=rid)
+    require_target(vmid, ("ops",), request_id=rid)
+    if not isinstance(command, str) or not command.strip() or len(command) > 4000:
+        raise ValueError("Invalid command (1 to 4000 characters)")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("The admin needs a reason")
+    return change(vmid, {"verb": "root-exec", "command": command}, rid, reason)
+
+
+@tool(RESTART_ANN)
 def cleanup(vmid: int, target: str, dry_run: bool = True) -> dict[str, Any]:
     """Free disk space inside an 'ops'-enrolled LXC via ct-ops-broker. target: 'apt' (package cache), 'journal' (archived logs older than 14 days, deletes them for good, needs journal access) or 'docker' (untagged images and build cache, never volumes; after a Compose update this removes the previous image, so make sure the new one works first). Only previews unless dry_run=False."""
     rid = secrets.token_hex(8)
     verb = "plan-cleanup" if dry_run else "cleanup"
     require_not_frozen(verb, vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
+    if dry_run is False:
+        return change(vmid, {"verb": "cleanup", "target": target, "dry_run": False}, rid)
+    with ct_lock(vmid):
         res = call_ct_broker(vmid, entry["host"], {"verb": "cleanup", "target": target, "dry_run": dry_run},
                              timeout=230, request_id=rid)
         audit(verb, vmid, res.get("exit_code") == 0, {"target": res.get("target"), "rc": res.get("exit_code")}, request_id=rid)
         return res
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def disk_usage(vmid: int, path: str = "/") -> dict[str, Any]:
     """Show the largest folders and files (up to 3 levels below path, from 1 MiB, root view, names and sizes only) inside an 'ops'-enrolled LXC via ct-ops-broker, plus free space, inodes, journal and Docker usage. Stays on one filesystem, skips protected folders and hides names inside /root and /home/<user>; call again with a deeper path to drill down."""
     rid = secrets.token_hex(8)
     require_not_frozen("disk-usage", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
+    with ct_lock(vmid):
         res = call_ct_broker(vmid, entry["host"], {"verb": "disk-usage", "path": path}, timeout=120, request_id=rid)
         audit("disk-usage", vmid, bool(res.get("complete")), {"rc": res.get("exit_code")}, request_id=rid)
         return res
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def docker_status(vmid: int) -> dict[str, Any]:
     """List all Docker containers inside an 'ops'-enrolled LXC via ct-ops-broker, also outside registered Compose projects: state, exit code, OOM kill, restarts, health and memory limit. Broken ones first, never environment variables."""
     rid = secrets.token_hex(8)
     require_not_frozen("docker-status", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
+    with ct_lock(vmid):
         res = call_ct_broker(vmid, entry["host"], {"verb": "docker-status"}, timeout=70, request_id=rid)
         audit("docker-status", vmid, res.get("exit_code") == 0, {"rc": res.get("exit_code")}, request_id=rid)
         return res
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def check_container_policy(vmid: int) -> dict[str, Any]:
     """Verify ACLs, parent directories, ai-ops groups, and compose permissions inside an 'ops'-enrolled LXC."""
     rid = secrets.token_hex(8)
     require_not_frozen("check", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
+    with ct_lock(vmid):
         res = call_ct_broker(vmid, entry["host"], {"verb": "check"}, timeout=30, request_id=rid)
         audit("check", vmid, bool(res.get("ok")), {}, request_id=rid)
         return res
+
+
+@tool(RESTART_ANN)
+def guest_power(vmid: int, action: str, reason: str) -> dict[str, Any]:
+    """Start, shut down, reboot or stop a container or VM as a whole, also one that is not enrolled. action: 'start', 'shutdown' (clean, up to 3 minutes), 'reboot' (clean) or 'stop' (like pulling the plug, can lose data: only if shutdown has failed). The admin usually confirms it on the website first: if state is waiting_for_approval, tell the user and ask job_status. reason: one plain sentence for the admin, in the user's language. To restart only a service or Docker app use restart_service or compose_action."""
+    rid = secrets.token_hex(8)
+    validate_vmid(vmid)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("The admin needs a reason")
+    return change(vmid, {"verb": "guest-power", "action": action}, rid, reason)
+
+
+@tool(RESTART_ANN)
+def set_guest_resources(vmid: int, reason: str, memory_mib: int = 0, cores: int = 0) -> dict[str, Any]:
+    """Change the memory (MiB) and/or CPU cores of a container or VM, 0 = leave as it is. Look at get_guest_details and get_guest_metrics first, and check that the node has enough free memory. The admin confirms the old and new values on the website: if state is waiting_for_approval, tell the user and ask job_status. Containers change at once, after_restart=true means a VM needs a restart. reason: one plain sentence for the admin, in the user's language."""
+    rid = secrets.token_hex(8)
+    validate_vmid(vmid)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("The admin needs a reason")
+    action = {"verb": "guest-resources", **({"memory": memory_mib} if memory_mib else {}), **({"cores": cores} if cores else {})}
+    return change(vmid, action, rid, reason)
 
 
 # ==================== MCP Prompts (Read-Only Workflows) ====================
@@ -2085,12 +2297,11 @@ def targets_policy() -> str:
         ((k, v) for k, v in (targets.get("containers") or {}).items() if str(k).isdigit() and isinstance(v, dict)),
         key=lambda kv: int(kv[0]),
     ):
-        item = pick(entry, ("name", "host", "access", "deny_logs", "snapshot_before_change", "protect_paths"))
+        item = pick(entry, ("name", "host", "access", "deny_logs", "shell", "app_update", "protect_paths"))
         item["compose_projects"] = compose_projects(entry)
         containers[str(vmid)] = item
     return json.dumps({
         "freeze": freeze_state(),
-        "keep_snapshots": int(targets.get("keep_snapshots", 5)),
         "pbs": {
             "configured": pbs_state() is None,
             "host": PBS_HOST if pbs_state() is None else None,
@@ -2099,7 +2310,6 @@ def targets_policy() -> str:
         "limits": {
             "max_capture_bytes": MAX_CAPTURE_BYTES,
             "max_output_chars": MAX_OUTPUT_CHARS,
-            "max_snapshots_per_24h": MAX_SNAPSHOTS_PER_24H,
         },
         "containers": containers,
     }, ensure_ascii=False)
@@ -2111,7 +2321,7 @@ app = mcp.streamable_http_app()
 async def secured(scope, receive, send):
     if scope["type"] == "http":
         client_ip = scope["client"][0]
-        if MCP_ALLOWED_CLIENTS is not None and client_ip not in MCP_ALLOWED_CLIENTS:
+        if MCP_ALLOWED_CLIENTS is not None and not any(ipaddress.ip_address(client_ip) in net for net in MCP_ALLOWED_CLIENTS):
             return await Response(status_code=403)(scope, receive, send)
         headers = dict(scope["headers"])
         if not secrets.compare_digest(headers.get(b"authorization", b""), auth):
@@ -2120,6 +2330,7 @@ async def secured(scope, receive, send):
 
 
 if __name__ == "__main__":
+    threading.Thread(target=approval_worker, daemon=True).start()
     uvicorn.run(secured, host=MCP_BIND_HOST, port=MCP_PORT, proxy_headers=False,
                 access_log=False, ssl_keyfile=str(CREDS / "key"),
                 ssl_certfile=str(CONFIG / "server.crt"))

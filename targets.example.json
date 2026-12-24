@@ -7,7 +7,6 @@
       "access": "unprivileged",
       "deny_logs": false,
       "journal": false,
-      "snapshot_before_change": false,
       "compose": {}
     },
     "121": {
@@ -16,7 +15,6 @@
       "access": "ops",
       "deny_logs": false,
       "journal": false,
-      "snapshot_before_change": true,
       "compose": {
         "app": "/opt/app"
       }
