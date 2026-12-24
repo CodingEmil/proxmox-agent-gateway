@@ -92,7 +92,7 @@ remove_user() {
 }
 remove_broker() {
   remove_user ai-broker
-  rm -rf /usr/local/sbin/ct-ops-broker /etc/ct-ops-broker /etc/sudoers.d/ai-broker
+  rm -rf /usr/local/sbin/ct-ops-broker /etc/ct-ops-broker /etc/sudoers.d/ai-broker /var/lib/ct-ops-broker
 }
 
 if [[ "$UNINSTALL" -eq 1 ]]; then

@@ -321,7 +321,7 @@ def run_offline_tests():
     print("[PASS] 12. compose ps (NDJSON + JSON array) & pre/post service_diff")
 
     run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg)
-    print("\nALL 16 HOST-FREE BROKER SECURITY TESTS PASSED!")
+    print("\nALL 17 HOST-FREE BROKER SECURITY TESTS PASSED!")
 
 
 def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
@@ -345,6 +345,35 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
     for bad in ({"since": "--follow"}, {"since": "1d"}, {"since": 5}, {"lines": 0}, {"lines": 501}, {"lines": "80"}, {"lines": True}):
         assert rejected({"verb": "compose", "project": "app", "action": "logs", **bad}, ops_cfg, ValueError), bad
     print("[PASS] 12a. Log tail keeps the newest lines, redacts before cutting, validates since/lines")
+
+    # 12e. Jobs: strict verbs, one at a time, result or interrupted. Updates keep the newest output and are not killed
+    br.JOB_DIR = Path(tempfile.mkdtemp(prefix="ct-broker-jobs-")) / "jobs"
+    rid = "0123456789abcdef"
+    start = {"verb": "start", "request_id": rid, "job": {"verb": "update"}}
+    for job in ({"verb": "restart", "service": "x"}, {"verb": "start"}, {"verb": "compose", "action": "logs"}, "update", None):
+        assert rejected({**start, "job": job}, ops_cfg, ValueError), job
+    assert rejected({"verb": "start", "job": {"verb": "update"}}, ops_cfg, ValueError), "job without id"
+    off = {**ops_cfg, "ops_enabled": False}
+    assert rejected(start, off, PermissionError) and rejected({"verb": "job"}, off, PermissionError)
+    with mock.patch.object(br, "run_cmd", return_value=(0, "active\n", "")) as run:
+        with br.ops_lock():
+            assert rejected(start, ops_cfg, RuntimeError) and not run.called
+        assert br.handle_request(start, ops_cfg)["job_id"] == rid
+        assert run.call_args.args[0][-2:] == ["--job", rid] and "--property=RefuseManualStop=yes" in run.call_args.args[0]
+        assert br.handle_request({"verb": "job"}, ops_cfg)["state"] == "running"
+        assert rejected(start, ops_cfg, ValueError), "same job twice"
+    with mock.patch.object(br, "run_cmd", return_value=(3, "inactive\n", "")):
+        assert br.handle_request({"verb": "job", "job_id": rid, "wait": 5}, ops_cfg)["state"] == "interrupted"
+        with mock.patch.object(br, "load_config", return_value=ops_cfg), \
+             mock.patch.object(br, "handle_packages", return_value={"exit_code": 0}):
+            assert br.run_job(rid) == 0
+        done = br.handle_request({"verb": "job"}, ops_cfg)
+        assert done["state"] == "finished" and done["result"]["exit_code"] == 0, done
+        for bad in ({"job_id": "../x"}, {"job_id": "ffffffff"}, {"wait": 46}, {"wait": True}):
+            assert rejected({"verb": "job", **bad}, ops_cfg, ValueError), bad
+    rc, out, _ = br.run_cmd([sys.executable, "-c", "print('A' * 200000 + 'END')"], max_bytes=4096, keep_tail=True)
+    assert rc == 0 and len(out) == 4096 and out.endswith("END\n"), (rc, len(out))
+    print("[PASS] 12e. Jobs run only fixed verbs, one at a time, and keep their result")
 
     # 12b. A crash loop is unhealthy although systemctl restart succeeded. deny_logs also covers these log lines
     def fake_systemctl(state):
@@ -879,6 +908,30 @@ def run_gateway_ssh_tests():
     print("[PASS] 26a. ssh '--' before the destination, broker reply sanitizing, malformed compose entries")
 
 
+def run_job_and_snapshot_tests():
+    ns = load_server_subset({"recent_snapshot", "SNAPSHOT_REUSE_SECONDS", "job_reply"}, sanitize_text=lambda t, *_: t)
+    now = 1_800_000_000
+    snap = ns["recent_snapshot"]
+    rows = [{"name": "current"}, {"name": "old", "snaptime": now - 25 * 3600}, {"name": "nightly", "snaptime": now - 9 * 3600}]
+    assert snap(rows, now) == {"name": "nightly", "created": False, "age_hours": 9.0}, "a snapshot by the user counts"
+    assert snap(rows[:2], now) is None and snap([], now) is None
+    assert snap([{"name": "x", "snaptime": now - 60, "snapstate": "delete"}], now) is None, "incomplete snapshot"
+    assert snap([{"name": "x", "snaptime": now + 9999}], now) is None, "clock far in the future"
+    reply = ns["job_reply"]
+    assert reply(110, {"state": "finished", "job_id": "a", "result": {"exit_code": 0}}) == \
+        {"state": "finished", "job_id": "a", "exit_code": 0}
+    assert "job_status(vmid=110" in reply(110, {"state": "running", "job_id": "a"})["note"]
+    assert "repair_packages" in reply(110, {"state": "interrupted"})["note"]
+    try:
+        reply(110, {"state": "finished", "result": {"error": "policy_denied"}})
+        raise AssertionError("a failed job must raise")
+    except RuntimeError:
+        pass
+    src = (ROOT / "server.py").read_text(encoding="utf-8")
+    assert src.count("mcp.tool(") == 1, "tools must be registered with @tool, otherwise they block the event loop"
+    print("[PASS] 26b. A snapshot from the last 24 hours is reused, job replies, tools run in threads")
+
+
 def run_host_tests():
     import datetime
     from zoneinfo import ZoneInfo
@@ -1088,7 +1141,7 @@ def run_live_mcp_tests():
         "list_enrolled_containers",
         "run_in_container", "restart_service", "update_container",
         "compose_action", "check_container_policy",
-        "repair_packages", "cleanup", "disk_usage", "docker_status",
+        "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status",
     }
     assert set(tools) == expected_tools, f"Tool mismatch: {set(tools) ^ expected_tools}"
     # Verify MCP tool annotations and read-only diagnostics.
@@ -1109,7 +1162,7 @@ def run_live_mcp_tests():
         "get_pbs_task_log",
         "run_in_container", "restart_service", "update_container",
         "compose_action", "check_container_policy",
-        "repair_packages", "cleanup", "disk_usage", "docker_status",
+        "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status",
     }
     ro_results = {}
     for name in sorted(ro_no_args):
@@ -1191,6 +1244,7 @@ if __name__ == "__main__":
     run_pbs_offline_tests()
     run_backup_tests()
     run_gateway_ssh_tests()
+    run_job_and_snapshot_tests()
     run_host_tests()
     run_trend_test()
     run_installer_test()

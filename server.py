@@ -1,3 +1,4 @@
+import contextlib
 import datetime
 import functools
 import http.client
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import anyio.to_thread
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -54,7 +56,8 @@ MCP_ALLOWED_CLIENTS = None if _raw_clients == "*" else {c.strip() for c in _raw_
 MAX_CAPTURE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 32_768
 MIN_SNAPSHOT_AGE_SECONDS = 24 * 3600
-MAX_SNAPSHOTS_PER_24H = 12
+SNAPSHOT_REUSE_SECONDS = 24 * 3600  # a snapshot this recent, e.g. the nightly one, is enough
+JOB_WAIT_SECONDS = 40  # below the 60 s after which some MCP clients give up
 CLUSTER_IP_TTL_SECONDS = 300
 
 NODE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -131,6 +134,18 @@ def get_vmid_lock(vmid: int) -> threading.Lock:
             lock = threading.Lock()
             _vmid_locks[vmid] = lock
         return lock
+
+
+@contextlib.contextmanager
+def ct_lock(vmid: int):
+    """One operation per container at a time. Waits briefly instead of failing on parallel read-only calls."""
+    lock = get_vmid_lock(vmid)
+    if not lock.acquire(timeout=20):
+        raise RuntimeError(f"CT {vmid} is busy with another operation, try again shortly")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def sanitize_text(text: str, limit: int = MAX_OUTPUT_CHARS, tail: bool = False) -> str:
@@ -516,8 +531,20 @@ def resolve_lxc_node(vmid: int) -> str:
     return node
 
 
-def create_api_snapshot(vmid: int, label: str, keep: int) -> str:
-    """Optional host-free Proxmox API snapshot (requires dedicated snap_token scoped to /vms/<vmid>)."""
+def recent_snapshot(rows: list[dict], now: float) -> dict[str, Any] | None:
+    """Newest complete snapshot of any origin that is young enough to count as the way back."""
+    done = [r for r in rows if r.get("name") != "current" and not r.get("snapstate")
+            and isinstance(r.get("snaptime"), (int, float)) and -300 <= now - r["snaptime"] < SNAPSHOT_REUSE_SECONDS]
+    if not done:
+        return None
+    newest = max(done, key=lambda r: r["snaptime"])
+    return {"name": sanitize_text(str(newest.get("name")), 64), "created": False,
+            "age_hours": round(max(0.0, now - newest["snaptime"]) / 3600, 1)}
+
+
+def ensure_snapshot(vmid: int, label: str, keep: int) -> dict[str, Any]:
+    """Make sure a snapshot from the last 24 hours exists. Creates one through the Proxmox API only if there is
+    none yet, no matter who made it (requires dedicated snap_token scoped to /vms/<vmid>)."""
     node = resolve_lxc_node(vmid)
     # Check guest lock & protection before mutating snapshots (requires VM.Audit on snap_token)
     cfg = pve_request("GET", f"nodes/{node}/lxc/{vmid}/config",
@@ -529,6 +556,9 @@ def create_api_snapshot(vmid: int, label: str, keep: int) -> str:
     now = datetime.datetime.now(datetime.timezone.utc)
     existing = pve_request("GET", f"nodes/{node}/lxc/{vmid}/snapshot",
                            token_file="snap_token", token_id=PVE_SNAP_TOKEN_ID)
+    recent = recent_snapshot(existing, now.timestamp())
+    if recent:
+        return recent
     ai_snaps = []
     for s in existing:
         name = s.get("name", "")
@@ -539,10 +569,6 @@ def create_api_snapshot(vmid: int, label: str, keep: int) -> str:
                 ai_snaps.append((name, ts))
             except ValueError:
                 pass
-    recent_24h = [n for n, ts in ai_snaps if (now - ts).total_seconds() < MIN_SNAPSHOT_AGE_SECONDS]
-    if len(recent_24h) >= MAX_SNAPSHOTS_PER_24H:
-        raise RuntimeError(f"Snapshot rate limit ({MAX_SNAPSHOTS_PER_24H}/24h) reached for CT {vmid}")
-
     safe_label = re.sub(r"[^a-z0-9_-]", "", label.lower())[:20] or "op"
     snap_name = f"ai-{now.strftime('%Y%m%d-%H%M%S')}-{safe_label}"
     upid = pve_request(
@@ -578,7 +604,7 @@ def create_api_snapshot(vmid: int, label: str, keep: int) -> str:
                                     token_file="snap_token", token_id=PVE_SNAP_TOKEN_ID)
                     except RuntimeError:
                         pass
-    return snap_name
+    return {"name": snap_name, "created": True, "age_hours": 0.0}
 
 
 def call_ct_broker(vmid: int, host: str, payload: dict[str, Any], timeout: int = 90,
@@ -617,6 +643,18 @@ mcp = FastMCP("Proxmox", stateless_http=True, json_response=True,
               transport_security=TransportSecuritySettings(
                   enable_dns_rebinding_protection=True,
                   allowed_hosts=MCP_ALLOWED_HOSTS))
+
+
+def tool(annotations: ToolAnnotations):
+    """Register a tool that runs in a worker thread. FastMCP calls plain functions in its event loop,
+    where one slow container would block every other request, monitoring included."""
+    def register(fn):
+        @functools.wraps(fn)
+        async def in_thread(*args, **kwargs):
+            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+        mcp.tool(annotations=annotations)(in_thread)
+        return fn
+    return register
 
 
 def compose_projects(entry: dict) -> list[str]:
@@ -709,25 +747,25 @@ def _read_recent_audit_entries(limit: int = 50) -> list[dict]:
 
 # ==================== Read-Only Proxmox API Tools (0 host scripts) ====================
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def list_guests() -> list[dict]:
     """List VMs and LXCs with status and resource usage. Sizes in bytes, uptime in seconds."""
     return select_api("cluster/resources?type=vm", "vmid name node type status cpu maxcpu mem maxmem disk maxdisk uptime")
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def list_nodes() -> list[dict]:
     """List node status, CPU fraction, memory and disk usage in bytes."""
     return select_api("nodes", "node status cpu maxcpu mem maxmem disk maxdisk uptime")
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def list_storage() -> list[dict]:
     """List storage capacity and usage in bytes by node."""
     return select_api("cluster/resources?type=storage", "storage node status disk maxdisk shared")
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def recent_tasks() -> list[dict]:
     """Return up to 30 recent visible tasks without raw logs (user names appear only inside failed-task UPIDs)."""
     raw_tasks = fetch("cluster/tasks")
@@ -742,7 +780,7 @@ def recent_tasks() -> list[dict]:
     return sorted(out, key=lambda task: task.get("starttime", 0), reverse=True)[:30]
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_node_health() -> dict[str, Any]:
     """Return Proxmox VE version, kernel, load average, CPU model, memory, swap, rootfs usage, and cached pending updates (if permitted) per online node."""
     ver = pick(fetch("version"), ("version", "release", "repoid"))
@@ -780,7 +818,7 @@ def get_node_health() -> dict[str, Any]:
     return {"cluster_version": ver, "nodes": nodes}
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_host_services() -> list[dict]:
     """List Proxmox host services and their systemd/active states per online node."""
     keys = ("service", "name", "state", "active-state", "unit-state", "desc")
@@ -793,7 +831,7 @@ def get_host_services() -> list[dict]:
     return rows
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_disk_health() -> dict[str, Any]:
     """Return physical disk SMART health/wearout and ZFS pool health per online node."""
     disk_keys = ("devpath", "type", "model", "size", "health", "wearout", "used", "gpt", "rpm")
@@ -822,7 +860,7 @@ def _host_timing(node: str) -> tuple[dict, int]:
     return clock, clock["time"] - uptime
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_host_diagnostics(node: str) -> dict[str, Any]:
     """Estimate boot time, show 24h CPU sample gaps and pre-boot averages, and list PCI devices. Gaps do not establish the cause of an outage."""
     _require_online_node(node)
@@ -863,7 +901,7 @@ def get_host_diagnostics(node: str) -> dict[str, Any]:
     return result
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_disk_smart(node: str, disk: str) -> dict[str, Any]:
     """Read SMART attributes for a physical devpath returned by get_disk_health. No self-tests."""
     if not isinstance(disk, str) or not re.fullmatch(r"/dev/[a-zA-Z0-9]{1,48}", disk):
@@ -889,7 +927,7 @@ HOST_LOG_SOURCE = re.compile(
 )
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80) -> dict[str, Any]:
     """Read selected kernel, storage and shutdown messages for one hour before estimated boot or now. Requires existing Sys.Syslog. No exact boot ID."""
     if window not in ("pre_boot", "recent") or type(max_lines) is not int or not 1 <= max_lines <= 100:
@@ -927,7 +965,7 @@ def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80) -
             "truncated": len(lines) > max_lines or (total > 500 if isinstance(total, int) else len(rows) >= 500)}
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_backup_status() -> dict[str, Any]:
     """Return backup jobs, uncovered guests, recent runs and latest visible backups. Check partial/errors before interpreting missing data."""
     errors = []
@@ -1028,7 +1066,7 @@ def get_backup_status() -> dict[str, Any]:
     }
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_network_status() -> list[dict]:
     """List host network interfaces and bridges per online node."""
     keys = ("iface", "type", "active", "exists", "method", "method6", "address", "cidr",
@@ -1042,7 +1080,7 @@ def get_network_status() -> list[dict]:
     return rows
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_guest_details(vmid: int) -> dict[str, Any]:
     """Return filtered config (without free-text notes), live metrics, and snapshots for a single VM or LXC by vmid."""
     validate_vmid(vmid)
@@ -1071,7 +1109,7 @@ def get_guest_details(vmid: int) -> dict[str, Any]:
     return {"vmid": vmid, "node": node, "type": gtype, "status": status, "config": config, "snapshots": snaps}
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_failed_task_log(node: str, upid: str, max_lines: int = 100) -> dict[str, Any]:
     """Return bounded, redacted tail log lines for a stopped Proxmox task whose exitstatus is not OK (e.g. failed backup or warning)."""
     if not isinstance(node, str) or not NODE_RE.fullmatch(node):
@@ -1112,7 +1150,7 @@ def get_failed_task_log(node: str, upid: str, max_lines: int = 100) -> dict[str,
     }
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_guest_metrics(vmid: int, timeframe: str = "day") -> dict[str, Any]:
     """Return server-aggregated RRD trend metrics (min/avg/max/last) for a VM or LXC over hour, day, week, or month, plus the disk growth per day (LXC only, None for 'hour')."""
     validate_vmid(vmid)
@@ -1183,7 +1221,7 @@ def get_guest_metrics(vmid: int, timeframe: str = "day") -> dict[str, Any]:
     }
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def list_enrolled_containers() -> list[dict]:
     """List LXCs enrolled in targets.json with access level, protected paths, compose projects, last pve-mcp check, last audit event and the gateway-wide FREEZE state (frozen=true blocks every command and maintenance tool; no keys or secrets)."""
     status = {}
@@ -1505,7 +1543,7 @@ def summarize_pbs_snapshots(
     }
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_pbs_status() -> dict[str, Any]:
     """Return read-only Proxmox Backup Server health: version, host resources, pending updates (GET-only), datastores, GC/verify/prune/sync jobs, failed tasks (7d), and disks/ZFS."""
     if pbs_state() is not None:
@@ -1719,7 +1757,7 @@ def get_pbs_status() -> dict[str, Any]:
     }
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_pbs_backups(vmid: int | None = None) -> dict[str, Any]:
     """Return read-only PBS backup coverage and verification summary across datastores/namespaces, or latest 10 snapshots for a single vmid."""
     if pbs_state() is not None:
@@ -1816,7 +1854,7 @@ def get_pbs_backups(vmid: int | None = None) -> dict[str, Any]:
     return summarize_pbs_snapshots(scopes, pve_guests=pve_guests, vmid=vmid, degraded=degraded)
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def get_pbs_task_log(upid: str, max_lines: int = 100) -> dict[str, Any]:
     """Return bounded, redacted tail log lines for a stopped PBS task whose exitstatus is not OK."""
     if pbs_state() is not None:
@@ -1859,7 +1897,7 @@ def get_pbs_task_log(upid: str, max_lines: int = 100) -> dict[str, Any]:
 
 # ==================== Direct CT SSH Tools (host-free!) ====================
 
-@mcp.tool(annotations=EXEC_ANN)
+@tool(EXEC_ANN)
 def run_in_container(vmid: int, command: str) -> dict[str, Any]:
     """Run a shell command inside an enrolled LXC via direct SSH as unprivileged 'ai-ops' (no sudo/docker, protected folders blocked by ACL, 60s timeout). Can read the CT's system journal if the admin allowed it, e.g. `journalctl -u nginx --since -1h -n 200 --no-pager`. Long output keeps the end."""
     rid = secrets.token_hex(8)
@@ -1888,58 +1926,112 @@ def run_in_container(vmid: int, command: str) -> dict[str, Any]:
         lock.release()
 
 
-@mcp.tool(annotations=RESTART_ANN)
+def job_reply(vmid: int, res: dict[str, Any]) -> dict[str, Any]:
+    """Turn a job state from the broker into a tool result: a finished job looks like a direct call."""
+    result = res.pop("result", None)
+    if res.get("state") == "finished" and isinstance(result, dict):
+        if "error" in result:
+            raise RuntimeError(f"{result['error']}: {result.get('detail') or result['error']} (job {res.get('job_id')})")
+        return {**res, **result}
+    if res.get("state") == "interrupted":
+        res["note"] = ("The job ended without a result, e.g. because the container was stopped. After an update "
+                       "run repair_packages and check the services.")
+    else:
+        res["note"] = (f"Still running in CT {vmid}, nothing is lost. Call job_status(vmid={vmid}, "
+                       f"job_id=\"{res.get('job_id')}\") until state is finished. Do not start it again.")
+    return res
+
+
+def run_job(vmid: int, entry: dict, targets: dict, verb: str, job: dict[str, Any], label: str,
+            request_id: str) -> dict[str, Any]:
+    """Start a long change as a job inside the CT and wait a moment for it. Snapshot first, if the admin wants one."""
+    with ct_lock(vmid):
+        snap = None
+        if entry.get("snapshot_before_change", False):
+            snap = ensure_snapshot(vmid, label, int(targets.get("keep_snapshots", 5)))
+        res = call_ct_broker(vmid, entry["host"], {"verb": "start", "job": job}, timeout=45, request_id=request_id)
+    audit(f"{verb}-start", vmid, True, {"project": job.get("project"), "snapshot": snap and snap["name"]}, request_id=request_id)
+    try:
+        res = call_ct_broker(vmid, entry["host"], {"verb": "job", "job_id": request_id, "wait": JOB_WAIT_SECONDS},
+                             timeout=JOB_WAIT_SECONDS + 20, request_id=request_id)
+    except (RuntimeError, ValueError) as exc:  # the job itself is not affected
+        res["status_error"] = sanitize_text(str(exc), 300)
+    audit_job(vmid, res, request_id)
+    return {**job_reply(vmid, res), "snapshot": snap}
+
+
+def audit_job(vmid: int, res: dict[str, Any], request_id: str) -> None:
+    if res.get("state") not in ("finished", "interrupted"):
+        return
+    result = res.get("result") if isinstance(res.get("result"), dict) else {}
+    verb = {"update": "update", "repair": "repair"}.get(str(res.get("verb")))
+    if verb is None:  # the CT reports these fields: only known names go into the audit log
+        verb = f"compose-{res['action']}" if res.get("action") in ("pull", "up") else "job"
+    audit(verb, vmid, result.get("exit_code") == 0,
+          {"rc": result.get("exit_code"), "state": res["state"]}, request_id=request_id)
+
+
+@tool(RO_ANN)
+def job_status(vmid: int, job_id: str = "") -> dict[str, Any]:
+    """Ask for a long-running update, repair, or compose pull/up inside an 'ops'-enrolled LXC (default: the last one). Waits up to 40 seconds for it to finish. state is running, finished (with the full result) or interrupted."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("job", vmid, request_id=rid)
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
+    if not re.fullmatch(r"(?:[a-f0-9]{8,32})?", job_id):
+        raise ValueError("Invalid job_id")
+    # No lock: waiting here must not block other calls for this container
+    res = call_ct_broker(vmid, entry["host"], {"verb": "job", "job_id": job_id, "wait": JOB_WAIT_SECONDS},
+                         timeout=JOB_WAIT_SECONDS + 20, request_id=rid)
+    audit_job(vmid, res, rid)
+    return job_reply(vmid, res)
+
+
+@tool(RESTART_ANN)
 def restart_service(vmid: int, service: str) -> dict[str, Any]:
     """Restart a non-critical .service unit inside an 'ops'-enrolled LXC via ct-ops-broker (ssh/networking/targets blocked). Checks again after 5 seconds: healthy=false means it failed or keeps crashing, then logs holds the last journal lines (if the admin allowed journal access)."""
     rid = secrets.token_hex(8)
     require_not_frozen("restart", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
+    with ct_lock(vmid):
         res = call_ct_broker(vmid, entry["host"], {"verb": "restart", "service": service}, timeout=70, request_id=rid)
         audit("restart", vmid, res.get("healthy", res.get("exit_code") == 0), {"service": res.get("service")}, request_id=rid)
         return res
 
 
-@mcp.tool(annotations=OPS_NET_ANN)
+@tool(OPS_NET_ANN)
 def update_container(vmid: int, dry_run: bool = False) -> dict[str, Any]:
-    """Run apt-get update & upgrade inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff and optional API snapshot). Set dry_run=True to preview upgradable packages without modifying the CT."""
+    """Run apt-get update & upgrade inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff and optional API snapshot). Runs as a job: if state is running, ask job_status. Set dry_run=True to preview upgradable packages without modifying the CT."""
     rid = secrets.token_hex(8)
     require_not_frozen("plan-update" if dry_run else "update", vmid, request_id=rid)
     targets, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
-        if dry_run:
+    if dry_run:
+        with ct_lock(vmid):
             res = call_ct_broker(vmid, entry["host"], {"verb": "plan-update"}, timeout=45, request_id=rid)
-            res["would_snapshot"] = bool(entry.get("snapshot_before_change", False))
-            audit("plan-update", vmid, res.get("exit_code") == 0, {"count": res.get("count")}, request_id=rid)
-            return res
-        snap = None
-        if entry.get("snapshot_before_change", False):
-            snap = create_api_snapshot(vmid, "update", int(targets.get("keep_snapshots", 5)))
-        res = call_ct_broker(vmid, entry["host"], {"verb": "update"}, timeout=330, request_id=rid)
-        res["snapshot"] = snap
-        audit("update", vmid, res.get("exit_code") == 0, {"snapshot": snap, "rc": res.get("exit_code")}, request_id=rid)
+        res["would_snapshot"] = bool(entry.get("snapshot_before_change", False))
+        audit("plan-update", vmid, res.get("exit_code") == 0, {"count": res.get("count")}, request_id=rid)
         return res
+    return run_job(vmid, entry, targets, "update", {"verb": "update"}, "update", rid)
 
 
-@mcp.tool(annotations=OPS_NET_ANN)
+@tool(OPS_NET_ANN)
 def compose_action(vmid: int, project: str, action: str, service: str = "", dry_run: bool = False,
                    since: str = "", lines: int = 80) -> dict[str, Any]:
-    """Run ps|logs|pull|up|restart for a registered Docker Compose project inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff on pull/up/restart). Set dry_run=True to preview images and running services without modifying containers. For logs: since (e.g. '30m', '24h') and lines per service (1-500)."""
+    """Run ps|logs|pull|up|restart for a registered Docker Compose project inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff on pull/up/restart). Set dry_run=True to preview images and running services without modifying containers. pull and up run as a job: if state is running, ask job_status. For logs: since (e.g. '30m', '24h') and lines per service (1-500)."""
     if action not in ("ps", "logs", "pull", "up", "restart"):
         raise ValueError(f"Unsupported compose action '{action}'")
     rid = secrets.token_hex(8)
     require_not_frozen("plan-compose" if dry_run else f"compose-{action}", vmid, request_id=rid)
     targets, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
+    if action in ("pull", "up") and not dry_run:
+        job = {"verb": "compose", "project": project, "action": action, "service": service}
+        return run_job(vmid, entry, targets, f"compose-{action}", job, f"compose-{project}-{action}", rid)
+    with ct_lock(vmid):
         if dry_run:
             res = call_ct_broker(vmid, entry["host"], {"verb": "plan-compose", "project": project}, timeout=45, request_id=rid)
             res["would_snapshot"] = bool(action in ("pull", "up") and entry.get("snapshot_before_change", False))
             audit("plan-compose", vmid, res.get("exit_code") == 0, {"project": project}, request_id=rid)
             return res
-        snap = None
-        if action in ("pull", "up") and entry.get("snapshot_before_change", False):
-            snap = create_api_snapshot(vmid, f"compose-{project}-{action}", int(targets.get("keep_snapshots", 5)))
-        timeout = 270 if action in ("pull", "up") else (90 if action == "restart" else 45)
+        timeout = 90 if action == "restart" else 45
         res = call_ct_broker(
             vmid, entry["host"],
             {"verb": "compose", "project": project, "action": action, "service": service, "since": since, "lines": lines},
@@ -1948,73 +2040,65 @@ def compose_action(vmid: int, project: str, action: str, service: str = "", dry_
         )
         if action == "logs" and "since" not in res:
             res["legacy_broker"] = True  # old broker: ignored since and lines, always the last 80
-        res["snapshot"] = snap
         audit(f"compose-{action}", vmid, res.get("exit_code") == 0,
-              {"project": project, "snapshot": snap, "rc": res.get("exit_code")}, request_id=rid)
+              {"project": project, "rc": res.get("exit_code")}, request_id=rid)
         return res
 
 
-@mcp.tool(annotations=OPS_NET_ANN)
+@tool(OPS_NET_ANN)
 def repair_packages(vmid: int) -> dict[str, Any]:
-    """Finish an interrupted package update inside an 'ops'-enrolled LXC via ct-ops-broker (dpkg --configure -a, then apt-get -f install, never removes packages; with pre/post service diff and optional API snapshot)."""
+    """Finish an interrupted package update inside an 'ops'-enrolled LXC via ct-ops-broker (dpkg --configure -a, then apt-get -f install, never removes packages; with pre/post service diff and optional API snapshot). Runs as a job: if state is running, ask job_status."""
     rid = secrets.token_hex(8)
     require_not_frozen("repair", vmid, request_id=rid)
     targets, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
-        snap = None
-        if entry.get("snapshot_before_change", False):
-            snap = create_api_snapshot(vmid, "repair", int(targets.get("keep_snapshots", 5)))
-        res = call_ct_broker(vmid, entry["host"], {"verb": "repair"}, timeout=330, request_id=rid)
-        res["snapshot"] = snap
-        audit("repair", vmid, res.get("exit_code") == 0, {"snapshot": snap, "rc": res.get("exit_code")}, request_id=rid)
-        return res
+    return run_job(vmid, entry, targets, "repair", {"verb": "repair"}, "repair", rid)
 
 
-@mcp.tool(annotations=RESTART_ANN)
+@tool(RESTART_ANN)
 def cleanup(vmid: int, target: str, dry_run: bool = True) -> dict[str, Any]:
     """Free disk space inside an 'ops'-enrolled LXC via ct-ops-broker. target: 'apt' (package cache), 'journal' (archived logs older than 14 days, deletes them for good, needs journal access) or 'docker' (untagged images and build cache, never volumes; after a Compose update this removes the previous image, so make sure the new one works first). Only previews unless dry_run=False."""
     rid = secrets.token_hex(8)
     verb = "plan-cleanup" if dry_run else "cleanup"
     require_not_frozen(verb, vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
+    with ct_lock(vmid):
         res = call_ct_broker(vmid, entry["host"], {"verb": "cleanup", "target": target, "dry_run": dry_run},
                              timeout=230, request_id=rid)
         audit(verb, vmid, res.get("exit_code") == 0, {"target": res.get("target"), "rc": res.get("exit_code")}, request_id=rid)
         return res
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def disk_usage(vmid: int, path: str = "/") -> dict[str, Any]:
     """Show the largest folders and files (up to 3 levels below path, from 1 MiB, root view, names and sizes only) inside an 'ops'-enrolled LXC via ct-ops-broker, plus free space, inodes, journal and Docker usage. Stays on one filesystem, skips protected folders and hides names inside /root and /home/<user>; call again with a deeper path to drill down."""
     rid = secrets.token_hex(8)
     require_not_frozen("disk-usage", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
+    with ct_lock(vmid):
         res = call_ct_broker(vmid, entry["host"], {"verb": "disk-usage", "path": path}, timeout=120, request_id=rid)
         audit("disk-usage", vmid, bool(res.get("complete")), {"rc": res.get("exit_code")}, request_id=rid)
         return res
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def docker_status(vmid: int) -> dict[str, Any]:
     """List all Docker containers inside an 'ops'-enrolled LXC via ct-ops-broker, also outside registered Compose projects: state, exit code, OOM kill, restarts, health and memory limit. Broken ones first, never environment variables."""
     rid = secrets.token_hex(8)
     require_not_frozen("docker-status", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
+    with ct_lock(vmid):
         res = call_ct_broker(vmid, entry["host"], {"verb": "docker-status"}, timeout=70, request_id=rid)
         audit("docker-status", vmid, res.get("exit_code") == 0, {"rc": res.get("exit_code")}, request_id=rid)
         return res
 
 
-@mcp.tool(annotations=RO_ANN)
+@tool(RO_ANN)
 def check_container_policy(vmid: int) -> dict[str, Any]:
     """Verify ACLs, parent directories, ai-ops groups, and compose permissions inside an 'ops'-enrolled LXC."""
     rid = secrets.token_hex(8)
     require_not_frozen("check", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
-    with get_vmid_lock(vmid):
+    with ct_lock(vmid):
         res = call_ct_broker(vmid, entry["host"], {"verb": "check"}, timeout=30, request_id=rid)
         audit("check", vmid, bool(res.get("ok")), {}, request_id=rid)
         return res
@@ -2099,7 +2183,7 @@ def targets_policy() -> str:
         "limits": {
             "max_capture_bytes": MAX_CAPTURE_BYTES,
             "max_output_chars": MAX_OUTPUT_CHARS,
-            "max_snapshots_per_24h": MAX_SNAPSHOTS_PER_24H,
+            "snapshot_reuse_hours": SNAPSHOT_REUSE_SECONDS // 3600,
         },
         "containers": containers,
     }, ensure_ascii=False)

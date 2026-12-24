@@ -778,8 +778,9 @@ def run_enroll_script(remote, enroll_args: list[str], with_broker: bool) -> str:
 
 # ==================== Container scan: suggestions for folders and Compose projects ====================
 
-# Read-only. Prints "D<TAB>uid<TAB>mode<TAB>secret<TAB>path" and "C<TAB>usable<TAB>path".
+# Read-only. Prints "D<TAB>uid<TAB>mode<TAB>secret<TAB>must_lock<TAB>path" and "C<TAB>usable<TAB>path".
 SCAN_SH = r"""
+row() { printf 'D\t%s\t%s\t%s\t%s\n' "$(stat --printf '%u\t%a' "$1")" "$2" "$3" "$1"; }
 for d in /home/* /opt/* /srv/* /mnt/* /media/* /var/www/* /var/lib/* /* "$@"; do
   [ -d "$d" ] && [ "$(readlink -f "$d")" = "$d" ] || continue
   case "$d" in
@@ -789,19 +790,26 @@ for d in /home/* /opt/* /srv/* /mnt/* /media/* /var/www/* /var/lib/* /* "$@"; do
   hit=$(timeout 5 find "$d" -xdev -maxdepth 3 -type f -perm -004 ! -name '*.example' \( -name .env -o -name '.env.*' \
     -o -name '*.key' -o -name '*.pem' -o -name 'id_rsa' -o -name 'id_ed25519' -o -name '*.kdbx' \) -print -quit 2>/dev/null)
   case "$d" in /var/lib/*) [ -n "$hit" ] || continue ;; esac  # system folders only if they hold readable secrets
-  printf 'D\t%s\t%s\t%s\n' "$(stat --printf '%u\t%a' "$d")" "${hit:+1}" "$d"
+  row "$d" "${hit:+1}" ""
 done
 command -v docker >/dev/null 2>&1 || exit 0
 for r in /opt /srv /home /root /docker /data /mnt; do
   [ -d "$r" ] && timeout 10 find "$r" -xdev -maxdepth 3 -type f \( -name compose.yaml -o -name compose.yml \
     -o -name docker-compose.yaml -o -name docker-compose.yml \) -print 2>/dev/null
 done | while IFS= read -r f; do dirname "$f"; done | sort -u | while IFS= read -r d; do
-  # Same conditions the broker checks later: root-owned, readable for ai-ops, writable only for root
+  # Same conditions the broker checks later: root-owned, readable for ai-ops, writable only for root.
+  # Folders ai-ops cannot enter do not matter, so a subfolder that breaks the rules only has to be locked.
   usable=1
   [ "$(stat -c %u "$d")" = 0 ] || usable=
   p=$d
   while [ "$p" != / ]; do [ -n "$(find "$p" -maxdepth 0 -perm -005)" ] || usable=; p=$(dirname "$p"); done
-  [ -z "$(timeout 10 find "$d" -xdev \( -type d ! -perm -005 -o ! -type l -perm -002 \) -print -quit 2>/dev/null)" ] || usable=
+  [ -z "$(find "$d" -maxdepth 1 ! -type d ! -type l -perm -002 -print -quit 2>/dev/null)" ] || usable=
+  for s in "$d"/* "$d"/.[!.]*; do
+    [ -d "$s" ] && [ ! -L "$s" ] || continue
+    bad=$(timeout 10 find "$s" -xdev -type d ! -perm -001 -prune -o \( -type d ! -perm -004 -o ! -type l -perm -002 \) \
+      -print -quit 2>/dev/null)
+    row "$s" "" "${bad:+1}"
+  done
   printf 'C\t%s\t%s\n' "$usable" "$d"
 done
 exit 0
@@ -814,8 +822,8 @@ def parse_scan(out: str) -> tuple[dict[str, dict], dict[str, bool]]:
         f = line.split("\t")
         if not SAFE_PATH_RE.fullmatch(f[-1]):
             continue
-        if f[0] == "D" and len(f) == 5 and f[1].isdigit() and re.fullmatch(r"[0-7]{1,4}", f[2]):
-            folders[f[4]] = {"uid": int(f[1]), "open": bool(int(f[2], 8) & 5), "secret": f[3] == "1"}
+        if f[0] == "D" and len(f) == 6 and f[1].isdigit() and re.fullmatch(r"[0-7]{1,4}", f[2]):
+            folders[f[5]] = {"uid": int(f[1]), "open": bool(int(f[2], 8) & 5), "secret": f[3] == "1", "must": f[4] == "1"}
         elif f[0] == "C" and len(f) == 3:
             compose[f[2]] = f[1] == "1"
     return folders, compose
@@ -835,16 +843,30 @@ def overlaps(a: str, b: str) -> bool:
     return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
 
 
+def blocks_compose(path: str, project: str) -> bool:
+    """Locking the project folder or a parent hides the Compose file. A subfolder such as ./library may be locked."""
+    return path == project or project.startswith(path.rstrip("/") + "/")
+
+
+# Subfolders of a Compose project that usually hold user data or a database, not configuration
+DATA_DIR_RE = re.compile(r"(?i)^\.?(library|uploads?|photos?|pictures|images|media|videos?|music|documents?|files|backups?|consume|export"
+                         r"|data(base)?|db([-_]?data)?|postgres(ql)?([-_]?data)?|pg[-_]?data|mysql|mariadb|mongo(db)?|redis|vaultwarden)$")
+
+
 def folder_choices(folders: dict[str, dict], mounts: list[str], old: list[str],
                    compose: list[str]) -> tuple[list[tuple[str, str]], set[int], list[str]]:
     """Returns (menu items, preselected = suggested locks, warnings)."""
     items, locked, warnings = [], set(), []
+
+    def in_project(p: str) -> bool:
+        return any(overlaps(p, c) for c in compose)
+
     for path in dict.fromkeys(mounts + old):
         if path not in folders:
             warnings.append(f"{path} nicht gefunden (fehlt im CT oder ist ein Symlink) – wird nicht gesperrt")
     for path in sorted(folders):
         f = folders[path]
-        if any(overlaps(path, c) for c in compose):
+        if any(blocks_compose(path, c) for c in compose):
             if path in mounts or path in old or f["secret"]:
                 warnings.append(f"{path} bleibt offen: gehört zu einem Compose-Projekt"
                                 " (.env, *.key und *.pem darin werden einzeln gesperrt)")
@@ -855,7 +877,9 @@ def folder_choices(folders: dict[str, dict], mounts: list[str], old: list[str],
             continue
         why = ("bisher gesperrt" if path in old else "eingebundener Speicher" if path in mounts
                else "enthält Geheimnisse (.env, Schlüssel)" if f["secret"]
-               else "Benutzerdaten" if path == "/root" or path.startswith("/home/") else "")
+               else "beschreibbar, muss für die Compose-Verwaltung gesperrt sein" if f["must"] and in_project(path)
+               else "Benutzerdaten" if path == "/root" or path.startswith("/home/")
+               else "Daten der App" if in_project(path) and DATA_DIR_RE.fullmatch(path.rsplit("/", 1)[-1]) else "")
         if why:
             locked.add(len(items))
         # still worth an ACL: it survives a later chmod
@@ -975,7 +999,7 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> tupl
         usable = [d for d, good in sorted(found.items()) if good and not re.search(r"\s", d)]
         if len(usable) < len(found):
             warn("Nicht als Compose-Projekt nutzbar: " + ", ".join(d for d in sorted(found) if d not in usable))
-            print(paint("  Der Ordner muss root gehören, für alle lesbar und nur für root beschreibbar sein.", "dim"))
+            print(paint("  Der Ordner und die Dateien direkt darin müssen root gehören, der Ordner für alle lesbar und nur für root beschreibbar.", "dim"))
         if usable:
             old_compose = valid_compose(old.get("compose"))
             rows = list(compose_names(usable, old_compose).items())
@@ -985,8 +1009,11 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> tupl
         print(f"  ■ {paint(name, 'bold')}  {paint(folder, 'dim')}")
 
     for p in a.protect:
-        if any(overlaps(p, c) for c in compose.values()):
-            raise CliError(f"{p} überschneidet sich mit einem Compose-Projekt und kann nicht gesperrt werden")
+        if any(blocks_compose(p, c) for c in compose.values()):
+            raise CliError(f"{p} enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner")
+    # Subfolders are only worth a line if their project is managed. Otherwise the project folder itself is listed.
+    folders = {p: f for p, f in folders.items() if p in mounts + old_protect or not any(
+        p.startswith(c + "/") for c in found if c not in compose.values())}
     items, locked, warnings = folder_choices(folders, mounts, old_protect, list(compose.values()))
     for w in warnings:
         warn(w)
@@ -1002,8 +1029,8 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> tupl
         p = p.rstrip("/")
         if not SAFE_PATH_RE.fullmatch(p):
             warn("Bitte einen absoluten Pfad ohne Anführungszeichen eingeben, z. B. /opt/geheim")
-        elif any(overlaps(p, c) for c in compose.values()):
-            warn("Überschneidet sich mit einem Compose-Projekt und kann nicht gesperrt werden")
+        elif any(blocks_compose(p, c) for c in compose.values()):
+            warn("Enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner")
         elif remote(f'p={shlex.quote(p)}; [ -e "$p" ] && [ "$(readlink -f "$p")" = "$p" ]')[0] != 0:
             warn(f"{p} gibt es im Container nicht (oder der Pfad enthält einen Symlink)")
         elif p not in protect:
@@ -2214,16 +2241,19 @@ def selftest() -> int:
         print("[PASS] 13. upsert_env, PBS-Drop-in, token-help (PBS), pbs_config_state & Anti-SSRF (PBS_HOST)")
 
         # 14. Wizard: scan parsing, lock suggestions, Compose conflicts, menu
-        scan = ("D\t0\t755\t1\t/opt/vault\nD\t0\t755\t\t/opt/web\nD\t0\t700\t1\t/opt/private\nD\t1000\t755\t\t/home/max\n"
-                "D\t0\t755\t\t/mnt/My Photos\nD\t65534\t755\t\t/mnt/nas\nD\t0\t755\t1\t/opt/app\nD\t0\t755\t\t/opt/old\n"
-                'D\t0\t755\t\t/opt/bad"x\nD\tx\t755\t\t/opt/bad2\nC\t1\t/opt/app\nC\t\t/root/x\nssh: noise\n')
+        scan = ("D\t0\t755\t1\t\t/opt/vault\nD\t0\t755\t\t\t/opt/web\nD\t0\t700\t1\t\t/opt/private\nD\t1000\t755\t\t\t/home/max\n"
+                "D\t0\t755\t\t\t/mnt/My Photos\nD\t65534\t755\t\t\t/mnt/nas\nD\t0\t755\t1\t\t/opt/app\nD\t0\t755\t\t\t/opt/old\n"
+                "D\t0\t755\t\t\t/opt/app/library\nD\t0\t755\t\t\t/opt/app/config\nD\t0\t777\t\t1\t/opt/app/cache\n"
+                'D\t0\t755\t\t\t/opt/bad"x\nD\tx\t755\t\t\t/opt/bad2\nC\t1\t/opt/app\nC\t\t/root/x\nssh: noise\n')
         fo, co = parse_scan(scan)
-        assert len(fo) == 8 and co == {"/opt/app": True, "/root/x": False}, (fo, co)
+        assert len(fo) == 11 and co == {"/opt/app": True, "/root/x": False}, (fo, co)
         items, locked, warns = folder_choices(fo, ["/mnt/My Photos", "/mnt/nas", "/mnt/gone"], ["/opt/old"], ["/opt/app"])
-        assert [p for p, _ in items] == ["/home/max", "/mnt/My Photos", "/opt/old", "/opt/private", "/opt/vault", "/opt/web"], items
+        assert [p for p, _ in items] == ["/home/max", "/mnt/My Photos", "/opt/app/cache", "/opt/app/config", "/opt/app/library", "/opt/old", "/opt/private", "/opt/vault", "/opt/web"], items
         assert dict(items)["/opt/private"].endswith("schon durch Linux-Rechte geschützt"), items
-        assert {items[i][0] for i in locked} == {"/home/max", "/mnt/My Photos", "/opt/old", "/opt/private", "/opt/vault"}, locked
+        assert {items[i][0] for i in locked} == {"/home/max", "/mnt/My Photos", "/opt/app/cache", "/opt/app/library",
+                                                  "/opt/old", "/opt/private", "/opt/vault"}, locked
         assert len(warns) == 3 and all(any(p in w for w in warns) for p in ("/mnt/nas", "/mnt/gone", "/opt/app")), warns
+        assert blocks_compose("/opt/app", "/opt/app") and blocks_compose("/opt", "/opt/app") and not blocks_compose("/opt/app/library", "/opt/app")
         assert overlaps("/opt", "/opt/app") and overlaps("/opt/app/x", "/opt/app") and not overlaps("/opt/app2", "/opt/app")
         assert compose_names(["/opt/app", "/srv/app", "/srv/x y"], {"main": "/srv/app", "gone": "/z"}) == \
             {"main": "/srv/app", "app": "/opt/app", "x-y": "/srv/x y"}

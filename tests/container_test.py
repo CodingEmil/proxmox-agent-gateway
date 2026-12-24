@@ -239,6 +239,56 @@ def check_repair(c: Container) -> None:
     assert "install ok installed" in c.root("dpkg -s mcp-demo").stdout
 
 
+def check_compose_data_folders(c: Container) -> None:
+    """Layout of the Immich template: photos and a private database inside the Compose folder."""
+    c.root("mkdir -p /opt/immich/library/thumbs /opt/immich/postgres /opt/immich/cfg && cd /opt/immich && "
+           "echo 'services: {}' > docker-compose.yml && echo DB_PASSWORD=x > .env && echo photo > library/thumbs/a.jpg && "
+           "chown 999 postgres && chmod 700 postgres && chmod 777 library/thumbs")
+    enroll = ("--ops", "--allow-journal", "--compose", "immich=/opt/immich", "--protect", "/srv/private")
+    c.enroll(*enroll)
+    assert c.ai("cat /opt/immich/library/thumbs/a.jpg").stdout == "photo\n", "test setup: photos should be readable"
+    res = c.broker(verb="check")
+    assert not res["ok"] and "writable_path_inside_compose_dir" in str(res), res
+    c.enroll(*enroll, "--protect", "/opt/immich/library")
+    res = c.broker(verb="check")
+    assert res.get("ok") is True, res
+    assert c.ai("cat /opt/immich/library/thumbs/a.jpg").returncode != 0, "photos readable"
+    assert c.ai("ls /opt/immich/library").returncode != 0, "photo names readable"
+    assert "error" in c.broker(verb="disk-usage", path="/opt/immich/library")
+    # A folder ai-ops may enter but not list could hide something writable: still refused
+    c.root("chmod 711 /opt/immich/cfg")
+    assert c.broker(verb="check")["ok"] is False
+    c.root("chmod 755 /opt/immich/cfg && chown ai-ops /opt/immich/cfg && chmod 0 /opt/immich/cfg")
+    assert c.broker(verb="check")["ok"] is False, "ai-ops could chmod its own folder"
+    c.root("chown root /opt/immich/cfg && chmod 755 /opt/immich/cfg")
+
+
+def check_jobs(c: Container) -> None:
+    """A slow package update outlives the connection, blocks other changes and reports its result later."""
+    c.root("mkdir -p /tmp/s/DEBIAN && printf 'Package: mcp-slow\\nVersion: 1\\nArchitecture: all\\nMaintainer: t <t@example.com>\\n"
+           "Description: demo\\n' > /tmp/s/DEBIAN/control && printf '#!/bin/sh\\nsleep 6\\n' > /tmp/s/DEBIAN/postinst && "
+           "chmod 755 /tmp/s/DEBIAN/postinst && dpkg-deb -b /tmp/s /tmp/s.deb && dpkg --unpack /tmp/s.deb")
+    job = "ab" * 8
+    res = c.broker(verb="start", job={"verb": "repair"}, request_id=job)
+    assert res == {"job_id": job, "state": "running", "request_id": job}, res
+    assert c.broker(verb="job", job_id=job)["state"] == "running"
+    assert "job_status" in c.broker(verb="restart", service="good")["detail"], "restart in the middle of an update"
+    assert "error" in c.broker(verb="start", job={"verb": "update"}, request_id="cd" * 8)
+    assert c.root(f"systemctl restart ct-ops-job-{job}", check=False).returncode != 0, "needrestart could kill the job"
+    res = c.broker(verb="job", wait=40)
+    assert res["state"] == "finished" and res["job_id"] == job and res["result"]["exit_code"] == 0, res
+    assert "install ok installed" in c.root("dpkg -s mcp-slow").stdout
+    assert "error" in c.broker(verb="start", job={"verb": "restart", "service": "good"}, request_id="ef" * 8)
+    assert "error" in c.broker(verb="job", job_id="../../etc")
+    assert c.root("stat -c %a /var/lib/ct-ops-broker/jobs").stdout == "700\n"
+    # Killed job, as after stopping the container
+    c.root("dpkg --unpack /tmp/s.deb")
+    c.broker(verb="start", job={"verb": "repair"}, request_id="12" * 8)
+    c.root(f"systemctl kill -s KILL ct-ops-job-{'12' * 8}")
+    assert c.broker(verb="job", wait=20)["state"] == "interrupted"
+    assert c.broker(verb="repair")["exit_code"] == 0
+
+
 def check_deny_logs_again(c: Container) -> None:
     """Re-enrolling with --deny-logs takes the journal away, also from a process that is already running."""
     c.root("runuser -u ai-ops -- setsid journalctl -f >/dev/null 2>&1 </dev/null & sleep 0.5")
@@ -263,13 +313,13 @@ def check_downgrade_and_uninstall(c: Container) -> None:
     c.root("bash /opt/enroll/enroll-ct.sh --uninstall --remove-enroll-key")
     assert c.root("cat /root/.ssh/authorized_keys").stdout == "ssh-ed25519 AAAA admin\n"
     assert c.ai("true").returncode == 255
-    left = c.root("ls -d /home/ai-* /etc/ct-ops-broker /etc/sudoers.d/ai-broker /usr/local/sbin/* /etc/security/limits.d/ai-ops.conf "
+    left = c.root("ls -d /home/ai-* /etc/ct-ops-broker /var/lib/ct-ops-broker /etc/sudoers.d/ai-broker /usr/local/sbin/* /etc/security/limits.d/ai-ops.conf "
                   "2>/dev/null; getent passwd ai-ops ai-broker", check=False).stdout
     assert not left, left
 
 
 CHECKS = [check_unprivileged, check_home_locked, check_process_cleanup, check_ops, check_restart, check_disk_usage,
-          check_cleanup, check_repair, check_deny_logs_again, check_downgrade_and_uninstall]
+          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_deny_logs_again, check_downgrade_and_uninstall]
 
 
 def run_suite(suite: str, keep: bool) -> bool:

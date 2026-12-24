@@ -276,7 +276,7 @@ To skip the questions about rights and folders, pass them as options:
 pve-mcp add 121 --ops --compose app=/opt/app --protect /opt/secret --yes
 ```
 
-- A folder that overlaps a managed Compose project cannot be locked as a whole. Its `.env`, `*.key` and `*.pem` files are locked individually, up to two levels deep.
+- The folder of a managed Compose project cannot be locked as a whole, but its subfolders can. The wizard preselects those that usually hold user data or a database, for example `library` and `postgres` of Immich. `.env`, `*.key` and `*.pem` files are locked individually, up to two levels deep.
 - Bind mounts owned by a host user cannot be locked from inside the container. The wizard warns you. Use host permissions instead.
 - `--ip 198.51.100.10` helps if discovery fails, `--deny-logs` locks the system journal and Compose logs for the AI. `--yes` never grants more log access than before: only the wizard opens the journal or lifts a lock.
 - Privileged LXCs, the gateway itself and entries marked `none` are rejected.
@@ -322,7 +322,7 @@ After `remove`, existing ACL entries can remain in the container. `remove --keep
 
 ## Tools
 
-All **28 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
+All **29 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
 
 ### Cluster monitoring · 15
 
@@ -379,7 +379,7 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 |---|---|---|
 | `run_in_container(vmid, command)` | Exit code, `request_id` and bounded output as `ai-ops`. Reads the system journal with `journalctl` if you allowed it. Maximum 2,000 command characters, long output keeps the end. Blocked during `FREEZE`. | `unprivileged` or `ops` |
 
-### Safe maintenance broker · 8
+### Safe maintenance broker · 9
 
 | Signature | Action | Access |
 |---|---|---|
@@ -390,7 +390,10 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 | `disk_usage(vmid, path="/")` | Largest folders and files below `path` seen as root (names and sizes only), free space, inodes, journal and Docker usage. Skips locked folders, also when they are bind-mounted at a second path, and hides names inside `/root` and `/home/<user>` | `ops` |
 | `cleanup(vmid, target, dry_run=True)` | Free space in `apt` (package cache), `journal` (archived logs older than 14 days, only with journal access) or `docker` (untagged images and build cache, never volumes). After a Compose update the previous image is untagged: cleaning up removes the local way back. Only previews unless `dry_run=False` | `ops` |
 | `repair_packages(vmid)` | Finish an interrupted package update (`dpkg --configure -a`, `apt-get -f install`), never removes packages | `ops` |
+| `job_status(vmid, job_id="")` | State of a package update, repair or Compose `pull`/`up`: `running`, `finished` with the full result, or `interrupted`. Waits up to 40 seconds. Without `job_id` it reports the last job | `ops` |
 | `check_container_policy(vmid)` | Check account groups, ACLs, parent directories and Compose permissions | `ops` |
+
+**Long changes run as jobs.** `update_container`, `repair_packages` and Compose `pull` and `up` run in their own systemd unit inside the container, for up to one hour. They survive a lost connection and a restart of the gateway. The tool waits up to 40 seconds and returns the result, or `state: running` with a `job_id` for `job_status`. While a job runs, the broker refuses other changes in that container. `pve-mcp freeze` does not stop a running job.
 
 ### MCP prompts & resources · 3 + 2
 
@@ -423,6 +426,8 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 
 Fresh enrollments default to `snapshot_before_change: false`. Enable it per VMID for package updates, package repair and Compose `pull` or `up`. A failed snapshot or a locked container (`lock` set) stops the operation fail-closed.
 
+**An existing snapshot counts.** If the container already has a complete snapshot from the last 24 hours, for example your nightly one, the gateway creates no new one. The tool result names the snapshot and its age. A rollback then also undoes everything that changed since that snapshot. Backups (`vzdump` or PBS) are not snapshots and do not count.
+
 1. Scope a separate token to `/vms/<vmid>` with `VM.Snapshot` and `VM.Audit` (see `pve-mcp token-help`). Never grant `VM.Snapshot.Rollback`. Set `PVE_SNAP_TOKEN_ID` if the ID differs from `ai-snap@pve!snap`.
 2. Store the secret in `/etc/proxmox-mcp/snap_token`. Add `LoadCredential=snap_token:/etc/proxmox-mcp/snap_token` under `[Service]` in a systemd drop-in, reload systemd and restart the gateway service.
 3. Set the target flag to `true`. The gateway prunes matching `ai-` snapshots beyond `keep_snapshots` (default 5) only when at least 24 hours old, and skips pruning if `protection=1` is set on the guest. **Proxmox permits deletion with `VM.Snapshot`.** The age check lives in `server.py`.
@@ -445,20 +450,20 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 Run from the checkout on Linux or WSL. The standalone CLI check also works without a live cluster.
 
 ```bash
-python3 tests/selfcheck.py          # 16 broker, 15 CLI, 15 server and 3 installer checks
+python3 tests/selfcheck.py          # 17 broker, 15 CLI, 16 server and 3 installer checks
 pve-mcp --selftest                  # Installed CLI only (14 checks)
 sudo python3 tests/container_test.py  # Real enrollment over SSH in throwaway Debian 12 and 13 containers (about 30 seconds)
-python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (28 tools, 3 prompts, 2 resources)
+python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (29 tools, 3 prompts, 2 resources)
 ```
 
 | Suite | Coverage |
 |---|---|
-| **Broker · 16** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff`, log tail and redaction, crash loop detection, `disk-usage` path policy, cleanup preview and `deny_logs` |
+| **Broker · 17** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff`, log tail and redaction, crash loop detection, `disk-usage` path policy, cleanup preview and `deny_logs`, jobs |
 | **CLI · 15** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup, wizard suggestions and log consent |
-| **Server · 15** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial, disk growth trend |
+| **Server · 16** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial, disk growth trend, snapshot reuse and job replies |
 | **Installer · 3** | `install.sh` copies existing files and writes every required setting, firewall rule for listed clients, all clients and invalid input, temporary key handling |
-| **Live** | Missing bearer rejection, MCP initialization, exact 28-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
-| **Container · 10** | Real `enroll-ct.sh`, SSH and broker: user rights, locked home, process cleanup with parallel connections, journal consent and its withdrawal, crash loop, protected units, bind mounts, cleanup, package repair, downgrade and uninstall. Not covered: Docker and the Proxmox API |
+| **Live** | Missing bearer rejection, MCP initialization, exact 29-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
+| **Container · 12** | Real `enroll-ct.sh`, SSH and broker: user rights, locked home, process cleanup with parallel connections, journal consent and its withdrawal, crash loop, protected units, bind mounts, cleanup, package repair, locked data folders in a Compose project, jobs, downgrade and uninstall. Not covered: Docker and the Proxmox API |
 
 `container_test.py` never runs on your Proxmox host or a real container. It needs a Linux machine or WSL with systemd and `apt install systemd-container debootstrap debian-archive-keyring`. The first run downloads the base images to `/var/cache/proxmox-mcp-test` (about 640 MB). `--keep` leaves the containers running for debugging.
 

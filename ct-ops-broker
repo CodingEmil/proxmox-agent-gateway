@@ -7,6 +7,7 @@ Invoked ONLY via SSH forced command as 'ai-broker' with sudo:
 Reads one JSON line from stdin, validates strictly against /etc/ct-ops-broker/config.json,
 executes safe maintenance verbs (restart, update, plan-update, repair, cleanup, compose ps|logs|pull|up|restart,
 plan-compose, docker-status, disk-usage, check), and writes one JSON response line to stdout.
+update, repair and compose pull|up can also run as a job (start, job) in a systemd unit of their own.
 """
 import datetime
 import fcntl
@@ -19,12 +20,14 @@ import select
 import subprocess
 import sys
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 
+BROKER_PATH = Path("/usr/local/sbin/ct-ops-broker")
 CONFIG_PATH = Path("/etc/ct-ops-broker/config.json")
 AUDIT_LOG = Path("/var/log/ct-ops-broker-audit.jsonl")
 LOCK_FILE = Path("/run/ct-ops-broker.lock")
+JOB_DIR = Path("/var/lib/ct-ops-broker/jobs")
 
 AI_USER = "ai-ops"
 MAX_REQUEST_BYTES = 8_192
@@ -34,6 +37,9 @@ MAX_DIFF_ITEMS = 50
 MAX_LIST_BYTES = 8 * 1024 * 1024  # logs and du: an overflow would drop the newest or largest entries
 MAX_LOG_LINES = 500
 RESTART_SETTLE_SECONDS = 5
+JOB_TIMEOUT_SECONDS = 3600  # package updates and image pulls: killing them early leaves a half-finished update
+MAX_JOB_WAIT_SECONDS = 45
+KEEP_JOBS = 20
 
 SERVICE_UNIT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9@_.:-]{0,127}$")
 COMPOSE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
@@ -64,6 +70,7 @@ CLEANUP = {
                [["docker", "image", "prune", "-f"], ["docker", "builder", "prune", "-f"]]),
 }
 COMPOSE_VERBS = ("ps", "logs", "pull", "up", "restart")
+JOB_UNIT_PREFIX = "ct-ops-job-"
 DENIED_SERVICES = {
     "ssh.service", "sshd.service",
     "networking.service",
@@ -82,7 +89,7 @@ DENIED_SERVICES = {
     "systemd-suspend-then-hibernate.service",
 }
 # Template units: every instance is protected (user sessions, consoles)
-DENIED_SERVICE_PREFIXES = ("user@", "user-runtime-dir@", "getty@", "serial-getty@", "container-getty@", "autovt@")
+DENIED_SERVICE_PREFIXES = ("user@", "user-runtime-dir@", "getty@", "serial-getty@", "container-getty@", "autovt@", JOB_UNIT_PREFIX)
 # A unit that requires one of these targets belongs to shutdown, sleep or rescue
 DENIED_TARGETS = {
     "shutdown.target", "final.target", "umount.target", "poweroff.target", "reboot.target", "halt.target",
@@ -135,7 +142,10 @@ def sanitize_line(text: str, limit: int = 200) -> str:
     return sanitize_text(text, limit=limit).replace("\r", " ").replace("\n", " ").strip()
 
 
-def run_cmd(args: list[str], timeout: int = 30, max_bytes: int = MAX_CAPTURE_BYTES) -> tuple[int, str, str]:
+def run_cmd(args: list[str], timeout: int = 30, max_bytes: int = MAX_CAPTURE_BYTES,
+            keep_tail: bool = False) -> tuple[int, str, str]:
+    """Too much output ends the command. keep_tail=True drops the oldest output instead: for updates,
+    which must not be killed halfway."""
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
     try:
         proc = subprocess.Popen(
@@ -164,6 +174,10 @@ def run_cmd(args: list[str], timeout: int = 30, max_bytes: int = MAX_CAPTURE_BYT
                 chunk = os.read(fd, 16384)
                 if not chunk:
                     del fd_map[fd]
+                    continue
+                if keep_tail:
+                    buf.extend(chunk)
+                    del buf[:-max_bytes]
                     continue
                 if len(buf) + len(chunk) > max_bytes:
                     buf.extend(chunk[: max(0, max_bytes - len(buf))])
@@ -215,7 +229,7 @@ def ops_lock():
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:
         fh.close()
-        raise RuntimeError("Another broker write operation is already active in this container") from exc
+        raise RuntimeError("Another change is still running in this container, see job_status") from exc
     try:
         yield
     finally:
@@ -282,8 +296,12 @@ def check_compose_safety(compose_dir: str) -> tuple[bool, str]:
     if os.stat(compose_dir).st_uid != 0:
         return False, f"compose_dir_not_root_owned: {compose_dir}"
 
+    # Folders ai-ops cannot enter (locked photos, private database) are skipped: nothing in them is reachable.
+    # A folder it can enter but not list still makes find fail, so that stays refused.
     rc_f, out_f, err_f = run_cmd(
-        ["runuser", "-u", AI_USER, "--", "find", compose_dir, "-xdev", "-writable", "-print", "-quit"], timeout=10
+        ["runuser", "-u", AI_USER, "--", "find", compose_dir, "-xdev",
+         "(", "-writable", "-o", "-user", AI_USER, ")", "-print", "-quit",
+         "-o", "-type", "d", "!", "-executable", "-prune"], timeout=10
     )
     if rc_f != 0:
         return False, f"compose_writable_scan_failed (rc={rc_f}): {err_f.strip()[:100]}"
@@ -448,7 +466,8 @@ def handle_restart(cfg: dict, service: str) -> dict:
     canonical = props.get("Id", "").strip() or unit
     if not canonical.endswith(".service") or service_denied(canonical, props):
         raise PermissionError(f"Resolved service '{canonical}' is protected")
-    rc, _, err = run_cmd(["systemctl", "restart", "--", canonical], timeout=30)
+    with ops_lock():  # not in the middle of an update
+        rc, _, err = run_cmd(["systemctl", "restart", "--", canonical], timeout=30)
     time.sleep(RESTART_SETTLE_SECONDS)  # a crash loop still reports "active" right after the restart
     _, st_out, _ = run_cmd(["systemctl", "show", "-p", "ActiveState,SubState,Result,NRestarts", "--", canonical], timeout=5)
     st = dict(line.split("=", 1) for line in st_out.splitlines() if "=" in line)
@@ -495,7 +514,8 @@ def handle_packages(cfg: dict, verb: str, script: str) -> dict:
         raise PermissionError("ops not enabled in this container")
     with ops_lock():
         b_failed, _, b_err = _safe_capture_snapshot()
-        rc, out, err = run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "sh", "-c", script], timeout=280)
+        rc, out, err = run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "sh", "-c", script],
+                               timeout=JOB_TIMEOUT_SECONDS, keep_tail=True)
         a_failed, _, a_err = _safe_capture_snapshot()
         diff_err = b_err or a_err
         service_diff = None if diff_err or b_failed is None or a_failed is None else build_service_diff(b_failed, a_failed)
@@ -584,10 +604,11 @@ def handle_compose(cfg: dict, project: str, action: str, service: str = "", sinc
         raise ValueError("Unsupported action")
 
     track_diff = action in ("pull", "up", "restart")
-    with ops_lock():
+    with ops_lock() if track_diff else nullcontext():
         b_failed, b_comp, b_err = _safe_capture_snapshot(base) if track_diff else (None, None, None)
-        rc, out, err = run_cmd(cmd, timeout=180 if action in ("pull", "up") else 30,
-                               max_bytes=MAX_LIST_BYTES if action == "logs" else MAX_CAPTURE_BYTES)
+        long_job = action in ("pull", "up")
+        rc, out, err = run_cmd(cmd, timeout=JOB_TIMEOUT_SECONDS if long_job else 30,
+                               max_bytes=MAX_LIST_BYTES if action == "logs" else MAX_CAPTURE_BYTES, keep_tail=long_job)
         a_failed, a_comp, a_err = _safe_capture_snapshot(base) if track_diff else (None, None, None)
         diff_err = (b_err or a_err) if track_diff else None
         service_diff = None
@@ -754,6 +775,100 @@ def handle_check(cfg: dict) -> dict:
     return {"ok": len(failures) == 0, "failures": failures}
 
 
+# ---- Jobs: long changes run in their own systemd unit, so they survive a lost connection and a gateway restart ----
+
+def job_unit(job_id: str) -> str:
+    return f"{JOB_UNIT_PREFIX}{job_id}.service"
+
+
+def write_job(job: dict) -> None:
+    path = JOB_DIR / f"{job['id']}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_job(job_id: str) -> dict:
+    return json.loads((JOB_DIR / f"{job_id}.json").read_text(encoding="utf-8"))
+
+
+def job_files() -> list[Path]:
+    """Newest first."""
+    return sorted(JOB_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def handle_start(cfg: dict, job: dict, request_id: str | None) -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    if not isinstance(job, dict) or not (
+            job.get("verb") in ("update", "repair")
+            or job.get("verb") == "compose" and job.get("action") in ("pull", "up")):
+        raise ValueError("Only update, repair and compose pull or up can run as a job")
+    if request_id is None:
+        raise ValueError("A job needs a request_id")
+    if job["verb"] == "compose":
+        _resolve_compose(cfg, job.get("project", ""))
+    with ops_lock():  # refuse now instead of starting a job that only reports "busy"
+        JOB_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if (JOB_DIR / f"{request_id}.json").exists():
+            raise ValueError("This job already exists")
+        for old in job_files()[KEEP_JOBS - 1:]:
+            old.unlink(missing_ok=True)
+        write_job({"id": request_id, "request": job, "started": int(time.time())})
+    # RefuseManualStop: needrestart, called by apt, must not restart the job that is running apt
+    rc, _, err = run_cmd(["systemd-run", "--quiet", "--collect", "--no-ask-password", f"--unit={job_unit(request_id)}",
+                          "--property=RefuseManualStop=yes", "--", str(BROKER_PATH), "--job", request_id], timeout=20)
+    if rc != 0:
+        (JOB_DIR / f"{request_id}.json").unlink(missing_ok=True)
+        raise RuntimeError(f"Job could not be started: {sanitize_line(err)}")
+    audit(f"start:{job['verb']}", True, {"job": request_id})
+    return {"job_id": request_id, "state": "running"}
+
+
+def handle_job(cfg: dict, job_id: str, wait: int) -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    if type(wait) is not int or not 0 <= wait <= MAX_JOB_WAIT_SECONDS:
+        raise ValueError(f"Invalid wait (0 to {MAX_JOB_WAIT_SECONDS})")
+    if not isinstance(job_id, str) or job_id and not REQUEST_ID_RE.fullmatch(job_id):
+        raise ValueError("Invalid job_id")
+    if not job_id:
+        files = job_files()
+        if not files:
+            raise ValueError("No job has been started in this container")
+        job_id = files[0].stem
+    if not (JOB_DIR / f"{job_id}.json").is_file():
+        raise ValueError(f"Unknown job {job_id}")
+    deadline = time.monotonic() + wait
+    while True:
+        # Unit first, file second: the result is written before the unit ends
+        _, active, _ = run_cmd(["systemctl", "is-active", job_unit(job_id)], timeout=10)
+        job = read_job(job_id)
+        running = "result" not in job and active.strip() in ("active", "activating", "deactivating", "reloading")
+        if not running or time.monotonic() >= deadline:
+            break
+        time.sleep(1)
+    req = job["request"]
+    res = {"job_id": job_id, "verb": req["verb"], "action": req.get("action"), "project": req.get("project"),
+           "started": job["started"], "seconds": int(job.get("finished", time.time()) - job["started"])}
+    if "result" in job:
+        return {**res, "state": "finished", "result": job["result"]}
+    # No result and no process: the container was stopped or the job was killed
+    return {**res, "state": "running" if running else "interrupted"}
+
+
+def run_job(job_id: str) -> int:
+    """Entry point of the systemd unit. sudo allows ai-broker no arguments, so only root gets here."""
+    global _current_request_id
+    if not REQUEST_ID_RE.fullmatch(job_id):
+        return 2
+    _current_request_id = job_id
+    job = read_job(job_id)
+    result = respond({**job["request"], "request_id": job_id}, load_config)
+    write_job({**job, "finished": int(time.time()), "result": result})
+    return 0
+
+
 def validate_request_id(raw_id) -> str | None:
     if raw_id is None:
         return None
@@ -790,6 +905,10 @@ def handle_request(req: dict, cfg: dict) -> dict:
         res = handle_plan_compose(cfg, req.get("project", ""))
     elif verb == "check":
         res = handle_check(cfg)
+    elif verb == "start":
+        res = handle_start(cfg, req.get("job"), rid)
+    elif verb == "job":
+        res = handle_job(cfg, req.get("job_id", ""), req.get("wait", 0))
     else:
         raise ValueError(f"Unknown verb: {verb}")
     if rid is not None:
@@ -797,38 +916,44 @@ def handle_request(req: dict, cfg: dict) -> dict:
     return res
 
 
+def respond(req: dict, get_config) -> dict:
+    """Runs one request and turns every failure into an audited error reply."""
+    verb = str(req.get("verb", "unknown"))[:40] if isinstance(req, dict) else "unknown"
+    try:
+        return handle_request(req, get_config())
+    except PermissionError as exc:
+        audit(f"denied:{verb}", False, {"reason": sanitize_line(str(exc), 200)})
+        return {"error": "policy_denied", "detail": str(exc)}
+    except ValueError as exc:
+        audit(f"invalid:{verb}", False, {"reason": sanitize_line(str(exc), 200)})
+        return {"error": "invalid_argument", "detail": str(exc)}
+    except Exception as exc:
+        audit(f"error:{verb}", False, {"reason": sanitize_line(str(exc), 200)})
+        return {"error": "broker_failed", "detail": sanitize_line(str(exc), 200)}
+
+
 def main() -> int:
     global _current_request_id
     _current_request_id = None
+    if len(sys.argv) == 3 and sys.argv[1] == "--job":
+        return run_job(sys.argv[2])
     raw = sys.stdin.readline(MAX_REQUEST_BYTES + 1)
     if not raw or len(raw) > MAX_REQUEST_BYTES:
         sys.stdout.write(json.dumps({"error": "invalid_request_size"}) + "\n")
         return 0
-    verb = "unknown"
     try:
         req = json.loads(raw)
-        if isinstance(req, dict):
-            verb = str(req.get("verb", "unknown"))[:40]
-            # Pre-validate request_id early so denied/error audit branches also carry it (never log invalid values)
-            raw_rid = req.get("request_id")
-            if isinstance(raw_rid, str) and REQUEST_ID_RE.fullmatch(raw_rid):
-                _current_request_id = raw_rid
-        cfg = load_config()
-        res = handle_request(req, cfg)
-        sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
-        return 0
-    except PermissionError as exc:
-        audit(f"denied:{verb}", False, {"reason": sanitize_line(str(exc), 200)})
-        sys.stdout.write(json.dumps({"error": "policy_denied", "detail": str(exc)}, ensure_ascii=False) + "\n")
-        return 0
-    except ValueError as exc:
-        audit(f"invalid:{verb}", False, {"reason": sanitize_line(str(exc), 200)})
-        sys.stdout.write(json.dumps({"error": "invalid_argument", "detail": str(exc)}, ensure_ascii=False) + "\n")
-        return 0
-    except Exception as exc:
-        audit(f"error:{verb}", False, {"reason": sanitize_line(str(exc), 200)})
-        sys.stdout.write(json.dumps({"error": "broker_failed", "detail": sanitize_line(str(exc), 200)}, ensure_ascii=False) + "\n")
-        return 0
+    except ValueError:
+        audit("invalid:unknown", False, {"reason": "invalid JSON"})
+        res = {"error": "invalid_argument", "detail": "Request is not valid JSON"}
+    else:
+        # Pre-validate request_id early so denied/error audit branches also carry it (never log invalid values)
+        raw_rid = req.get("request_id") if isinstance(req, dict) else None
+        if isinstance(raw_rid, str) and REQUEST_ID_RE.fullmatch(raw_rid):
+            _current_request_id = raw_rid
+        res = respond(req, load_config)
+    sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+    return 0
 
 
 if __name__ == "__main__":
