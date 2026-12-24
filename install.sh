@@ -19,6 +19,7 @@ FILES=(server.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-m
 API_USER=ai-agent@pve
 CONTROL_USER=ai-control@pve
 CONTROL_ROLE=AIGuestControl
+LOGS_ROLE=AIHostLogs
 PORT=8443
 OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 IPV4="$OCTET(\.$OCTET){3}"
@@ -279,6 +280,13 @@ guest_control() {
   msg_ok "$(L "Start, Stopp, RAM, CPU und Snapshots eingerichtet" "Start, stop, memory, CPU and snapshots are set up")"
 }
 
+host_logs() {
+  pveum role add "$LOGS_ROLE" --privs "Sys.Syslog" >/dev/null 2>&1 \
+    || pveum role modify "$LOGS_ROLE" --privs "Sys.Syslog" || return 1
+  pveum acl modify /nodes --users "$API_USER" --tokens "$API_USER!$TOKEN" --roles "$LOGS_ROLE" || return 1
+  msg_ok "$(L "Leserecht für das Host-Journal eingerichtet" "Read access to the host journal is set up")"
+}
+
 CTID="" TOKEN="" CREATED=0 DONE=0
 cleanup() {
   drop_key
@@ -318,6 +326,7 @@ uninstall() {
     if [[ "$left" == "[]" ]]; then
       pveum user delete "$user"
       [[ "$user" != "$CONTROL_USER" ]] || pveum role delete "$CONTROL_ROLE"
+      [[ "$user" != "$API_USER" ]] || pveum role delete "$LOGS_ROLE" >/dev/null 2>&1 || true
     fi
   done
   msg_ok "$(L "Das Gateway ist weg. Auf deinem PC bleibt nur der Eintrag proxmox in deinem KI-Programm." "The gateway is gone. On your computer only the entry proxmox in your AI program is left.")"
@@ -478,6 +487,16 @@ You confirm every action on the website. It also uses this to make snapshots bef
 The key for this can do nothing else, and the AI does not have it.
 
 Set it up?')"; then guest_control || msg_warn "$(L "Nicht eingerichtet. Später im Gateway: pve-mcp guest-control" "Not set up. Later in the gateway: pve-mcp guest-control")"; fi
+  if yes "$(L 'Soll die KI auch das Host-Journal von Proxmox lesen dürfen?
+
+Nur lesend (z. B. für Proxmox-Dienste, Kernel, ZFS und Backups). Geheimnisse werden automatisch geschwärzt.
+
+Aktivieren?' \
+'May the AI also read the Proxmox host journal?
+
+Read-only (e.g. for Proxmox services, kernel, ZFS and backups). Secrets are redacted automatically.
+
+Enable?')"; then host_logs || msg_warn "$(L "Nicht eingerichtet. Später im Gateway: pve-mcp host-logs" "Not set up. Later in the gateway: pve-mcp host-logs")"; fi
   web="$(ct pve-mcp web-password </dev/null)" || die "$(L "Die Website konnte nicht eingerichtet werden: $web" "Cannot set up the website: $web")"
   run "$(L "Dienst starten" "Start the service")" ct systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
   DONE=1

@@ -450,6 +450,8 @@ def non_audit_privs(perms) -> list[str]:
         for priv in priv_map:
             if str(priv).endswith(".Audit"):
                 audit_count += 1
+            elif str(priv) == "Sys.Syslog" and (path == "/nodes" or str(path).startswith("/nodes/")):
+                continue  # optional read-only host journal access
             else:
                 bad.add(f"{path}:{priv}")
     if not bad and audit_count == 0:
@@ -1895,6 +1897,28 @@ def ensure_guest_token_file() -> None:
         atomic_write(CONFIG_DIR / "guest_token", "", 0o600)
 
 
+def cmd_host_logs(a) -> int:
+    tok = os.environ.get("PVE_TOKEN_ID", "").strip()
+    if "!" not in tok:
+        raise CliError(L("PVE_TOKEN_ID fehlt in /etc/proxmox-mcp/env.", "PVE_TOKEN_ID is missing in /etc/proxmox-mcp/env."))
+    user = tok.split("!", 1)[0]
+    role = "AIHostLogs"
+    if a.remove:
+        print(paint(L("Füge das in die Shell des Proxmox-Hosts ein, um das Host-Journal wieder zu sperren:",
+                      "Paste this into the shell of the Proxmox host to lock the host journal again:"), "bold") + "\n")
+        print(f"pveum acl delete /nodes --users {user} --tokens '{tok}' --roles {role}\npveum role delete {role}\n")
+        return 0
+    print(L("Damit darf die KI das Host-Journal von Proxmox lesen (nur lesend, Geheimnisse werden geschwärzt).\n",
+            "This lets the AI read the Proxmox host journal (read-only, secrets are redacted).\n"))
+    print(paint(L("Füge das in die Shell des Proxmox-Hosts ein. Es vergibt nur das Leserecht Sys.Syslog:",
+                  "Paste this into the shell of the Proxmox host. It only grants the read-only Sys.Syslog right:"), "bold") + "\n")
+    print("\n".join([
+        f'pveum role add {role} --privs "Sys.Syslog" 2>/dev/null || pveum role modify {role} --privs "Sys.Syslog"',
+        f"pveum acl modify /nodes --users {user} --tokens '{tok}' --roles {role}",
+    ]) + "\n")
+    return 0
+
+
 def cmd_guest_control(a) -> int:
     path = CONFIG_DIR / "guest_token"
     ensure_guest_token_file()
@@ -3167,6 +3191,8 @@ COMMANDS = {
                                "Set up the website for approvals or give it a new password")),
         "guest-control": ("", L("Start, Stopp, RAM, CPU und Snapshots über die Website erlauben",
                                 "Allow start, stop, memory, CPU and snapshots through the website")),
+        "host-logs": ("", L("Leserecht für das Proxmox-Host-Journal ein- oder ausschalten",
+                            "Turn read access to the Proxmox host journal on or off")),
         "language": ("en|de", L("Sprache der Befehlszeile ändern", "Change the language of the command line")),
         "token-help": ("", L("Befehle für einen Proxmox-API-Token mit minimalen Rechten anzeigen",
                              "Show commands for a Proxmox API token with minimal rights")),
@@ -3251,6 +3277,8 @@ def main(argv=None) -> int:
     s.add_argument("lang", choices=("en", "de"), help="en / de")
     s = cmds["guest-control"]
     s.add_argument("--remove", action="store_true", help=L("Wieder ausschalten", "Turn it off again"))
+    s = cmds["host-logs"]
+    s.add_argument("--remove", action="store_true", help=L("Wieder ausschalten", "Turn it off again"))
     s = cmds["upgrade"]
     s.add_argument("--check", action="store_true", help=L("Nur nachsehen, ob es etwas Neues gibt",
         "Only look whether there is something new"))
@@ -3294,6 +3322,7 @@ def main(argv=None) -> int:
         "web-password": cmd_web_password,
         "upgrade": cmd_upgrade,
         "guest-control": cmd_guest_control,
+        "host-logs": cmd_host_logs,
         "language": cmd_language,
         "pbs-init": cmd_pbs_init,
         "client-config": cmd_client_config,

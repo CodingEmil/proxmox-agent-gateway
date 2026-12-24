@@ -859,18 +859,16 @@ def get_disk_smart(node: str, disk: str) -> dict[str, Any]:
             "attributes": attrs, "text": sanitize_text(data.get("text") or "", 8000), "untrusted": True}
 
 
-# journalctl -o short: only return selected host sources, never arbitrary service logs.
-HOST_LOG_SOURCE = re.compile(
-    r"^\S+\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\S+\s+"
-    r"(?:kernel|systemd-shutdown|smartd|zed|zfs-zed|upsmon|watchdog|pve-guests)(?:\[\d+\])?:"
-)
+HOST_SERVICE_RE = re.compile(r"^[a-zA-Z0-9._@-]{1,64}$")
 
 
 @tool(RO_ANN)
-def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80) -> dict[str, Any]:
-    """Read selected kernel, storage and shutdown messages for one hour before estimated boot or now. Requires existing Sys.Syslog. No exact boot ID."""
-    if window not in ("pre_boot", "recent") or type(max_lines) is not int or not 1 <= max_lines <= 100:
-        raise ValueError("Expected pre_boot/recent and 1-100 lines")
+def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80, service: str = "") -> dict[str, Any]:
+    """Read host journal messages for one hour before estimated boot or now (optionally filtered by service name). Requires Sys.Syslog. Secrets are redacted."""
+    if window not in ("pre_boot", "recent") or type(max_lines) is not int or not 1 <= max_lines <= 200:
+        raise ValueError("Expected pre_boot/recent and 1-200 lines")
+    if service and (not isinstance(service, str) or not HOST_SERVICE_RE.match(service)):
+        raise ValueError("Invalid service filter")
     _require_online_node(node)
     clock, boot = _host_timing(node)
     end = boot - 1 if window == "pre_boot" else clock["time"]
@@ -881,6 +879,8 @@ def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80) -
     }
     result = {"node": node, "window": window, **query, "timezone": clock["timezone"],
               "estimated_boot": boot, "untrusted": True}
+    if service:
+        result["service"] = service
 
     def page(start: int):
         params = urllib.parse.urlencode({**query, "start": start, "limit": 500})
@@ -892,10 +892,11 @@ def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80) -
             rows, _ = page(total - 500)
     except (RuntimeError, ValueError, OSError, http.client.HTTPException) as exc:
         return {**result, "available": False, "error": _api_error(exc), "required_privilege": "Sys.Syslog"}
+    svc_pat = re.compile(rf"^\S+\s+\d{{1,2}}\s+\d{{2}}:\d{{2}}:\d{{2}}\s+\S+\s+{re.escape(service)}(?:\[\d+\])?:") if service else None
     lines = []
     for row in rows:
         line = row.get("t")
-        if not isinstance(line, str) or not HOST_LOG_SOURCE.match(line):
+        if not isinstance(line, str) or (svc_pat and not svc_pat.match(line)):
             continue
         if re.search(r"(?i)command line:|cmdline|private key|password|token|secret|authorization|cookie|://", line):
             continue

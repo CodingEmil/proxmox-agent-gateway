@@ -1105,7 +1105,7 @@ def run_host_tests():
     fetch = mock.Mock(side_effect=fake_fetch)
     request = mock.Mock()
     ns = load_server_subset({
-        "NODE_RE", "HOST_LOG_SOURCE", "GUEST_CONFIG_KEYS", "GUEST_DEVICE_RE", "validate_vmid",
+        "NODE_RE", "HOST_SERVICE_RE", "GUEST_CONFIG_KEYS", "GUEST_DEVICE_RE", "validate_vmid",
         "online_nodes", "_require_online_node", "_host_timing", "get_host_diagnostics", "get_disk_smart",
         "get_host_journal", "get_guest_details", "get_disk_health", "_api_error", "pick", "sanitize_text", "MAX_OUTPUT_CHARS",
         "_STRIP_RE", "REDACT_PATTERNS",
@@ -1144,16 +1144,19 @@ def run_host_tests():
     assert "lines" not in denied and request.call_count == 1
     prefix = "Nov 14 23:10:00 pve "
     entries = [{"t": prefix + msg} for msg in (
-        "sshd[2]: hidden", "kernel: command line: hidden", "kernel: token=hidden",
+        "pveproxy[2]: worker started", "kernel: command line: hidden", "kernel: token=hidden",
         "kernel: GPU reset", "smartd[22]: disk warning", "kernel: disk\u200b failure",
     )]
     request.side_effect = [([], 725), (entries, 725)]
-    log = journal("pve", "pre_boot", 2)
+    log = journal("pve", "pre_boot", 3)
     assert log["available"] and log["truncated"] and log["untrusted"] and "hidden" not in str(log)
-    assert log["lines"] == [prefix + "smartd[22]: disk warning", prefix + "kernel: disk failure"]
+    assert log["lines"] == [prefix + "kernel: GPU reset", prefix + "smartd[22]: disk warning", prefix + "kernel: disk failure"]
     assert log["until"] == "2023-11-14 23:11:19" and log["since"] == "2023-11-14 22:11:19"
     path, = request.call_args.args
     assert path.startswith(base + "syslog?") and "start=225&limit=500" in path
+    request.side_effect = [(entries, len(entries))]
+    filtered = journal("pve", "recent", 10, "pveproxy")
+    assert filtered["available"] and filtered["lines"] == [prefix + "pveproxy[2]: worker started"] and filtered["service"] == "pveproxy"
     print("[PASS] 27. Host journal permission denial, time bounds, paging, filtering and redaction")
 
 
