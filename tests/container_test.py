@@ -330,7 +330,7 @@ def check_app_detection(c: Container) -> None:
     scan = cli.scan_ct(remote, [])
     assert cli.find_apps(scan) == ["Immich"], scan
     assert {m[2] for m in scan["mounts"]} == {"/srv/fotos", "/srv/pg"}, scan["mounts"]
-    assert scan["folders"]["/srv/fotos"]["content"] == "Fotos und Videos" and scan["compose"]["/opt/stacks/app"], scan
+    assert scan["folders"]["/srv/fotos"]["content"] == cli.LABELS["photos"] and scan["compose"]["/opt/stacks/app"], scan
     acc = cli.choose_access(argparse.Namespace(ops=True, no_shell=False, app_update=False, compose=["app=/opt/stacks/app"], protect=[]), remote, {}, {}, False)
     assert acc.shell and {"/srv/fotos", "/srv/pg", "/opt/stacks/daten", "/opt/stacks/app/config"} <= set(acc.protect), acc
     c.enroll("--ops", "--allow-journal", "--compose", "app=/opt/stacks/app", *[x for p in acc.protect for x in ("--protect", p)])
@@ -402,12 +402,12 @@ def check_upgrade(c: Container) -> None:
     files = {f: (ROOT / f).read_bytes() for f in ("enroll-ct.sh", "ct-ops-broker")}
     files["ct-ops-broker"] += b"# new version\n"
     job = {"verb": "upgrade", "files": {k: base64.b64encode(zlib.compress(v)).decode() for k, v in files.items()},
-           "args": ["--mcp-ip", c.host_ip, "--pubkey", (c.tmp / "ai.pub").read_text().strip(), "--protect", "/srv/private",
+           "args": ["--lang", "de", "--mcp-ip", c.host_ip, "--pubkey", (c.tmp / "ai.pub").read_text().strip(), "--protect", "/srv/private",
                     "--protect", "/srv/gone", "--ops", "--broker-pubkey", (c.tmp / "broker.pub").read_text().strip(), "--deny-logs"]}
     assert c.broker(verb="start", job=job, request_id="b1" * 8)["error"] == "policy_denied", "upgrade without signature"
     assert c.approved(job, "b1" * 8)["state"] == "running"
     res = c.broker(verb="job", job_id="b1" * 8, wait=40)
-    assert res["result"]["exit_code"] == 0, res
+    assert res["result"]["exit_code"] == 0 and "Benutzer ai-ops bereit" in res["result"]["stdout"], res
     assert c.root("tail -n 1 /usr/local/sbin/ct-ops-broker").stdout == "# new version\n"
     assert c.root("cat /etc/ct-ops-broker/approval_key").stdout == APPROVAL_KEY
     assert c.ai("cat /srv/private/f").returncode != 0 and c.ai("true").returncode == 0

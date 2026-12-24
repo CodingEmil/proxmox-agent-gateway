@@ -306,7 +306,7 @@ class Store:
 
     def claim(self) -> dict | None:
         """Next approved request. It can be claimed once: approved -> running."""
-        if frozen_by_web():
+        if frozen_by_web() or frozen_by_cli():
             return None
         self.expire()
         row = self.db.execute("SELECT * FROM requests WHERE state='approved' ORDER BY decided LIMIT 1").fetchone()

@@ -60,15 +60,15 @@ def main() -> None:
     svg("status.svg", "pve-mcp status", cli.render_table(rows, True) + "\n\n" + cli.status_footer(rows, True))
     folder = {"uid": 0, "open": True, "secret": False, "must": False, "nolock": False, "content": ""}
     server, db = "ghcr.io/immich-app/immich-server:release", "ghcr.io/immich-app/postgres:14"
-    scan = {"folders": {p: folder for p in ("/opt/immich", "/opt/immich/postgres", "/mnt/fotos", "/home/max")},
-            "compose": {"/opt/immich": True}, "images": [server, db],
-            "mounts": [(server, "/data", "/mnt/fotos"), (db, "/var/lib/postgresql/data", "/opt/immich/postgres")]}
+    scan = {"folders": {p: folder for p in ("/opt/immich", "/opt/immich/postgres", "/mnt/photos", "/home/max")},
+            "compose": {"/opt/immich": True}, "script": "", "images": [server, db],
+            "mounts": [(server, "/data", "/mnt/photos"), (db, "/var/lib/postgresql/data", "/opt/immich/postgres")]}
     compose = {"immich": "/opt/immich"}
     items, locked, _, _ = cli.folder_choices(scan, [], [], ["/opt/immich"])
     svg("wizard.svg", "pve-mcp add", "\n".join(
         cli.summary_lines(cli.find_apps(scan), True, True, compose, [items[i] for i in sorted(locked)]) + [""]
-        + cli.menu_lines("Passt das so?", [("Empfehlung übernehmen", "du kannst es später jederzeit ändern"),
-                                           ("Selbst anpassen", "Rechte und Ordner einzeln festlegen")], 0, set(), None, 90, 30, True)))
+        + cli.menu_lines("Does this look right?", [("Accept the proposal", "you can change it at any time"),
+                                           ("Customize", "choose rights and folders one by one")], 0, set(), None, 90, 30, True)))
 
 
 if __name__ == "__main__":

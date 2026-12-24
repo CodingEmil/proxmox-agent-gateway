@@ -38,7 +38,7 @@ const TEXT = {
     "a_guest-power_start": "Starten", "a_guest-power_shutdown": "Herunterfahren", "a_guest-power_reboot": "Neu starten", "a_guest-power_stop": "Sofort ausschalten", "a_guest-resources": "RAM und CPU ändern",
     n_start: "Schaltet den Container oder die VM ein.", n_stop: "Danach ist alles darin nicht erreichbar, bis er wieder läuft.", n_pull: "Wie Stecker ziehen: Ungespeicherte Daten können verloren gehen.", n_resources: "Der Container übernimmt das sofort.", n_resources_vm: "Die VM übernimmt das meist erst nach einem Neustart.",
     c_start: "Einschalten", c_stop: "Ausschalten und neu starten", c_resources: "RAM und CPU", d_start: "Den ganzen Container oder die VM", d_stop: "Den ganzen Container oder die VM", d_resources: "Zuteilung in Proxmox ändern",
-    memory: "RAM", cores: "CPU-Kerne", unlimited: "unbegrenzt", afterRestart: "Gilt nach dem nächsten Neustart", others: "Weitere Gäste", power: "Status", on: "Läuft", off: "Aus",
+    memory: "RAM", cores: "CPU-Kerne", unlimited: "unbegrenzt", afterRestart: "Gilt nach dem nächsten Neustart", guestProblem: "Die Liste der Container und VMs ist nicht aktuell:", others: "Weitere Gäste", power: "Status", on: "Läuft", off: "Aus",
     onlyOutside: "Nicht verbunden: Die KI kommt nicht hinein. Sie sieht nur Status und Auslastung.", noControl: "Start, Stopp, RAM und CPU sind nicht eingerichtet. Im Gateway-Container:",
   },
   en: {
@@ -77,7 +77,7 @@ const TEXT = {
     "a_guest-power_start": "Start", "a_guest-power_shutdown": "Shut down", "a_guest-power_reboot": "Restart", "a_guest-power_stop": "Switch off at once", "a_guest-resources": "Change memory and CPU",
     n_start: "Switches the container or VM on.", n_stop: "Everything in it is unavailable until it runs again.", n_pull: "Like pulling the plug: unsaved data can be lost.", n_resources: "The container takes this at once.", n_resources_vm: "The VM usually takes this after a restart.",
     c_start: "Switch on", c_stop: "Switch off and restart", c_resources: "Memory and CPU", d_start: "The whole container or VM", d_stop: "The whole container or VM", d_resources: "Change what Proxmox assigns",
-    memory: "Memory", cores: "CPU cores", unlimited: "unlimited", afterRestart: "Applies after the next restart", others: "Other guests", power: "Status", on: "Running", off: "Off",
+    memory: "Memory", cores: "CPU cores", unlimited: "unlimited", afterRestart: "Applies after the next restart", guestProblem: "The list of containers and VMs is not up to date:", others: "Other guests", power: "Status", on: "Running", off: "Off",
     onlyOutside: "Not connected: the AI cannot get in. It only sees status and load.", noControl: "Start, stop, memory and CPU are not set up. In the gateway container:",
   },
 };
@@ -357,6 +357,7 @@ function render(force) {
     h("div", {}, h("div", { class: "topbar" }, h("button", { type: "button", class: "button ghost", "aria-label": t("menu"), onclick: () => menu(true) }, icon("menu")), h("span", {}, r.title), r.key !== "requests" && count(data.pending.length)),
       h("main", {}, h("div", { class: "column" },
         offline && h("div", { class: "notice", role: "alert" }, icon("alert"), h("p", {}, t("offline"))),
+        data.guest_problem && h("div", { class: "notice", role: "status" }, icon("alert"), h("p", {}, t("guestProblem"), " ", data.guest_problem)),
         problem && h("div", { class: "notice", role: "alert" }, icon("alert"), h("p", {}, problem), h("button", { type: "button", class: "button ghost", "aria-label": t("close"), onclick: () => { problem = ""; render(); } }, icon("x"))),
         data.frozen && h("div", { class: "notice", role: "alert" }, icon("stop"), h("p", {}, t("stopped"), data.frozen === "cli" && [" ", t("err_frozen_by_cli")]),
           data.frozen === "web" && button(t("resume"), () => ask({ title: t("resume"), label: t("resume"), password: true, run: (password) => api("/api/freeze", { on: false, password }) }))),

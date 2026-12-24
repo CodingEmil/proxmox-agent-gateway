@@ -6,6 +6,9 @@
 # Auf dem Host entstehen nur der Container, sein Debian-Template und ein lesender API-Token.
 # Aus einem Checkout gestartet (bash install.sh) werden dessen Dateien statt der von GitHub verwendet.
 set -euo pipefail
+# Every text for people stands here in both languages
+[[ "${LC_ALL:-${LANG:-}}" == de* ]] && UI=de || UI=en
+L() { if [[ "$UI" == de ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
 export LC_ALL=C.UTF-8
 
 TARBALL=https://github.com/CodingEmil/proxmox-agent-gateway/archive/refs/heads/master.tar.gz
@@ -26,22 +29,22 @@ fi
 RULE="──────────────────────────────────────────────────────────"
 msg_ok()   { printf ' %s✓%s %s\n' "$GN" "$CL" "$1"; }
 msg_warn() { printf ' %s! %s%s\n' "$YW" "$1" "$CL"; }
-die()      { printf ' %s✗ FEHLER:%s %s\n' "$RD$BD" "$CL" "$1" >&2; exit 1; }
+die()      { printf ' %s✗ %s:%s %s\n' "$RD$BD" "$(L FEHLER ERROR)" "$CL" "$1" >&2; exit 1; }
 
 # run TEXT CMD...: shows one line per step and the command output only if it fails
 run() {
   local text="$1" log; shift
   printf ' %s→%s %s ...\n' "$BL" "$CL" "$text"
-  log="$("$@" 2>&1 </dev/null)" || { printf '%s\n' "$log" >&2; die "$text ist fehlgeschlagen."; }
+  log="$("$@" 2>&1 </dev/null)" || { printf '%s\n' "$log" >&2; die "$(L "$text ist fehlgeschlagen." "$text failed.")"; }
 }
 
 # ask TEXT DEFAULT REGEX: repeats until the answer matches, result in $REPLY
 ask() {
   while :; do
-    read -rp " ${YW}?${CL} $1${2:+ [$2]}: " || die "Abgebrochen."
+    read -rp " ${YW}?${CL} $1${2:+ [$2]}: " || die "$(L "Abgebrochen." "Cancelled.")"
     REPLY="${REPLY:-$2}"
     [[ "$REPLY" =~ ^($3)$ ]] && return
-    msg_warn "Ungültige Eingabe."
+    msg_warn "$(L "Ungültige Eingabe." "Invalid input.")"
   done
 }
 
@@ -54,11 +57,11 @@ choose() {
   while :; do
     ask "$text (${opts// /, })" "$1" '[^ ]+'
     [[ " $opts " != *" $REPLY "* ]] || return 0
-    msg_warn "Bitte einen der Namen eingeben."
+    msg_warn "$(L "Bitte einen der Namen eingeben." "Please enter one of the names.")"
   done
 }
 
-yes() { read -rp " ${YW}?${CL} $1 [J/n] " && [[ "$REPLY" =~ ^([jJyY].*)?$ ]]; }
+yes() { read -rp " ${YW}?${CL} $1 [$(L J Y)/n] " && [[ "$REPLY" =~ ^([jJyY].*)?$ ]]; }
 
 storages() { pvesm status --content "$1" | awk 'NR > 1 && $3 == "active" {print $1}'; }
 
@@ -151,7 +154,7 @@ link() {
     && cat "$1/enroll_key.pub"' sh "$dir" </dev/null)" || return 1
   [[ "$pub" =~ ^ssh-ed25519\ [A-Za-z0-9+/]{68}\ pve-mcp-enroll$ ]] || return 1
   LINK="$1"
-  printf ' %s→%s Schlüssel in Container %s eintragen ...\n' "$BL" "$CL" "$1"
+  printf ' %s→%s %s ...\n' "$BL" "$CL" "$(L "Schlüssel in Container $1 eintragen" "Add a key to container $1")"
   out="$(pct exec "$1" -- sh -c "$TARGET_SH" sh \
     "from=\"$2\",no-pty,no-agent-forwarding,no-port-forwarding,no-X11-forwarding $pub" "$(($(date +%s) + 900))" </dev/null)" || return 1
   fp="$(grep -oE 'SHA256:[A-Za-z0-9+/]{43}' <<<"$out" | head -n1)" || return 1
@@ -162,19 +165,19 @@ link() {
 link_all() {
   local rows picked id good="" bad=""
   rows="$(linkable)"
-  [[ -n "$rows" ]] || { msg_warn "Kein passender laufender Container auf diesem Host gefunden."; return 0; }
+  [[ -n "$rows" ]] || { msg_warn "$(L "Kein passender laufender Container auf diesem Host gefunden." "Found no suitable running container on this host.")"; return 0; }
   # shellcheck disable=SC2086  # three words per row
-  picked="$(whiptail --title "Container verbinden" --separate-output --checklist \
-    "Welche Container soll die KI betreten dürfen?\nLeertaste wählt aus, Enter bestätigt. Die Rechte legst du danach einzeln fest.\n\nFehlt ein SSH-Server, wird er installiert. Nur laufende, unprivilegierte Debian- und Ubuntu-Container." \
+  picked="$(whiptail --title "$(L "Container verbinden" "Connect containers")" --separate-output --checklist \
+    "$(L "Welche Container soll die KI betreten dürfen?\nLeertaste wählt aus, Enter bestätigt. Die Rechte legst du danach einzeln fest.\n\nFehlt ein SSH-Server, wird er installiert. Nur laufende, unprivilegierte Debian- und Ubuntu-Container." "Which containers may the AI enter?\nSpace selects, Enter confirms. You set the rights for each one afterwards.\n\nA missing SSH server is installed. Only running, unprivileged Debian and Ubuntu containers.")" \
     24 76 12 $rows 3>&1 1>&2 2>&3)" || return 0
   for id in $picked; do
     printf '\n%s── Container %s %s%s\n' "$BL$BD" "$id" "${RULE:0:40}" "$CL"
-    if link "$id" "$1"; then good+=" $id"; else bad+=" $id"; msg_warn "Container $id wurde nicht verbunden."; fi
+    if link "$id" "$1"; then good+=" $id"; else bad+=" $id"; msg_warn "$(L "Container $id wurde nicht verbunden." "Container $id was not connected.")"; fi
     drop_key
   done
   printf '\n'
-  [[ -z "$good" ]] || msg_ok "Verbunden:$good"
-  [[ -z "$bad" ]] || msg_warn "Nicht verbunden:$bad. Später erneut versuchen: pct exec $CTID -- pve-mcp add"
+  [[ -z "$good" ]] || msg_ok "$(L "Verbunden:$good" "Connected:$good")"
+  [[ -z "$bad" ]] || msg_warn "$(L "Nicht verbunden:$bad. Später erneut versuchen: pct exec $CTID -- pve-mcp add" "Not connected:$bad. Try again later: pct exec $CTID -- pve-mcp add")"
 }
 
 # guest_control: token that can only start, stop and resize guests. Only the website of the gateway can read it.
@@ -189,7 +192,7 @@ guest_control() {
   secret="$(grep -oE '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' <<<"$secret")" || return 1
   pveum acl modify /vms --users "$CONTROL_USER" --tokens "$CONTROL_USER!gw$CTID" --roles "$CONTROL_ROLE" || return 1
   put 077 /etc/proxmox-mcp/guest_token <<<"$CONTROL_USER!gw$CTID=$secret" || return 1
-  msg_ok "Start, Stopp, RAM und CPU eingerichtet"
+  msg_ok "$(L "Start, Stopp, RAM und CPU eingerichtet" "Start, stop, memory and CPU are set up")"
 }
 
 CTID="" TOKEN="" CREATED=0 DONE=0
@@ -199,7 +202,7 @@ cleanup() {
   [[ -z "$TOKEN" ]] || pveum user token remove "$API_USER" "$TOKEN" >/dev/null 2>&1 || true
   [[ -z "$TOKEN" ]] || pveum user token remove "$CONTROL_USER" "$TOKEN" >/dev/null 2>&1 || true
   [[ "$CREATED" -eq 1 ]] || return 0
-  if yes "Den unfertigen Container $CTID wieder löschen?"; then
+  if yes "$(L "Den unfertigen Container $CTID wieder löschen?" "Delete the unfinished container $CTID again?")"; then
     pct stop "$CTID" >/dev/null 2>&1 || true
     pct destroy "$CTID"
   fi
@@ -209,91 +212,101 @@ cleanup() {
 main() {
   local host_ip cert sni storage tmpl_storage template bridge vlan ip gw="" net clients secret i client="${SSH_CLIENT:-}" web
 
-  printf '\n%s╭%s╮%s\n   %sProxmox MCP%s  •  Gateway einrichten\n%s╰%s╯%s\n\n' \
-    "$BL" "$RULE" "$CL" "$BD" "$CL" "$BL" "$RULE" "$CL"
-  [[ "$(id -u)" -eq 0 ]] || die "Bitte als root starten."
-  command -v pct >/dev/null && command -v pveum >/dev/null || die "Dieses Skript gehört auf den Proxmox-Host."
-  [[ -t 0 ]] || die "Das Skript stellt Fragen. Bitte genau mit dem Befehl aus der README starten, nicht mit curl | bash."
+  printf '\n%s╭%s╮%s\n   %sProxmox MCP%s  •  %s\n%s╰%s╯%s\n\n' \
+    "$BL" "$RULE" "$CL" "$BD" "$CL" "$(L "Gateway einrichten" "Set up the gateway")" "$BL" "$RULE" "$CL"
+  [[ "$(id -u)" -eq 0 ]] || die "$(L "Bitte als root starten." "Please run this as root.")"
+  command -v pct >/dev/null && command -v pveum >/dev/null || die "$(L "Dieses Skript gehört auf den Proxmox-Host." "This script belongs on the Proxmox host.")"
+  [[ -t 0 ]] || die "$(L "Das Skript stellt Fragen. Bitte genau mit dem Befehl aus der README starten, nicht mit curl | bash." "This script asks questions. Please start it exactly with the command from the README, not with curl | bash.")"
+  # shellcheck disable=SC2046  # the default comes first
+  choose "Sprache / Language" $(L "de en" "en de")
+  UI="$REPLY"
 
-  host_ip="$(getent ahostsv4 "$(hostname)" | awk 'NR == 1 {print $1}')"
+  host_ip="$(getent ahostsv4 "$(hostname)" | awk '$1 !~ /^127\./ {print $1; exit}')" || true
+  [[ -n "$host_ip" ]] || host_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | cut -d' ' -f2)" \
+    || die "$(L "Die IP des Proxmox-Hosts ist nicht lesbar." "Cannot find the IP of the Proxmox host.")"
   # pveproxy serves the custom certificate if there is one
   cert=/etc/pve/local/pveproxy-ssl.pem
   [[ -f "$cert" ]] || cert=/etc/pve/local/pve-ssl.pem
   sni="$(openssl x509 -in "$cert" -noout -ext subjectAltName | grep -oE 'DNS:[^, ]+' | cut -d: -f2 | grep -vx localhost | head -n1)" \
-    || die "Kein Hostname im Zertifikat $cert gefunden."
+    || die "$(L "Kein Hostname im Zertifikat $cert gefunden." "Found no host name in the certificate $cert.")"
   sni="${sni/#\*/pve}"   # any name matches a wildcard certificate
 
-  ask "Nummer des neuen Containers" "$(pvesh get /cluster/nextid | tr -d '"')" '[1-9][0-9]{2,5}'
+  ask "$(L "Nummer des neuen Containers" "Number of the new container")" "$(pvesh get /cluster/nextid | tr -d '"')" '[1-9][0-9]{2,5}'
   CTID="$REPLY"
-  pvesh get /cluster/nextid --vmid "$CTID" >/dev/null 2>&1 || die "Die Nummer $CTID ist schon vergeben."
+  pvesh get /cluster/nextid --vmid "$CTID" >/dev/null 2>&1 || die "$(L "Die Nummer $CTID ist schon vergeben." "The number $CTID is already taken.")"
 
   # shellcheck disable=SC2046  # storage and bridge names contain no spaces
-  choose "Speicher für den Container" $(storages rootdir)
-  storage="${REPLY:?Kein Speicher für Container gefunden}"
+  choose "$(L "Speicher für den Container" "Storage for the container")" $(storages rootdir)
+  storage="${REPLY:?$(L "Kein Speicher für Container gefunden" "Found no storage for containers")}"
   # shellcheck disable=SC2046
-  choose "Speicher für das Debian-Template" $(storages vztmpl)
-  tmpl_storage="${REPLY:?Kein Speicher für Templates gefunden}"
+  choose "$(L "Speicher für das Debian-Template" "Storage for the Debian template")" $(storages vztmpl)
+  tmpl_storage="${REPLY:?$(L "Kein Speicher für Templates gefunden" "Found no storage for templates")}"
   # shellcheck disable=SC2046
-  choose "Netzwerk-Bridge" $(pvesh get "/nodes/$(hostname)/network" --type any_bridge --output-format json \
+  choose "$(L "Netzwerk-Bridge" "Network bridge")" $(pvesh get "/nodes/$(hostname)/network" --type any_bridge --output-format json \
     | grep -oE '"iface" ?: ?"[^"]+"' | cut -d'"' -f4 | sort)
-  bridge="${REPLY:?Keine Netzwerk-Bridge gefunden}"
-  ask "VLAN-Tag (leer = keins)" "" '([1-9][0-9]{0,3})?'
+  bridge="${REPLY:?$(L "Keine Netzwerk-Bridge gefunden" "Found no network bridge")}"
+  ask "$(L "VLAN-Tag (leer = keins)" "VLAN tag (empty = none)")" "" '([1-9][0-9]{0,3})?'
   vlan="$REPLY"
-  ask "IP-Adresse mit Präfix, z. B. 192.168.1.50/24, oder dhcp" "dhcp" "dhcp|$IPV4/([89]|[12][0-9]|3[0-2])"
+  ask "$(L "IP-Adresse mit Präfix, z. B. 192.168.1.50/24, oder dhcp" "IP address with prefix, e.g. 192.168.1.50/24, or dhcp")" "dhcp" "dhcp|$IPV4/([89]|[12][0-9]|3[0-2])"
   ip="$REPLY"
   if [[ "$ip" == dhcp ]]; then
-    msg_warn "Reserviere die IP danach im Router. Zertifikat und Schlüssel gelten nur für diese Adresse."
+    msg_warn "$(L "Reserviere die IP danach im Router. Zertifikat und Schlüssel gelten nur für diese Adresse." "Reserve this IP in your router afterwards. Certificate and keys are only valid for this address.")"
   else
-    ! ping -c1 -W1 "${ip%/*}" >/dev/null 2>&1 || die "Die Adresse ${ip%/*} wird schon benutzt."
+    ! ping -c1 -W1 "${ip%/*}" >/dev/null 2>&1 || die "$(L "Die Adresse ${ip%/*} wird schon benutzt." "The address ${ip%/*} is already in use.")"
     [[ -n "$vlan" ]] || gw="$(ip -4 route show default | awk 'NR == 1 {print $3}')"
-    ask "Router (Standard-Gateway)" "$gw" "$IPV4"
+    ask "$(L "Router (Standard-Gateway)" "Router (default gateway)")" "$gw" "$IPV4"
     gw="$REPLY"
   fi
-  printf '\n   Auf welchem PC läuft dein KI-Client (Claude Code, Cursor ...)? Nur dessen IP kommt dann ans Gateway.\n   Mehrere IPs mit Komma trennen. "alle" erlaubt jede IP, dann schützt nur noch das Passwort.\n'
-  ask "IP-Adresse des PCs oder alle" "${client%% *}" "alle|$IPV4(, ?$IPV4)*"
+  printf '\n%s\n' "$(L '   Auf welchem PC läuft dein KI-Client (Claude Code, Cursor ...)? Nur dessen IP kommt dann ans Gateway.
+   Mehrere IPs mit Komma trennen. "alle" erlaubt jede IP, dann schützt nur noch das Passwort.' \
+'   Which computer runs your AI client (Claude Code, Cursor ...)? Only its IP can then reach the gateway.
+   Separate several IPs with a comma. "all" lets every IP in, then only the password protects the gateway.')"
+  ask "$(L "IP-Adresse des PCs oder alle" "IP address of the computer, or all")" "${client%% *}" "alle|all|$IPV4(, ?$IPV4)*"
   clients="127.0.0.1,${REPLY// /}"
-  [[ "$REPLY" != alle ]] || clients="*"
+  [[ "$REPLY" != al* ]] || clients="*"
 
-  printf '\n   Container %s auf %s, Netz %s%s, IP %s\n   Zugriff von %s\n   Proxmox: lesender API-Token für %s\n\n' \
+  # shellcheck disable=SC2059  # both formats take the same values
+  printf "$(L '\n   Container %s auf %s, Netz %s%s, IP %s\n   Zugriff von %s\n   Proxmox: lesender API-Token für %s\n\n' \
+    '\n   Container %s on %s, network %s%s, IP %s\n   Access from %s\n   Proxmox: read-only API token for %s\n\n')\n" \
     "$CTID" "$storage" "$bridge" "${vlan:+ (VLAN $vlan)}" "$ip" "$REPLY" "$API_USER"
-  yes "Jetzt einrichten?" || die "Abgebrochen. Es wurde nichts verändert."
+  yes "$(L "Jetzt einrichten?" "Set it up now?")" || die "$(L "Abgebrochen. Es wurde nichts verändert." "Cancelled. Nothing was changed.")"
   trap cleanup EXIT
 
-  run "Template-Liste aktualisieren" pveam update
+  run "$(L "Template-Liste aktualisieren" "Update the template list")" pveam update
   template="$(pveam available --section system | awk '$2 ~ /^debian-13-standard/ {print $2}' | sort -V | tail -n1)"
-  [[ -n "$template" ]] || die "Kein Debian-13-Template gefunden."
-  run "$template laden" pveam download "$tmpl_storage" "$template"
+  [[ -n "$template" ]] || die "$(L "Kein Debian-13-Template gefunden." "Found no Debian 13 template.")"
+  run "$(L "$template laden" "Download $template")" pveam download "$tmpl_storage" "$template"
 
   net="name=eth0,bridge=$bridge,ip=$ip${gw:+,gw=$gw}${vlan:+,tag=$vlan}"
   # nesting: systemd needs it for LoadCredential in an unprivileged container
-  run "Container $CTID erstellen" pct create "$CTID" "$tmpl_storage:vztmpl/$template" --hostname proxmox-mcp \
+  run "$(L "Container $CTID erstellen" "Create container $CTID")" pct create "$CTID" "$tmpl_storage:vztmpl/$template" --hostname proxmox-mcp \
     --unprivileged 1 --features nesting=1 --cores 1 --memory 512 --swap 512 --rootfs "$storage:4" \
     --net0 "$net" --onboot 1 --timezone host --description "proxmox-agent-gateway: MCP-Gateway"
   CREATED=1
-  run "Container starten" pct start "$CTID"
+  run "$(L "Container starten" "Start the container")" pct start "$CTID"
   for i in {1..30}; do
     ct getent hosts deb.debian.org </dev/null >/dev/null 2>&1 && break
-    [[ "$i" -lt 30 ]] || die "Der Container hat kein Internet. Bitte IP, Router, VLAN und DNS prüfen."
+    [[ "$i" -lt 30 ]] || die "$(L "Der Container hat kein Internet. Bitte IP, Router, VLAN und DNS prüfen." "The container has no internet. Please check IP, router, VLAN and DNS.")"
     sleep 2
   done
   ip="$(ct ip -4 -o addr show dev eth0 scope global </dev/null | awk 'NR == 1 {sub("/.*", "", $4); print $4}')"
-  [[ "$ip" =~ ^$IPV4$ ]] || die "Die IP des Containers ist nicht lesbar."
-  msg_ok "Container läuft mit IP $ip"
+  [[ "$ip" =~ ^$IPV4$ ]] || die "$(L "Die IP des Containers ist nicht lesbar." "Cannot read the IP of the container.")"
+  msg_ok "$(L "Container läuft mit IP $ip" "The container runs with IP $ip")"
 
   ct mkdir -p /root/proxmox-mcp-src </dev/null
   sources | ct tar -xz --strip-components=1 --no-same-owner -C /root/proxmox-mcp-src \
-    || die "Die Programmdateien konnten nicht geladen werden."
-  run "Gateway installieren (dauert 1 bis 2 Minuten)" ct bash -c "$SETUP_SH" bash "$ip"
+    || die "$(L "Die Programmdateien konnten nicht geladen werden." "Cannot download the program files.")"
+  run "$(L "Gateway installieren (dauert 1 bis 2 Minuten)" "Install the gateway (takes 1 to 2 minutes)")" ct bash -c "$SETUP_SH" bash "$ip"
 
   pveum user list --output-format json | grep -qE "\"userid\" ?: ?\"$API_USER\"" \
-    || run "API-Benutzer $API_USER anlegen" pveum user add "$API_USER" --comment "MCP read-only"
+    || run "$(L "API-Benutzer $API_USER anlegen" "Create API user $API_USER")" pveum user add "$API_USER" --comment "MCP read-only"
   # The number was free, so a token of this name can only be left over from a deleted gateway
   pveum user token remove "$API_USER" "gw$CTID" >/dev/null 2>&1 || true
   secret="$(pveum user token add "$API_USER" "gw$CTID" --privsep 1 --output-format json)" \
-    || die "Der API-Token konnte nicht erstellt werden."
+    || die "$(L "Der API-Token konnte nicht erstellt werden." "Cannot create the API token.")"
   TOKEN="gw$CTID"
-  secret="$(grep -oE '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' <<<"$secret")" || die "Der API-Token ist nicht lesbar."
-  run "Leserechte vergeben" pveum acl modify / --users "$API_USER" --tokens "$API_USER!$TOKEN" --roles PVEAuditor
+  secret="$(grep -oE '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' <<<"$secret")" || die "$(L "Der API-Token ist nicht lesbar." "Cannot read the API token.")"
+  run "$(L "Leserechte vergeben" "Give read rights")" pveum acl modify / --users "$API_USER" --tokens "$API_USER!$TOKEN" --roles PVEAuditor
 
   put 077 /etc/proxmox-mcp/token <<<"$secret"
   # Custom certificates renew often (ACME), so trust their public CA as well as the current chain
@@ -313,11 +326,15 @@ MCP_ALLOWED_HOSTS=$ip:$PORT,127.0.0.1:$PORT,localhost:$PORT
 MCP_ALLOWED_CLIENTS=$clients
 MCP_WEB_PORT=8444
 MCP_WEB_CLIENTS=lan
+MCP_LANG=$UI
 EOF
-  printf '\n   Soll die KI anfragen dürfen, Container und VMs zu starten, zu stoppen und RAM oder CPU zu ändern?\n   Du bestätigst jede Aktion auf der Website. Der Schlüssel dafür darf nur das und liegt nicht bei der KI.\n'
-  if yes "Einrichten?"; then guest_control || msg_warn "Nicht eingerichtet. Später im Gateway: pve-mcp guest-control"; fi
-  web="$(ct pve-mcp web-password </dev/null)" || die "Die Website konnte nicht eingerichtet werden: $web"
-  run "Dienst starten" ct systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
+  printf '\n%s\n' "$(L '   Soll die KI anfragen dürfen, Container und VMs zu starten, zu stoppen und RAM oder CPU zu ändern?
+   Du bestätigst jede Aktion auf der Website. Der Schlüssel dafür darf nur das und liegt nicht bei der KI.' \
+'   May the AI ask to start and stop containers and VMs and to change memory or CPU?
+   You confirm every action on the website. The key for this can do nothing else, and the AI does not have it.')"
+  if yes "$(L "Einrichten?" "Set it up?")"; then guest_control || msg_warn "$(L "Nicht eingerichtet. Später im Gateway: pve-mcp guest-control" "Not set up. Later in the gateway: pve-mcp guest-control")"; fi
+  web="$(ct pve-mcp web-password </dev/null)" || die "$(L "Die Website konnte nicht eingerichtet werden: $web" "Cannot set up the website: $web")"
+  run "$(L "Dienst starten" "Start the service")" ct systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
   DONE=1
 
   for i in {1..10}; do
@@ -325,23 +342,23 @@ EOF
     sleep 2
   done
   printf '\n'
-  ct pve-mcp doctor </dev/null || die "Der Container $CTID steht, aber die Prüfung oben meldet Fehler. Nach der Korrektur: pct exec $CTID -- pve-mcp doctor"
+  ct pve-mcp doctor </dev/null || die "$(L "Der Container $CTID steht, aber die Prüfung oben meldet Fehler. Nach der Korrektur: pct exec $CTID -- pve-mcp doctor" "Container $CTID is there, but the check above reports errors. After fixing them: pct exec $CTID -- pve-mcp doctor")"
 
-  if yes "Jetzt Container verbinden? Du kannst mehrere auswählen."; then link_all "$ip"; fi
-  if yes "Jetzt KI-Client einrichten (Claude Code, Codex, Pi, Mistral Vibe ...)?"; then
-    ct pve-mcp client-config || msg_warn "Übersprungen. Später: pct exec $CTID -- pve-mcp client-config"
+  if yes "$(L "Jetzt Container verbinden? Du kannst mehrere auswählen." "Connect containers now? You can select several.")"; then link_all "$ip"; fi
+  if yes "$(L "Jetzt KI-Client einrichten (Claude Code, Codex, Pi, Mistral Vibe ...)?" "Set up your AI client now (Claude Code, Codex, Pi, Mistral Vibe ...)?")"; then
+    ct pve-mcp client-config || msg_warn "$(L "Übersprungen. Später: pct exec $CTID -- pve-mcp client-config" "Skipped. Later: pct exec $CTID -- pve-mcp client-config")"
   fi
 
   printf '\n%s\n' "$web"
   cat <<EOF
 
- ${GN}✓${CL} ${BD}Fertig.${CL} Das Gateway läuft auf ${BL}https://$ip:$PORT/mcp${CL}
+ ${GN}✓${CL} ${BD}$(L "Fertig." "Done.")${CL} $(L "Das Gateway läuft auf" "The gateway runs at") ${BL}https://$ip:$PORT/mcp${CL}
 
-   Diese Befehle führst du hier auf dem Host aus:
-   pct exec $CTID -- cat /etc/proxmox-mcp/bearer    Passwort für den KI-Client anzeigen, geheim halten
-   pct exec $CTID -- pve-mcp client-config          Weiteren KI-Client verbinden
-   pct exec $CTID -- pve-mcp add                    Weiteren Container verbinden
-   pct exec $CTID -- pve-mcp web-password           Neues Passwort für die Website
+   $(L "Diese Befehle führst du hier auf dem Host aus:" "Run these commands here on the host:")
+   pct exec $CTID -- cat /etc/proxmox-mcp/bearer    $(L "Passwort für den KI-Client anzeigen, geheim halten" "Show the password for the AI client, keep it secret")
+   pct exec $CTID -- pve-mcp client-config          $(L "Weiteren KI-Client verbinden" "Connect another AI client")
+   pct exec $CTID -- pve-mcp add                    $(L "Weiteren Container verbinden" "Connect another container")
+   pct exec $CTID -- pve-mcp web-password           $(L "Neues Passwort für die Website" "New password for the website")
 
 EOF
 }

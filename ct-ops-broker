@@ -355,7 +355,9 @@ def check_compose_safety(compose_dir: str, shell: bool = True) -> tuple[bool, st
     if re.search(r"(?m)^\s*(include|extends)\s*:", raw_compose):
         return False, "compose_include_or_extends_blocked"
     for line in raw_compose.splitlines():
-        if re.search(r"(?i)\b(env_file|dockerfile|context|file)\s*:", line) and (".." in line or re.search(r":\s*/", line)):
+        if line.lstrip().startswith("#"):
+            continue
+        if re.search(r"(?i)(?<![\w-])(env_file|dockerfile|context|file)\s*:", line) and (".." in line or re.search(r":\s*/", line)):
             if compose_dir not in line:
                 return False, f"compose_external_ref_blocked: {sanitize_line(line, 80)}"
     return True, "ok"

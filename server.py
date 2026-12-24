@@ -2081,8 +2081,9 @@ def change(vmid: int, action: dict[str, Any], request_id: str, reason: str = "")
         raise PermissionError(f"{asked.get('detail')}. The admin can change this rule on {WEB_URL}")
     if asked["state"] == "approved":
         return execute(vmid, action, request_id, asked["approval"])
-    if asked["state"] == "pending":
+    if asked["state"] == "pending":  # answer at once: the user learns only from the AI that there is something to decide
         audit(f"ask:{action_name(action)}", vmid, True, {}, request_id=request_id)
+        return request_reply({**asked, "vmid": vmid})
     return request_reply(ask_website("wait", timeout=JOB_WAIT_SECONDS + 10, id=asked["id"], wait=JOB_WAIT_SECONDS))
 
 

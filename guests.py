@@ -109,12 +109,17 @@ class Guests:
             except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 self.problem = plain(exc)
 
-    async def find_gateway(self, found: dict[int, dict], macs: set[str]) -> int:
+    async def find_gateway(self, found: dict[int, dict], macs: set[str]) -> int | None:
+        complete = True
         for vmid, g in found.items():
-            config = await self.api("GET", f"nodes/{g['node']}/{g['type']}/{vmid}/config")
+            try:
+                config = await self.api("GET", f"nodes/{g['node']}/{g['type']}/{vmid}/config")
+            except RuntimeError:  # e.g. a node that is switched off: the others must still work
+                complete = False
+                continue
             if any(k.startswith("net") and mac in str(v).lower() for k, v in config.items() for mac in macs):
                 return vmid
-        return 0
+        return 0 if complete else None  # None: look again next time
 
     async def prepare(self, vmid: int, action: dict) -> dict:
         """What the admin should see next to the question: the guest and the values before."""

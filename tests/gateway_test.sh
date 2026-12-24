@@ -54,5 +54,7 @@ broken=0; pve-mcp upgrade --from $new || broken=$?
 check "broken upgrade reports an error" "$broken" 1
 check "broken upgrade is rolled back" "$(head -n 1 /opt/proxmox-mcp/server.py)" "$(head -n 1 server.py)"
 check "services run after the rollback" "$(curl "${ca[@]}" -X POST https://127.0.0.1:8443/mcp) $(curl "${ca[@]}" "$web/")" "401 200"
+pve-mcp language de >/dev/null
+check "language can be changed" "$(pve-mcp language en | grep -c English) $(grep -c "^MCP_LANG=en" /etc/proxmox-mcp/env)" "1 1"
 # The real download, without installing it
-check "upgrade --check reads GitHub" "$(pve-mcp upgrade --check | grep -c 'Neue Version [0-9a-f]')" 1
+check "upgrade --check reads GitHub" "$(pve-mcp upgrade --check | grep -c 'New version [0-9a-f]')" 1

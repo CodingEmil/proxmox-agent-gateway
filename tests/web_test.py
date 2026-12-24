@@ -73,6 +73,7 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
               110: {"type": "lxc", "name": "web", "status": "running", "config": {"memory": 512, "digest": "d1"}},
               199: {"type": "lxc", "name": "proxmox-mcp", "status": "running", "config": {}},
               300: {"type": "qemu", "name": "homeassistant", "status": "stopped", "config": {"memory": "2048", "cores": 1, "digest": "d1"}},
+              101: {"type": "qemu", "name": "on-another-node", "status": "unknown", "node": "offline", "config": {}},
               900: {"type": "qemu", "name": "template", "status": "stopped", "template": 1, "config": {}}}
     writes: list[tuple] = []
     fail_task = ""
@@ -89,8 +90,10 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
         params, path = {k: v[0] for k, v in body.items()}, urllib.parse.unquote(self.path.removeprefix("/api2/json/"))
         if self.headers["Authorization"] != f"PVEAPIToken={self.token}":
             return self.answer({"data": None}, 401)
+        if "/offline/" in path:
+            return self.answer({"data": None}, 595, "No route to host")
         if path == "cluster/resources?type=vm":
-            return self.answer({"data": [{"vmid": v, "node": "pve", **{k: x for k, x in g.items() if k != "config"}} for v, g in self.guests.items()]})
+            return self.answer({"data": [{"vmid": v, "node": g.get("node", "pve"), **{k: x for k, x in g.items() if k not in ("config", "node")}} for v, g in self.guests.items()]})
         parts = path.split("/")
         if parts[2] == "tasks":
             return self.answer({"data": {"status": "stopped", "exitstatus": self.fail_task or "OK"}})
@@ -231,7 +234,9 @@ def test_automatic(b: Browser) -> None:
 
 def test_approval(b: Browser) -> None:
     before = len(ran)
+    start = time.monotonic()
     res = server.update_app(105)
+    assert time.monotonic() - start < 0.9, "the user has to hear about a request at once"
     assert res["state"] == "waiting_for_approval" and str(PORT) in res["approve_at"], res
     assert server.update_app(105)["job_id"] == res["job_id"], "asking twice makes one request"
     pending = b.call("/api/state")[1]["pending"]

@@ -492,11 +492,53 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
 
 
 def run_pve_mcp_selftest():
-    import subprocess
-    proc = subprocess.run([sys.executable, "-I", str(ROOT / "pve-mcp"), "--selftest"],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    print("[PASS] 13. pve-mcp --selftest (14 CLI tests)")
+    for lang in ("en", "de"):
+        proc = subprocess.run([sys.executable, "-I", str(ROOT / "pve-mcp"), "--selftest"], env={**os.environ, "MCP_LANG": lang},
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+    print("[PASS] 13. pve-mcp --selftest in English and German (14 CLI tests)")
+
+
+def run_language_test():
+    """German text may only stand as the first of the two texts in L(german, english)."""
+    german = re.compile(r"[äöüÄÖÜß]|\b(nicht|und|der|die|das|ist|oder|kein|keine|wird|bitte|für|mit)\b", re.I)
+    tree = ast.parse((ROOT / "pve-mcp").read_text(encoding="utf-8"))
+    found = []
+
+    def text(node) -> str:
+        if isinstance(node, ast.Constant):
+            return node.value if isinstance(node.value, str) else ""
+        return "".join(text(v) if isinstance(v, ast.Constant) else "{}" for v in node.values) if isinstance(node, ast.JoinedStr) else ""
+
+    def visit(node):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):  # docstring
+            return
+        if isinstance(node, ast.FunctionDef) and node.name in ("selftest", "cmd_language"):
+            return
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "L":
+            de, en = node.args
+            if german.search(text(en)) or not text(en).strip():
+                found.append((node.lineno, text(en)))
+            # The same values must appear in both
+            if isinstance(de, ast.JoinedStr) and isinstance(en, ast.JoinedStr):
+                n = [sum(isinstance(v, ast.FormattedValue) for v in x.values) for x in (de, en)]
+                assert n[0] == n[1], (node.lineno, text(de), text(en))
+            return
+        if text(node) and german.search(text(node)):
+            found.append((node.lineno, text(node)))
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(node, ast.JoinedStr) or isinstance(child, ast.FormattedValue):
+                visit(child)
+    visit(tree)
+    assert not found, f"text without translation: {found[:5]}"
+    for name in ("install.sh", "enroll-ct.sh"):
+        lines = (ROOT / name).read_text(encoding="utf-8").split("\n")
+        open_text = False
+        for i, line in enumerate(lines, 1):
+            open_text = open_text or "$(L '" in line
+            assert not re.search(r"[äöüÄÖÜß]|\b(nicht|und|kein|keine|wird|bitte)\b", line.split("  # ")[0]) or line.lstrip().startswith("#") or "$(L " in line or open_text, (name, i, line)
+            open_text = open_text and not line.endswith("')\"")
+    print("[PASS] 13c. Every text of the command line exists in English and German")
 
 
 def run_log_consent_test():
@@ -591,9 +633,9 @@ def run_upgrade_test():
         with mock.patch.object(cli, "mcp_ip", lambda: "192.0.2.1"):
             args = cli.enroll_args({"access": "ops", "protect_paths": ["/a b"], "compose": {"x": "/opt/x"}, "shell": False,
                                     "app_update": True, "journal": True, "deny_logs": True})
-            assert args[4:] == ["--protect", "/a b", "--ops", "--broker-pubkey", "broker_key.pub", "--compose", "x=/opt/x",
+            assert args[6:] == ["--protect", "/a b", "--ops", "--broker-pubkey", "broker_key.pub", "--compose", "x=/opt/x",
                                 "--no-shell", "--app-update", "--deny-logs"], args
-            assert cli.enroll_args({"access": "unprivileged", "journal": True})[4:] == ["--allow-journal"]
+            assert cli.enroll_args({"access": "unprivileged", "journal": True})[6:] == ["--allow-journal"]
         # Which containers are updated by themselves
         targets = {"containers": {"1": {"access": "ops", "agent": "old", "host": "h"}, "2": {"access": "ops"}, "3": {"access": "unprivileged", "agent": "old"},
                                   "4": {"access": "none"}, "5": {"access": "ops", "agent": cli.agent_version(ROOT)}}}
@@ -1331,6 +1373,7 @@ if __name__ == "__main__":
     except ImportError:
         print("[SKIP] 1-12. Broker tests need Linux (fcntl/select on pipes); run them on Linux/WSL")
     run_pve_mcp_selftest()
+    run_language_test()
     if sys.platform == "linux":
         run_log_consent_test()
         run_upgrade_test()
