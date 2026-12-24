@@ -379,7 +379,7 @@ main() {
       "static" "$(L "Feste IP-Adresse (empfohlen)" "Static IP address (recommended)")" \
       "dhcp" "$(L "Automatisch per DHCP" "Automatic via DHCP")"
     if [[ "$REPLY" == static ]]; then
-      ask "$(L "IP-Adresse (z. B. 10.10.90.157 oder 10.10.90.157/24)" "IP address (e.g. 10.10.90.157 or 10.10.90.157/24)")" "" "$IPV4(/([89]|[12][0-9]|3[0-2]))?"
+      ask "$(L "IP-Adresse (z. B. 192.168.1.50 oder 192.168.1.50/24)" "IP address (e.g. 192.168.1.50 or 192.168.1.50/24)")" "" "$IPV4(/([89]|[12][0-9]|3[0-2]))?"
       ip="$REPLY"
       [[ "$ip" == */* ]] || ip="$ip/24"
       ! ping -c1 -W1 "${ip%/*}" >/dev/null 2>&1 || die "$(L "Die Adresse ${ip%/*} wird schon benutzt." "The address ${ip%/*} is already in use.")"
