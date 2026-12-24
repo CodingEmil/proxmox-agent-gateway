@@ -428,6 +428,7 @@ def check_network_guard(c: Container) -> None:
     assert c.ai(connect("127.0.0.1/5432")).returncode == 1, "database reachable"
     assert c.root(connect("172.30.0.2/80"), check=False).returncode != 1, "test setup: root is not rejected"
     assert c.ai(connect("172.30.0.2/80")).returncode == 1, "Docker network reachable"
+    c.root("for i in {1..12}; do systemctl restart ai-ops-firewall || exit 1; done")  # wizard run several times
     c.root("nft delete table inet ai_ops_guard")
     assert "network guard" in str(c.broker(verb="check")), "check misses the guard"
     c.root("systemctl restart ai-ops-firewall; ip link del br-test; pkill -f create_server")

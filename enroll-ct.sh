@@ -285,6 +285,8 @@ EOF
 Description=Keep ai-ops away from Docker networks and databases
 After=nftables.service
 PartOf=nftables.service
+# Loads a rule once. Several runs of the wizard in a row must not hit the limit for crash loops.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
