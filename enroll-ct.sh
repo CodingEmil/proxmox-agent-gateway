@@ -97,6 +97,7 @@ kill_user() {
 remove_user() {
   if id "$1" >/dev/null 2>&1; then
     [[ "$(id -u "$1")" == "0" ]] && die "$(L "$1 hat UID 0 – Löschen verweigert!" "$1 has UID 0, refusing to delete it!")"
+    rm -rf "/home/${1:?}/.ssh"  # first, or a new login could start while the old ones are being stopped
     kill_user "$1"
     # Not userdel -r: it fails on the root-owned home, but only after it has deleted the user
     userdel "$1"
