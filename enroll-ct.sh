@@ -17,6 +17,7 @@ ENABLE_OPS=0
 DENY_LOGS=0
 ALLOW_JOURNAL=0
 NO_SHELL=0
+APP_UPDATE=0
 UNINSTALL=0
 REMOVE_ENROLL_KEY=0
 PROTECT_PATHS=()
@@ -51,6 +52,7 @@ while [[ $# -gt 0 ]]; do
     --deny-logs) DENY_LOGS=1; shift ;;
     --allow-journal) ALLOW_JOURNAL=1; shift ;;
     --no-shell) NO_SHELL=1; shift ;;
+    --app-update) APP_UPDATE=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --remove-enroll-key) REMOVE_ENROLL_KEY=1; shift ;;
     *) die "Unbekanntes Argument: $1" ;;
@@ -380,15 +382,16 @@ EOF
 
   # Secret-sweep compose dirs + write /etc/ct-ops-broker/config.json
   install -d -m 0755 -o root -g root /etc/ct-ops-broker
-  python3 - "$ENABLE_OPS" "$DENY_LOGS" "$ALLOW_JOURNAL" "$NO_SHELL" "$(printf '%s\n' "${PROTECT_PATHS[@]}")" "$(printf '%s\n' "${COMPOSE_ENTRIES[@]}")" <<'PY'
+  python3 - "$ENABLE_OPS" "$DENY_LOGS" "$ALLOW_JOURNAL" "$NO_SHELL" "$APP_UPDATE" "$(printf '%s\n' "${PROTECT_PATHS[@]}")" "$(printf '%s\n' "${COMPOSE_ENTRIES[@]}")" <<'PY'
 import json, os, re, subprocess, sys
 ops_enabled = sys.argv[1] == "1"
 deny_logs = sys.argv[2] == "1"
 journal = sys.argv[3] == "1"
 shell = sys.argv[4] != "1"
-protect = [p for p in sys.argv[5].split("\n") if p]
+app_update = sys.argv[5] == "1"
+protect = [p for p in sys.argv[6].split("\n") if p]
 compose = {}
-for item in sys.argv[6].split("\n"):
+for item in sys.argv[7].split("\n"):
     if "=" in item:
         k, v = item.split("=", 1)
         compose[k] = v
@@ -408,7 +411,7 @@ for item in sys.argv[6].split("\n"):
         for sf in out.splitlines():
             if sf.strip():
                 subprocess.run(["setfacl", "-m", "u:ai-ops:---", sf.strip()], check=False)
-cfg = {"ops_enabled": ops_enabled, "deny_logs": deny_logs, "journal": journal, "shell": shell, "protect_paths": protect, "compose": compose}
+cfg = {"ops_enabled": ops_enabled, "deny_logs": deny_logs, "journal": journal, "shell": shell, "app_update": app_update, "protect_paths": protect, "compose": compose}
 with open("/etc/ct-ops-broker/config.json", "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, indent=2)
 os.chmod("/etc/ct-ops-broker/config.json", 0o644)

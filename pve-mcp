@@ -806,6 +806,7 @@ beside() { q=$(dirname "$1"); while ! system_dir "$q"; do subfolders "$q"; q=$(d
 #   D uid mode secret must_lock not_lockable content path    folder
 #   C usable path                                           Compose project
 #   A image                                                 Docker container
+#   U name                                                Community script that installed the app
 #   M image destination source                              folder used by a Docker container
 SCAN_SH = CANDIDATES_SH + r"""
 T=$(printf '\t')
@@ -842,6 +843,12 @@ candidates | while IFS= read -r d; do row "$d" ""; done
 for d in /var/lib/*; do  # system folders only if they hold readable secrets
   [ -d "$d" ] && [ ! -L "$d" ] && ! system_dir "$d" && row "$d" "" | awk -F "$T" '$4 == 1'
 done
+# Community scripts leave /usr/bin/update behind, which names the app
+if [ -f /usr/bin/update ] && grep -qiE '(github(usercontent)?\.com|git\.community-scripts\.org)/(community-scripts|tteck)/' /usr/bin/update; then
+  u=$(sed -n 's/^export SCRIPT_SLUG="\([a-z0-9._-]*\)".*/\1/p' /usr/bin/update | head -n 1)
+  [ -n "$u" ] || u=$(grep -oE '/ct/[a-z0-9._-]+\.sh' /usr/bin/update | head -n 1 | sed 's|/ct/||; s|\.sh$||')
+  [ -z "$u" ] || printf 'U\t%s\n' "$u"
+fi
 command -v docker >/dev/null 2>&1 || exit 0
 ids=$(timeout 10 docker ps -aq 2>/dev/null)
 # shellcheck disable=SC2086
@@ -919,9 +926,21 @@ def app_of_image(image: str) -> tuple | None:
     return next((a for a in APPS if re.search(a[1], image, re.I)), None)
 
 
+BASE_SYSTEMS = {"debian", "ubuntu", "devuan", "alpine", "docker", "podman"}  # community scripts without an app of their own
+
+
+def community_app(slug: str) -> str:
+    """Readable name: from the list if known, otherwise the name of the script (zigbee2mqtt, paperless-ai ...)."""
+    def plain(s: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", s.lower())
+    return next((a[0] for a in APPS if re.search(a[1], slug, re.I) or plain(a[0]).startswith(plain(slug))), slug)
+
+
 def find_apps(scan: dict) -> list[str]:
     names = [a[0] for a in map(app_of_image, scan["images"]) if a]
     names += [a[0] for a in APPS if any(d in scan["folders"] for d in a[2])]
+    if scan["script"] and scan["script"] not in BASE_SYSTEMS:
+        names.insert(0, community_app(scan["script"]))
     return list(dict.fromkeys(names))
 
 
@@ -941,11 +960,14 @@ def docker_content(image: str, dest: str) -> str:
 
 def parse_scan(out: str) -> dict:
     """The CT writes these lines: unknown shapes and unsafe names are dropped."""
-    scan = {"folders": {}, "compose": {}, "images": [], "mounts": []}
+    scan = {"folders": {}, "compose": {}, "images": [], "mounts": [], "script": ""}
     for line in out.splitlines():
         f = line.split("\t")
         if f[0] == "A" and len(f) == 2 and IMAGE_RE.fullmatch(f[1]):
             scan["images"].append(f[1])
+            continue
+        if f[0] == "U" and len(f) == 2 and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", f[1]):
+            scan["script"] = f[1]
             continue
         if not SAFE_PATH_RE.fullmatch(f[-1]):
             continue
@@ -1004,6 +1026,8 @@ def folder_choices(scan: dict, mounts: list[str], old: list[str], compose: list[
         if any(path == d or path.startswith(d + "/") for d in DATABASE_DIRS):
             return "Datenbank"
         app = next((a[0] for a in APPS if path in a[2]), None)
+        if not app and scan["script"] and path.rsplit("/", 1)[-1].lower() == scan["script"]:
+            app = community_app(scan["script"])
         return (f"Daten von {app}" if app else "Eingebundener Speicher" if path in mounts
                 else "Passwörter oder Schlüssel" if f["secret"] else "App-Daten")
 
@@ -1129,6 +1153,7 @@ class Access(NamedTuple):
     compose: dict[str, str]
     protect: list[str]
     left_open: list[str]
+    app_update: bool = False
 
 
 LEVELS = [
@@ -1143,16 +1168,20 @@ def level_name(ops: bool, shell: bool) -> str:
 
 
 def native_apps(scan: dict) -> list[str]:
-    """Known apps that do not run in Docker, e.g. from a community script: no fixed action can update them yet."""
+    """Known apps without Docker and without a community script: no fixed action can update them."""
+    if scan["script"]:
+        return []
     docker = {a[0] for a in map(app_of_image, scan["images"]) if a}
     return [n for n in find_apps(scan) if n not in docker]
 
 
 def summary_lines(apps: list[str], ops: bool, shell: bool, compose: dict, rows: list[tuple[str, str]], limit: int = 12,
-                  native: list[str] | tuple = ()) -> list[str]:
+                  native: list[str] | tuple = (), app_update: str = "") -> list[str]:
     """The recommendation in plain words. rows = (path, content)."""
     can = (["Status sehen, Dienste neu starten, Systemupdates installieren"] if ops else ["Status sehen"]) + (
         ["Eigene Befehle ohne root ausführen"] if shell else ["Keine eigenen Befehle"])
+    if app_update:
+        can.append(f"App aktualisieren: {app_update} (Community-Script)")
     if compose:
         can.append("Docker-Apps verwalten: " + ", ".join(compose))
     if compose:
@@ -1161,7 +1190,7 @@ def summary_lines(apps: list[str], ops: bool, shell: bool, compose: dict, rows: 
     width = min(34, max((cells(c) for _, c in rows), default=0))
     lines = [paint(" und ".join(apps) + " erkannt" if apps else "Vorschlag für diesen Container", "bold"), "",
              paint("Die KI darf", "green", "bold"), *[f"  {c}" for c in can],
-             *([f"  Noch nicht möglich: {', '.join(native)} selbst aktualisieren"] if ops and native else []),
+             *([f"  Nicht möglich: {', '.join(native)} selbst aktualisieren"] if ops and native else []),
              "", paint("Gesperrt", "yellow", "bold")]
     lines += [f"  {clip(c, width)}{' ' * (width - cells(clip(c, width)))}  {paint(p, 'dim')}" for p, c in rows[:limit]]
     if len(rows) > limit:
@@ -1199,10 +1228,16 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
         shell = False
     if not shell and not ops and not interactive:  # --yes must not turn "fixed actions only" into a shell
         raise CliError("Dieser Container hat nur feste Aktionen: --ops angeben oder den Assistenten ohne --yes starten")
+    script = community_app(scan["script"]) if scan["script"] else ""
+    # --yes never allows more than before
+    app_update = bool(script and ops and (a.app_update or (old.get("app_update") is not False if interactive else old.get("app_update") is True)))
+    if a.app_update and not app_update:
+        raise CliError("--app-update braucht --ops und eine App aus den Community-Scripts")
     custom = False
     if interactive:
         rows = [items[i] for i in sorted(locked)] + [(p, "Nicht einzeln sperrbar") for p in unlockable if not shell]
-        print("\n" + box(summary_lines(apps, ops, shell, compose, rows, native=native_apps(scan)), "cyan"))
+        print("\n" + box(summary_lines(apps, ops, shell, compose, rows, native=native_apps(scan),
+                                         app_update=script if app_update else ""), "cyan"))
         if unlockable:
             warn("Nicht sperrbar, z. B. Speicher vom Proxmox-Host oder NAS: " + ", ".join(unlockable))
             print(paint("  Darum schlage ich einen Zugang ohne eigene Befehle vor. Dann kommt die KI dort nicht hin." if not shell else
@@ -1215,6 +1250,9 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
         if len(usable) < len(found):
             warn("Nicht als Compose-Projekt nutzbar: " + ", ".join(d for d in sorted(found) if d not in usable))
             print(paint("  Der Ordner und die Dateien direkt darin müssen root gehören, der Ordner für alle lesbar und nur für root beschreibbar.", "dim"))
+        app_update = bool(ops and script) and menu(f"Darf die KI {script} aktualisieren?", [
+            ("Ja", "startet den Befehl update des Community-Scripts, der lädt das aktuelle Skript aus dem Internet"),
+            ("Nein", "nur Systemupdates")], start=int(not app_update)) == 0
         compose = given if ops else {}
         if ops and usable and not given:
             choices = list(projects.items())
@@ -1247,7 +1285,7 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
        + (f", Compose: {', '.join(compose)}" if compose else ""))
     # Known and deliberately open: the regular check must not report them as new
     left_open = [p for p, _ in items if p not in protect] + (unlockable if shell else [])
-    return Access(ops, shell, compose, protect, left_open)
+    return Access(ops, shell, compose, protect, left_open, app_update)
 
 
 def cmd_add(a) -> int:
@@ -1275,7 +1313,7 @@ def cmd_add(a) -> int:
         raise CliError(firewall_help(state, mcp_ip(), ip))
     with root_session(ip, vmid, name, a.host_fingerprint) as (remote, scanned):
         step(3, 5, "Zugriff festlegen")
-        ops, shell, compose, protect, left_open = choose_access(a, remote, config, old, interactive)
+        ops, shell, compose, protect, left_open, app_update = choose_access(a, remote, config, old, interactive)
         deny_logs = a.deny_logs or bool(old.get("deny_logs"))  # --yes must never lift an existing lock
         # Journal access needs an answer in the wizard: before it existed, deny_logs=False only meant Compose logs
         journal = old.get("journal") is True and not deny_logs
@@ -1310,6 +1348,8 @@ def cmd_add(a) -> int:
                 args += ["--compose", f"{n}={d}"]
         if not shell:
             args.append("--no-shell")
+        if app_update:
+            args.append("--app-update")
         if deny_logs:
             args.append("--deny-logs")
         elif journal:
@@ -1332,6 +1372,7 @@ def cmd_add(a) -> int:
         "protect_paths": list(protect),
         "shell": shell,
         "open_paths": left_open,
+        "app_update": app_update,
     }}))
     ok("Freigabe auf dem Gateway gespeichert")
     rc = cmd_check(argparse.Namespace(vmid=vmid, all=False))
@@ -2508,6 +2549,12 @@ def selftest() -> int:
         items, _, _, _ = folder_choices(native, [], [], [])
         assert dict(items) == {"/opt/immich": "Fotos und Videos", "/opt/staging": "Zwischenspeicher für Updates",
                                "/root": "Benutzerordner, schon durch Linux-Rechte geschützt", "/var/lib/postgresql": "Datenbank"}, items
+        zigbee = parse_scan(d("/opt/zigbee2mqtt") + "U\tzigbee2mqtt\nU\tBad;x\n")
+        assert find_apps(zigbee) == ["zigbee2mqtt"], "every community script is recognized, not only the known ones"
+        assert dict(folder_choices(zigbee, [], [], [])[0]) == {"/opt/zigbee2mqtt": "Daten von zigbee2mqtt"}
+        assert [community_app(s) for s in ("paperless-ngx", "paperless-ai", "nginxproxymanager", "uptimekuma", "adguard", "immich")] == \
+            ["Paperless", "paperless-ai", "Nginx Proxy Manager", "Uptime Kuma", "AdGuard Home", "Immich"]
+        assert find_apps(parse_scan("U\tdebian\n")) == []
         text = "\n".join(summary_lines(["Immich"], True, True, {}, items, native=native_apps(native)))
         assert "Immich selbst aktualisieren" in text and "schon durch" not in text and native_apps(scan) == [], text
         assert "Immich erkannt" in summary_lines(["Immich"], True, True, {"immich": "/opt/immich"}, [("/x", "Fotos")])[0]
@@ -2515,12 +2562,15 @@ def selftest() -> int:
         out = "O\t/opt/web\nO\t/opt/web/a\nO\t/opt/immich\nO\t/opt/immich/new\nO\t/srv/x\nO\t/srv/x/y\nO\tbad\nnoise\n"
         assert new_open_folders(out, entry) == ["/opt/immich/new", "/srv/x"], new_open_folders(out, entry)
         # An answer is needed for a readable folder that cannot be locked: maintenance without own commands
-        quiet = argparse.Namespace(ops=True, no_shell=False, compose=[], protect=[])
+        quiet = argparse.Namespace(ops=True, no_shell=False, app_update=False, compose=[], protect=[])
         raw = d("/mnt/nas", uid=65534, nolock="1") + d("/opt/web")
         with contextlib.redirect_stdout(io.StringIO()):
             acc = choose_access(quiet, lambda *_: (0, raw), {}, {}, False)
             assert acc == Access(True, False, {}, ["/opt/web", "/mnt/nas"], []), acc
-            quiet.ops = False
+            assert not choose_access(quiet, lambda *_: (0, raw + "U\timmich\n"), {}, {}, False).app_update, "--yes allows nothing new"
+            quiet.app_update = True
+            assert choose_access(quiet, lambda *_: (0, raw + "U\timmich\n"), {}, {}, False).app_update
+            quiet.ops = quiet.app_update = False
             acc = choose_access(quiet, lambda *_: (0, raw), {}, {}, False)
             assert acc.shell and acc.left_open == ["/mnt/nas"], acc
             try:
@@ -2639,6 +2689,7 @@ def main(argv=None) -> int:
     s.add_argument("vmid", type=int, nargs="?", metavar="VMID", help=vmid_help + " (ohne Angabe: Auswahlliste)")
     s.add_argument("--ops", action="store_true", help="Wartung erlauben: Dienste neu starten, Updates, Docker Compose")
     s.add_argument("--protect", action="append", default=[], metavar="ORDNER", help="Ordner für die KI sperren (mehrfach möglich)")
+    s.add_argument("--app-update", action="store_true", help="App aus den Community-Scripts darf aktualisiert werden (mit --ops)")
     s.add_argument("--no-shell", action="store_true", help="Nur feste Wartungsaktionen, keine eigenen Befehle (mit --ops)")
     s.add_argument("--compose", action="append", default=[], metavar="NAME=ORDNER",
                    help="Compose-Projekt freigeben, nur mit --ops (mehrfach möglich)")

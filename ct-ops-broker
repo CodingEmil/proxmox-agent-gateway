@@ -5,9 +5,9 @@ Invoked ONLY via SSH forced command as 'ai-broker' with sudo:
   ai-broker ALL=(root) NOPASSWD: /usr/local/sbin/ct-ops-broker ""
 
 Reads one JSON line from stdin, validates strictly against /etc/ct-ops-broker/config.json,
-executes safe maintenance verbs (restart, update, plan-update, repair, cleanup, compose ps|logs|pull|up|restart,
+executes safe maintenance verbs (restart, update, plan-update, repair, app-update, cleanup, compose ps|logs|pull|up|restart,
 plan-compose, docker-status, disk-usage, check), and writes one JSON response line to stdout.
-update, repair and compose pull|up can also run as a job (start, job) in a systemd unit of their own.
+update, repair, app-update and compose pull|up can also run as a job (start, job) in a systemd unit of their own.
 """
 import datetime
 import fcntl
@@ -17,6 +17,7 @@ import json
 import os
 import re
 import select
+import stat
 import subprocess
 import sys
 import time
@@ -38,6 +39,7 @@ MAX_LIST_BYTES = 8 * 1024 * 1024  # logs and du: an overflow would drop the newe
 MAX_LOG_LINES = 500
 RESTART_SETTLE_SECONDS = 5
 JOB_TIMEOUT_SECONDS = 3600  # package updates and image pulls: killing them early leaves a half-finished update
+APP_UPDATE_TIMEOUT_SECONDS = 3 * 3600  # some apps are compiled during the update
 MAX_JOB_WAIT_SECONDS = 45
 KEEP_JOBS = 20
 
@@ -68,6 +70,16 @@ CLEANUP = {
     "journal": ("/var/log", [["journalctl", "--disk-usage"]], [["journalctl", "--rotate", "--vacuum-time=14d"]]),
     "docker": ("/var/lib/docker", [["docker", "images", "-f", "dangling=true"], ["docker", "system", "df"]],
                [["docker", "image", "prune", "-f"], ["docker", "builder", "prune", "-f"]]),
+}
+APP_UPDATER = Path("/usr/bin/update")
+# Community scripts (community-scripts.org, formerly tteck) install /usr/bin/update. Both forms name the script to run.
+COMMUNITY_RE = re.compile(r"(?i)(?:github(?:usercontent)?\.com|git\.community-scripts\.org)/(?:community-scripts|tteck)/")
+APP_SLUG_RE = re.compile(r"""(?m)^export SCRIPT_SLUG="([a-z0-9][a-z0-9._-]{0,63})"|/ct/([a-z0-9][a-z0-9._-]{0,63})\.sh""")
+APP_VERSION_RE = re.compile(r"v?\d+(?:\.[\w+-]{1,20}){1,5}")
+# Exit codes of the community scripts when nobody is there to answer a question
+APP_UPDATE_REFUSALS = {
+    113: "The container has less memory or fewer CPU cores than the app needs for an update. The admin has to raise them.",
+    114: "More than 80 percent of the disk is used. Free some space first, see disk_usage and cleanup.",
 }
 COMPOSE_VERBS = ("ps", "logs", "pull", "up", "restart")
 JOB_UNIT_PREFIX = "ct-ops-job-"
@@ -516,12 +528,18 @@ def handle_plan_update(cfg: dict) -> dict:
 
 
 def handle_packages(cfg: dict, verb: str, script: str) -> dict:
+    return run_change(cfg, verb, ["env", "DEBIAN_FRONTEND=noninteractive", "sh", "-c", script], JOB_TIMEOUT_SECONDS)
+
+
+def run_change(cfg: dict, verb: str, cmd: list[str], timeout: int) -> dict:
+    """Run a long, fixed command and compare the failed services before and after."""
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
     with ops_lock():
         b_failed, _, b_err = _safe_capture_snapshot()
-        rc, out, err = run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "sh", "-c", script],
-                               timeout=JOB_TIMEOUT_SECONDS, keep_tail=True)
+        rc, out, err = run_cmd(cmd, timeout=timeout, keep_tail=True)
+        # Colors and spinners of interactive scripts are noise
+        out, err = (re.sub(r"[^\n]*\r(?!\n)", "", re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", t)) for t in (out, err))
         a_failed, _, a_err = _safe_capture_snapshot()
         diff_err = b_err or a_err
         service_diff = None if diff_err or b_failed is None or a_failed is None else build_service_diff(b_failed, a_failed)
@@ -535,6 +553,65 @@ def handle_packages(cfg: dict, verb: str, script: str) -> dict:
         if diff_err:
             resp["service_diff_error"] = diff_err
         return resp
+
+
+def app_slug() -> str:
+    """Name of the community script that maintains the app here. Refuses anything else at that place."""
+    try:
+        st = os.lstat(APP_UPDATER)
+        text = APP_UPDATER.read_text(encoding="utf-8", errors="replace")[:8192]
+    except OSError:
+        raise ValueError("No community script updater (/usr/bin/update) in this container") from None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        raise PermissionError("/usr/bin/update must be a file that only root can change")
+    m = APP_SLUG_RE.search(text)
+    if not m or not COMMUNITY_RE.search(text):
+        raise PermissionError("/usr/bin/update is not from the community scripts")
+    return m.group(1) or m.group(2)
+
+
+def app_versions() -> dict[str, str]:
+    """Community scripts keep the installed version of each part in /root/.<name>."""
+    found = {}
+    for path in sorted(Path("/root").glob(".*")):
+        with suppress(OSError):
+            if path.is_file() and not path.is_symlink() and path.stat().st_size <= 64:
+                version = path.read_text(encoding="utf-8", errors="replace").strip()
+                if APP_VERSION_RE.fullmatch(version):
+                    found[sanitize_line(path.name[1:], 64)] = version
+    return dict(itertools.islice(found.items(), MAX_DIFF_ITEMS))
+
+
+def handle_app_update(cfg: dict, dry_run: bool) -> dict:
+    if not cfg.get("ops_enabled") or cfg.get("app_update") is not True:
+        raise PermissionError("app updates are not allowed in this container")
+    slug, before = app_slug(), app_versions()
+    if dry_run:
+        disk = os.statvfs("/")
+        used = round(100 * (1 - disk.f_bavail / disk.f_blocks)) if disk.f_blocks else None
+        audit("plan-app-update", True, {"app": slug})
+        return {"dry_run": True, "app": slug, "versions": before, "disk_used_pct": used, "exit_code": 0,
+                "note": "The updater has no preview. It refuses to run if more than 80 percent of the disk is used."}
+    # A clean environment as in a root login. PHS_SILENT is the unattended mode of the community scripts:
+    # questions are answered with their safe default, there is no terminal to ask.
+    res = run_change(cfg, "app-update", ["env", "-i", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash", "TERM=xterm",
+                                         "LANG=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                                         "DEBIAN_FRONTEND=noninteractive", "PHS_SILENT=1", "bash", str(APP_UPDATER)],
+                     APP_UPDATE_TIMEOUT_SECONDS)
+    # An updater may replace whole folders. Lock them again before the AI can look.
+    lost = []
+    for path in cfg.get("protect_paths", []) if has_shell(cfg) else []:
+        if os.path.isdir(path) and not os.path.islink(path) and run_cmd(["setfacl", "-m", f"u:{AI_USER}:---", path], timeout=10)[0] != 0:
+            lost.append(path)
+    if lost:
+        res["lock_error"] = f"{len(lost)} folders could not be locked again, the admin should run pve-mcp add"
+    after = app_versions()
+    res.update(app=slug, versions=after, changed={k: [before.get(k), v] for k, v in after.items() if before.get(k) != v})
+    if res["exit_code"] in APP_UPDATE_REFUSALS:
+        res["reason"] = APP_UPDATE_REFUSALS[res["exit_code"]]
+    elif res["exit_code"] == 0 and not res["changed"]:
+        res["reason"] = "No version changed: the app was up to date, or the updater stopped at a question. See stdout."
+    return res
 
 
 def _resolve_compose(cfg: dict, project: str) -> tuple[str, str, list[str]]:
@@ -813,11 +890,13 @@ def handle_start(cfg: dict, job: dict, request_id: str | None) -> dict:
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
     if not isinstance(job, dict) or not (
-            job.get("verb") in ("update", "repair")
+            job.get("verb") in ("update", "repair", "app-update")
             or job.get("verb") == "compose" and job.get("action") in ("pull", "up")):
-        raise ValueError("Only update, repair and compose pull or up can run as a job")
+        raise ValueError("Only update, repair, app-update and compose pull or up can run as a job")
     if request_id is None:
         raise ValueError("A job needs a request_id")
+    if job["verb"] == "app-update":
+        handle_app_update(cfg, True)  # refuse now, not after the start
     if job["verb"] == "compose":
         _resolve_compose(cfg, job.get("project", ""))
     with ops_lock():  # refuse now instead of starting a job that only reports "busy"
@@ -902,6 +981,8 @@ def handle_request(req: dict, cfg: dict) -> dict:
         res = handle_packages(cfg, "update", UPDATE_SH)
     elif verb == "repair":
         res = handle_packages(cfg, "repair", REPAIR_SH)
+    elif verb in ("app-update", "plan-app-update"):
+        res = handle_app_update(cfg, verb == "plan-app-update")
     elif verb == "cleanup":
         res = handle_cleanup(cfg, req.get("target", ""), req.get("dry_run") is not False)
     elif verb == "disk-usage":

@@ -26,7 +26,7 @@ You decide per container what the AI may do:
 |---|---|---|---|
 | Not connected | | See status, metrics and backups only | Is `media` covered by a backup? |
 | `unprivileged` | Diagnose | Also run commands as a normal user, without root, and read the system log if you allow it | Why is the disk in `web` full? |
-| `ops` | Wartung | Everything from Diagnose, plus restart services, install and repair updates, find large folders, free disk space and manage Docker Compose | Restart the stack in `app` |
+| `ops` | Wartung | Everything from Diagnose, plus restart services, install and repair updates, update apps from community scripts, find large folders, free disk space and manage Docker Compose | Restart the stack in `app` |
 
 A fourth choice, `Nur feste Aktionen` (`ops, ohne Shell`), allows the maintenance actions but no commands of the AI's own. Use it for containers with storage that cannot be locked, for example a NAS share.
 
@@ -241,9 +241,10 @@ The container must be an unprivileged Debian or Ubuntu LXC with `openssh-server`
 
 <img src="assets/wizard.svg" width="760" alt="The pve-mcp add wizard recognizes Immich, locks photos, database and passwords and asks whether to accept">
 
-**When in doubt, a folder is locked.** Updates, restarts and Compose logs work without reading it. The wizard finds folders in four ways:
+**When in doubt, a folder is locked.** Updates, restarts and Compose logs work without reading it. The wizard recognizes apps and folders in five ways:
 
 - **Docker** reports which folders each app really uses, also when the Compose file only says `${UPLOAD_LOCATION}`.
+- **Community scripts** leave an updater behind that names the app. Every app from [community-scripts.org](https://community-scripts.org) is recognized this way.
 - **A list of known apps** such as Immich, Nextcloud, Paperless, Vaultwarden and Jellyfin explains what is in them. It also covers installations without Docker. An app that is not on the list is locked all the same.
 - **File endings** are counted to recognize photos, documents or databases. No file is opened, and no file name leaves the container.
 - **Storage** mounted from the host or a NAS. If it cannot be locked inside the container, the wizard proposes `Nur feste Aktionen`.
@@ -333,7 +334,7 @@ After `remove`, existing ACL entries can remain in the container. `remove --keep
 
 ## Tools
 
-All **29 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
+All **30 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
 
 ### Cluster monitoring · 15
 
@@ -390,12 +391,13 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 |---|---|---|
 | `run_in_container(vmid, command)` | Exit code, `request_id` and bounded output as `ai-ops`. Reads the system journal with `journalctl` if you allowed it. Maximum 2,000 command characters, long output keeps the end. Blocked during `FREEZE`. | `unprivileged` or `ops` |
 
-### Safe maintenance broker · 9
+### Safe maintenance broker · 10
 
 | Signature | Action | Access |
 |---|---|---|
 | `restart_service(vmid, service)` | Restart a systemd service subject to protected-unit and alias checks. Looks again after 5 seconds: `healthy=false` reports a failure or crash loop, with the last log lines if journal access is allowed | `ops` |
 | `update_container(vmid, dry_run=False)` | Noninteractive `apt-get update` & `upgrade` with pre/post `systemctl --failed` diff (`dry_run=True` runs read-only `apt-get -s upgrade`) | `ops` |
+| `update_app(vmid, dry_run=False)` | Run the official updater of an app installed with a [community script](https://community-scripts.org), with old and new versions in the result. Only if you allowed it for this container (`dry_run=True` shows the app and its versions) | `ops` |
 | `compose_action(vmid, project, action, service="", dry_run=False, since="", lines=80)` | Run `ps`, `logs`, `pull`, `up` or `restart` with pre/post service & container diff (`dry_run=True` previews images & running services without leaking `.env`). `since` (`30m`, `24h`) and `lines` (up to 500) apply to `logs` | `ops` |
 | `docker_status(vmid)` | All Docker containers, also outside registered projects: state, exit code, OOM kill, restarts, health. Never environment variables | `ops` |
 | `disk_usage(vmid, path="/")` | Largest folders and files below `path` seen as root (names and sizes only), free space, inodes, journal and Docker usage. Skips locked folders, also when they are bind-mounted at a second path, and hides names inside `/root` and `/home/<user>` | `ops` |
@@ -404,7 +406,7 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 | `job_status(vmid, job_id="")` | State of a package update, repair or Compose `pull`/`up`: `running`, `finished` with the full result, or `interrupted`. Waits up to 40 seconds. Without `job_id` it reports the last job | `ops` |
 | `check_container_policy(vmid)` | Check account groups, ACLs, parent directories and Compose permissions | `ops` |
 
-**Long changes run as jobs.** `update_container`, `repair_packages` and Compose `pull` and `up` run in their own systemd unit inside the container, for up to one hour. They survive a lost connection and a restart of the gateway. The tool waits up to 40 seconds and returns the result, or `state: running` with a `job_id` for `job_status`. While a job runs, the broker refuses other changes in that container. `pve-mcp freeze` does not stop a running job.
+**Long changes run as jobs.** `update_container`, `update_app`, `repair_packages` and Compose `pull` and `up` run in their own systemd unit inside the container, for up to one hour, app updates for up to three. They survive a lost connection and a restart of the gateway. The tool waits up to 40 seconds and returns the result, or `state: running` with a `job_id` for `job_status`. While a job runs, the broker refuses other changes in that container. `pve-mcp freeze` does not stop a running job.
 
 ### MCP prompts & resources · 3 + 2
 
@@ -430,6 +432,8 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 > Linux accounts for `RLIMIT_NPROC` by real UID. Unprivileged LXCs with overlapping UID maps can share accounting for common UIDs. New installations use UID **49150** for `ai-ops` to reduce collisions. The limit is best effort and does not guarantee a separate process budget per LXC.
 
 **Maintenance runs as root inside the target.** A separate key forces `ai-broker` (new UID **49151**) through sudo into `ct-ops-broker`. The broker allowlists verbs and Compose projects. Service restarts use a denylist for protected units. Review what each service or Compose project executes before granting `ops`.
+
+**App updates run code from the internet.** `update_app` starts `/usr/bin/update` as root, exactly like you would by typing `update`. It downloads the current script of the community project. The AI can neither choose the script nor pass anything to it, and the broker accepts only an updater of the community scripts that nobody but root can change. Questions get their safe default. An app that insists on an answer has to be updated by hand. The wizard shows the permission in its proposal, `Selbst anpassen` turns it off.
 
 **Emergency kill-switch & Anti-SSRF.** `pve-mcp freeze` creates `/etc/proxmox-mcp/FREEZE` (`0644 root:root`), checked fail-closed via `os.stat` on every SSH/broker call without restarting the gateway (monitoring stays online; running operations are not aborted). Target entries in `targets.json` must be literal IPv4 addresses — hostnames, loopback/link-local ranges, the gateway IP, `PVE_HOST` and discovered cluster node IPs are refused fail-closed.
 
@@ -463,20 +467,20 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 Run from the checkout on Linux or WSL. The standalone CLI check also works without a live cluster.
 
 ```bash
-python3 tests/selfcheck.py          # 17 broker, 15 CLI, 16 server and 3 installer checks
+python3 tests/selfcheck.py          # 18 broker, 15 CLI, 16 server and 3 installer checks
 pve-mcp --selftest                  # Installed CLI only (14 checks)
 sudo python3 tests/container_test.py  # Real enrollment over SSH in throwaway Debian 12 and 13 containers (about 30 seconds)
-python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (29 tools, 3 prompts, 2 resources)
+python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (30 tools, 3 prompts, 2 resources)
 ```
 
 | Suite | Coverage |
 |---|---|
-| **Broker · 17** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff`, log tail and redaction, crash loop detection, `disk-usage` path policy, cleanup preview and `deny_logs`, jobs |
+| **Broker · 18** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff`, log tail and redaction, crash loop detection, `disk-usage` path policy, cleanup preview and `deny_logs`, jobs, app updates |
 | **CLI · 15** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup, wizard suggestions and log consent |
 | **Server · 16** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial, disk growth trend, snapshot reuse and job replies |
 | **Installer · 3** | `install.sh` copies existing files and writes every required setting, firewall rule for listed clients, all clients and invalid input, temporary key handling |
-| **Live** | Missing bearer rejection, MCP initialization, exact 29-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
-| **Container · 15** | Real `enroll-ct.sh`, SSH and broker: user rights, locked home, process cleanup with parallel connections, journal consent and its withdrawal, crash loop, protected units, bind mounts, cleanup, package repair, locked data folders in a Compose project, jobs, app detection, network guard, access without a shell, downgrade and uninstall. Not covered: Docker and the Proxmox API |
+| **Live** | Missing bearer rejection, MCP initialization, exact 30-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
+| **Container · 16** | Real `enroll-ct.sh`, SSH and broker: user rights, locked home, process cleanup with parallel connections, journal consent and its withdrawal, crash loop, protected units, bind mounts, cleanup, package repair, locked data folders in a Compose project, jobs, app detection, app updates, network guard, access without a shell, downgrade and uninstall. Not covered: Docker and the Proxmox API |
 
 `container_test.py` never runs on your Proxmox host or a real container. It needs a Linux machine or WSL with systemd and `apt install systemd-container debootstrap debian-archive-keyring`. The first run downloads the base images to `/var/cache/proxmox-mcp-test` (about 640 MB). `--keep` leaves the containers running for debugging.
 

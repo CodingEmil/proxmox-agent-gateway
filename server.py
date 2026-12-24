@@ -1251,6 +1251,7 @@ def list_enrolled_containers() -> list[dict]:
         row = {"vmid": int(vmid), "frozen": frozen}
         row.update(pick(entry, ("name", "host", "access", "deny_logs", "snapshot_before_change", "protect_paths")))
         row["shell"] = entry.get("access") in ("unprivileged", "ops") and entry.get("shell") is not False
+        row["app_update"] = entry.get("access") == "ops" and entry.get("app_update") is True
         row["compose_projects"] = compose_projects(entry)
         check = status.get(vmid)
         row["last_check"] = pick(check, ("ts", "tcp22", "ssh", "broker", "ok")) if isinstance(check, dict) else None
@@ -1970,7 +1971,7 @@ def audit_job(vmid: int, res: dict[str, Any], request_id: str) -> None:
     if res.get("state") not in ("finished", "interrupted"):
         return
     result = res.get("result") if isinstance(res.get("result"), dict) else {}
-    verb = {"update": "update", "repair": "repair"}.get(str(res.get("verb")))
+    verb = {"update": "update", "repair": "repair", "app-update": "app-update"}.get(str(res.get("verb")))
     if verb is None:  # the CT reports these fields: only known names go into the audit log
         verb = f"compose-{res['action']}" if res.get("action") in ("pull", "up") else "job"
     audit(verb, vmid, result.get("exit_code") == 0,
@@ -1979,7 +1980,7 @@ def audit_job(vmid: int, res: dict[str, Any], request_id: str) -> None:
 
 @tool(RO_ANN)
 def job_status(vmid: int, job_id: str = "") -> dict[str, Any]:
-    """Ask for a long-running update, repair, or compose pull/up inside an 'ops'-enrolled LXC (default: the last one). Waits up to 40 seconds for it to finish. state is running, finished (with the full result) or interrupted."""
+    """Ask for a long-running update, app update, repair, or compose pull/up inside an 'ops'-enrolled LXC (default: the last one). Waits up to 40 seconds for it to finish. state is running, finished (with the full result) or interrupted."""
     rid = secrets.token_hex(8)
     require_not_frozen("job", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
@@ -2017,6 +2018,24 @@ def update_container(vmid: int, dry_run: bool = False) -> dict[str, Any]:
         audit("plan-update", vmid, res.get("exit_code") == 0, {"count": res.get("count")}, request_id=rid)
         return res
     return run_job(vmid, entry, targets, "update", {"verb": "update"}, "update", rid)
+
+
+@tool(OPS_NET_ANN)
+def update_app(vmid: int, dry_run: bool = False) -> dict[str, Any]:
+    """Update the app of a container that was installed with a community script (community-scripts.org), e.g. Immich or Zigbee2MQTT, inside an 'ops'-enrolled LXC. Runs the official updater of that script, the same as the command `update`, with no arguments and safe defaults for its questions. The admin must have allowed it. Runs as a job, up to 3 hours: if state is running, ask job_status. changed lists old and new versions. dry_run=True only shows the app and its installed versions. System packages: update_container. Docker: compose_action."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("plan-app-update" if dry_run else "app-update", vmid, request_id=rid)
+    targets, entry = require_target(vmid, ("ops",), request_id=rid)
+    if entry.get("app_update") is not True:
+        audit("denied:app-update", vmid, False, {}, request_id=rid)
+        raise PermissionError(f"CT {vmid}: app updates are not allowed or there is no community script. The admin can run `pve-mcp add {vmid}`.")
+    if dry_run:
+        with ct_lock(vmid):
+            res = call_ct_broker(vmid, entry["host"], {"verb": "plan-app-update"}, timeout=30, request_id=rid)
+        res["would_snapshot"] = bool(entry.get("snapshot_before_change", False))
+        audit("plan-app-update", vmid, True, {}, request_id=rid)
+        return res
+    return run_job(vmid, entry, targets, "app-update", {"verb": "app-update"}, "app-update", rid)
 
 
 @tool(OPS_NET_ANN)
@@ -2175,7 +2194,7 @@ def targets_policy() -> str:
         ((k, v) for k, v in (targets.get("containers") or {}).items() if str(k).isdigit() and isinstance(v, dict)),
         key=lambda kv: int(kv[0]),
     ):
-        item = pick(entry, ("name", "host", "access", "deny_logs", "shell", "snapshot_before_change", "protect_paths"))
+        item = pick(entry, ("name", "host", "access", "deny_logs", "shell", "app_update", "snapshot_before_change", "protect_paths"))
         item["compose_projects"] = compose_projects(entry)
         containers[str(vmid)] = item
     return json.dumps({

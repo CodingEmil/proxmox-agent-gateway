@@ -318,7 +318,7 @@ def check_app_detection(c: Container) -> None:
     assert cli.find_apps(scan) == ["Immich"], scan
     assert {m[2] for m in scan["mounts"]} == {"/srv/fotos", "/srv/pg"}, scan["mounts"]
     assert scan["folders"]["/srv/fotos"]["content"] == "Fotos und Videos" and scan["compose"]["/opt/stacks/app"], scan
-    acc = cli.choose_access(argparse.Namespace(ops=True, no_shell=False, compose=["app=/opt/stacks/app"], protect=[]), remote, {}, {}, False)
+    acc = cli.choose_access(argparse.Namespace(ops=True, no_shell=False, app_update=False, compose=["app=/opt/stacks/app"], protect=[]), remote, {}, {}, False)
     assert acc.shell and {"/srv/fotos", "/srv/pg", "/opt/stacks/daten", "/opt/stacks/app/config"} <= set(acc.protect), acc
     c.enroll("--ops", "--allow-journal", "--compose", "app=/opt/stacks/app", *[x for p in acc.protect for x in ("--protect", p)])
     assert c.broker(verb="check").get("ok") is True, c.broker(verb="check")
@@ -333,6 +333,34 @@ def check_app_detection(c: Container) -> None:
     c.root("mkdir -p /srv/neu /opt/stacks/neu /opt/stacks/app/neu; setfacl -b /srv/fotos")
     assert new_open() == ["/opt/stacks/app/neu", "/opt/stacks/neu", "/srv/fotos", "/srv/neu"], new_open()
     c.root("rm -r /usr/bin/docker /srv/neu /opt/stacks /srv/pg")
+
+
+def check_app_update(c: Container) -> None:
+    updater = c.fs / "usr/bin/update"
+    updater.write_text("""#!/usr/bin/env bash
+export SCRIPT_SLUG="demo"
+export COMMUNITY_SCRIPTS_URL="https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main"
+[ "$PHS_SILENT" = 1 ] && [ "$HOME" = /root ] && [ "$(id -u)" = 0 ] || exit 9
+if : 2>/dev/null </dev/tty; then exit 8; fi
+read -r answer && exit 7
+printf '\\033[33mworking\\033[0m\\rdone\\n'; sleep 2; echo 1.1.0 > ~/.demo
+rm -r /srv/demo; mkdir /srv/demo
+""")
+    c.root("chmod 755 /usr/bin/update; echo 1.0.0 > /root/.demo; echo 1234 > /root/.pin; mkdir /srv/demo")
+    c.enroll("--ops", "--protect", "/srv/private")
+    assert "error" in c.broker(verb="plan-app-update") and "error" in c.broker(verb="app-update"), "runs without permission"
+    c.enroll("--ops", "--protect", "/srv/private", "--protect", "/srv/demo", "--app-update")
+    assert c.ai("ls /srv/demo").returncode != 0
+    plan = c.broker(verb="plan-app-update")
+    assert plan["app"] == "demo" and plan["versions"] == {"demo": "1.0.0"}, plan
+    job = "34" * 8
+    assert c.broker(verb="start", job={"verb": "app-update"}, request_id=job)["state"] == "running"
+    res = c.broker(verb="job", wait=30)["result"]
+    assert res["exit_code"] == 0 and res["changed"] == {"demo": ["1.0.0", "1.1.0"]} and res["stdout"].strip() == "done", res
+    assert c.ai("ls /srv/demo").returncode != 0, "a replaced folder lost its lock"
+    c.root("chmod 757 /usr/bin/update")
+    assert "error" in c.broker(verb="start", job={"verb": "app-update"}, request_id="56" * 8), "updater writable by others"
+    c.root("rm -r /usr/bin/update /srv/demo")
 
 
 def check_network_guard(c: Container) -> None:
@@ -399,7 +427,7 @@ def check_downgrade_and_uninstall(c: Container) -> None:
 
 
 CHECKS = [check_unprivileged, check_home_locked, check_process_cleanup, check_ops, check_restart, check_disk_usage,
-          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection,
+          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update,
           check_network_guard, check_fixed_actions_only, check_deny_logs_again, check_downgrade_and_uninstall]
 
 
