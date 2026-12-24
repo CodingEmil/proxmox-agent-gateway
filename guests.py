@@ -168,35 +168,42 @@ class Guests:
             waiting = any(r.get("key") in params and "pending" in r for r in rows)
         return {"exit_code": 0, "before": context.get("before"), "after": params, "after_restart": waiting}
 
-    async def ensure_snapshot(self, vmid: int, label: str) -> dict:
-        """A way back before a change: a snapshot from the last 24 hours, no matter who made it, or a new one.
-        name=None: this container cannot have snapshots. Any other problem is an error, then the change must not start."""
-        await self.refresh(force=True)
-        guest = self.known.get(vmid)
-        if not guest or guest["type"] != "lxc":
-            raise RuntimeError(self.problem or f"There is no container {vmid}")
-        base = f"nodes/{guest['node']}/lxc/{vmid}"
-        config = await self.config(vmid)
-        if config.get("lock"):
-            raise RuntimeError(f"Container {vmid} is locked by Proxmox ({plain(config['lock'], 40)}), for example by a running backup")
-        rows = await self.api("GET", f"{base}/snapshot")
-        now = time.time()
-        recent = [r for r in rows if r.get("name") != "current" and not r.get("snapstate")
-                  and isinstance(r.get("snaptime"), (int, float)) and -300 <= now - r["snaptime"] < REUSE_SECONDS]
-        if recent:
-            newest = max(recent, key=lambda r: r["snaptime"])
-            return {"name": plain(newest["name"], 60), "created": False, "age_hours": round(max(0.0, now - newest["snaptime"]) / 3600, 1)}
-        if not (await self.api("GET", f"{base}/feature?feature=snapshot") or {}).get("hasFeature"):
-            return {"name": None, "note": "The storage of this container cannot make snapshots"}
-        name = f"ai-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(now))}-{re.sub(r'[^a-z0-9-]', '', label)[:16] or 'change'}"
-        task = await self.api("POST", f"{base}/snapshot", {"snapname": name, "description": "Before a change by the AI"})
+    async def snapshot_state(self, vmid: int) -> dict:
+        """Is there a way back? state: recent (made in the last 24 hours, no matter by whom), possible or impossible.
+        reason says why not: setup, storage, locked or error."""
+        if not self.configured:
+            return {"state": "impossible", "reason": "setup"}
+        try:
+            await self.refresh(force=True)
+            guest = self.known.get(vmid)
+            if not guest or guest["type"] != "lxc":
+                raise RuntimeError(self.problem or f"There is no container {vmid}")
+            base = f"nodes/{guest['node']}/lxc/{vmid}"
+            now = time.time()
+            recent = [r for r in await self.api("GET", f"{base}/snapshot") if r.get("name") != "current" and not r.get("snapstate")
+                      and isinstance(r.get("snaptime"), (int, float)) and -300 <= now - r["snaptime"] < REUSE_SECONDS]
+            if recent:
+                newest = max(recent, key=lambda r: r["snaptime"])
+                return {"state": "recent", "name": plain(newest["name"], 60), "age_hours": round(max(0.0, now - newest["snaptime"]) / 3600, 1)}
+            if lock := (await self.config(vmid)).get("lock"):
+                return {"state": "impossible", "reason": "locked", "detail": plain(lock, 40)}
+            if not (await self.api("GET", f"{base}/feature?feature=snapshot") or {}).get("hasFeature"):
+                return {"state": "impossible", "reason": "storage"}
+        except RuntimeError as exc:
+            return {"state": "impossible", "reason": "error", "detail": plain(exc)}
+        return {"state": "possible"}
+
+    async def make_snapshot(self, vmid: int, label: str) -> str:
+        guest = self.known[vmid]
+        name = f"ai-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{re.sub(r'[^a-z0-9-]', '', label)[:16] or 'change'}"
+        task = await self.api("POST", f"nodes/{guest['node']}/lxc/{vmid}/snapshot", {"snapname": name, "description": "Before a change by the AI"})
         status = await self.wait_task(guest["node"], str(task))
         if status != "OK":
             raise RuntimeError(f"The snapshot before the change failed: {status}")
-        return {"name": name, "created": True, "age_hours": 0.0}
+        return name
 
     async def delete_snapshot(self, vmid: int, name: str) -> None:
-        """Only for snapshots that ensure_snapshot has made."""
+        """Only for snapshots that make_snapshot has made."""
         if not name.startswith("ai-"):
             return
         await self.refresh()

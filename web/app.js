@@ -42,11 +42,15 @@ const TEXT = {
     onlyOutside: "Nicht verbunden: Die KI kommt nicht hinein. Sie sieht nur Status und Auslastung.", noControl: "Start, Stopp, RAM und CPU sind nicht eingerichtet. Im Gateway-Container:",
     connect: "KI verbinden", connectLead: "Wähle dein Programm und das System, auf dem es läuft.", program: "Programm", system: "System", otherProgram: "Anderes",
     copy: "Kopieren", copied: "Kopiert", noAi: "Noch keine KI verbunden", noAiText: "Verbinde zuerst dein KI-Programm, zum Beispiel Claude oder Cursor. Das dauert etwa eine Minute.",
-    c_snapshot: "Snapshot vor Änderungen", d_snapshot: "Vor Updates und Root-Befehlen, nach 3 Tagen gelöscht", m_on: "Ein", m_off: "Aus", snapNew: "Snapshot {name} erstellt", snapOld: "Snapshot {name} von vor {hours} Stunden genutzt", snapNone: "Ohne Snapshot",
+    c_snapshot: "Snapshot vor Änderungen", d_snapshot: "Vor Updates und Root-Befehlen, nach 3 Tagen gelöscht", m_on: "Automatisch", m_off: "Nie", snapNew: "Snapshot {name} erstellt", snapOld: "Snapshot {name} von vor {hours} Stunden genutzt", snapNone: "Ohne Snapshot",
     notify: "Benachrichtigung", notifyLead: "Eine Nachricht aufs Handy, wenn die KI auf dich wartet.", notifyOn: "Einschalten", notifyOff: "Ausschalten",
     notifyHow: "Das läuft über die kostenlose App ntfy, ohne Konto. Die Nachricht sagt nur, dass etwas wartet, nie was oder wo.", ntfyApp: "App ntfy installieren", ntfyAppText: "Es gibt sie im App Store, bei Google Play und bei F-Droid.",
     ntfyTopic: "Thema abonnieren", ntfyTopicText: "Tippe in der App auf Plus und gib diesen Namen ein. Behalte ihn für dich: Wer ihn kennt, bekommt die Nachrichten auch.", ntfyTest: "Testen", ntfyTestText: "Schick dir eine Nachricht. Zum Freigeben muss das Handy in deinem Heimnetz sein.", ntfySend: "Nachricht senden", sent: "Gesendet",
     err_push: "Die Nachricht ging nicht raus. Hat das Gateway Internet?", pushProblem: "Die letzte Benachrichtigung ging nicht raus:",
+    sTitle: "Vorher einen Snapshot machen?", sText: "Damit kannst du den Container zurücksetzen, falls etwas schiefgeht. Das ist empfohlen und dauert meist nur Sekunden.", sMake: "Mit Snapshot ausführen", sSkip: "Ohne Snapshot",
+    sNoTitle: "Achtung, kein Snapshot möglich", sNoText: "Geht etwas schief, kannst du den Container nicht einfach zurücksetzen. Trotzdem ausführen?", sAnyway: "Trotzdem ausführen",
+    s_setup: "Snapshots sind nicht eingerichtet. Im Gateway-Container: pve-mcp guest-control", s_storage: "Der Speicher dieses Containers kann keine Snapshots.", s_locked: "Der Container ist gerade gesperrt, zum Beispiel durch ein laufendes Backup. Warte sonst kurz.", s_error: "Proxmox meldet:",
+    askedBecause: "Läuft sonst ohne Nachfrage. Diesmal ist aber kein Snapshot möglich.",
   },
   en: {
     title: "Proxmox Gateway", requests: "Requests", containers: "Containers", menu: "Menu", close: "Close", language: "Deutsch", history: "History", logout: "Sign out",
@@ -88,11 +92,15 @@ const TEXT = {
     onlyOutside: "Not connected: the AI cannot get in. It only sees status and load.", noControl: "Start, stop, memory and CPU are not set up. In the gateway container:",
     connect: "Connect AI", connectLead: "Choose your program and the system it runs on.", program: "Program", system: "System", otherProgram: "Other",
     copy: "Copy", copied: "Copied", noAi: "No AI connected yet", noAiText: "First connect your AI program, for example Claude or Cursor. It takes about a minute.",
-    c_snapshot: "Snapshot before changes", d_snapshot: "Before updates and root commands, deleted after 3 days", m_on: "On", m_off: "Off", snapNew: "Made snapshot {name}", snapOld: "Used snapshot {name} from {hours} hours ago", snapNone: "Without snapshot",
+    c_snapshot: "Snapshot before changes", d_snapshot: "Before updates and root commands, deleted after 3 days", m_on: "Automatic", m_off: "Never", snapNew: "Made snapshot {name}", snapOld: "Used snapshot {name} from {hours} hours ago", snapNone: "Without snapshot",
     notify: "Notifications", notifyLead: "A message to your phone when the AI is waiting for you.", notifyOn: "Turn on", notifyOff: "Turn off",
     notifyHow: "This uses the free app ntfy, without an account. The message only says that something is waiting, never what or where.", ntfyApp: "Install the app ntfy", ntfyAppText: "You find it in the App Store, on Google Play and on F-Droid.",
     ntfyTopic: "Subscribe to the topic", ntfyTopicText: "Tap the plus in the app and enter this name. Keep it to yourself: whoever knows it gets the messages too.", ntfyTest: "Test it", ntfyTestText: "Send yourself a message. To approve something, your phone has to be in your home network.", ntfySend: "Send a message", sent: "Sent",
     err_push: "The message could not be sent. Does the gateway have internet?", pushProblem: "The last notification could not be sent:",
+    sTitle: "Make a snapshot first?", sText: "With it you can reset the container if something goes wrong. This is recommended and usually takes only seconds.", sMake: "Run with snapshot", sSkip: "Without snapshot",
+    sNoTitle: "Careful, no snapshot possible", sNoText: "If something goes wrong, you cannot simply reset the container. Run it anyway?", sAnyway: "Run anyway",
+    s_setup: "Snapshots are not set up. In the gateway container: pve-mcp guest-control", s_storage: "The storage of this container cannot make snapshots.", s_locked: "The container is locked right now, for example by a running backup. Otherwise wait a moment.", s_error: "Proxmox reports:",
+    askedBecause: "Usually runs without asking. But this time no snapshot is possible.",
   },
 };
 
@@ -127,7 +135,7 @@ const ICONS = {
 const local = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch { /* private window */ } } };
 let lang = local.get("lang") || (navigator.language.toLowerCase().startsWith("de") ? "de" : "en");
 let data = null, shown = "", offline = false, timer = 0, problem = "";
-let unlocking = ""; // root request whose password field is open
+let unlocking = "", unlockingSnapshot = ""; // root request whose password field is open, and the choice made before
 const opened = new Set();
 
 const t = (key, values = {}) => (TEXT[lang][key] ?? key).replace(/\{(\w+)\}/g, (_, k) => values[k] ?? "");
@@ -221,8 +229,43 @@ const empty = (name, title, text, more) => h("div", { class: "group empty" }, ic
 
 // ---- Requests ----
 const KIND_ICON = { root: "terminal", app: "app", system: "system", restart: "restart", start: "power", stop: "power", resources: "gauge" };
-function decide(r, decision, password) {
-  return api("/api/requests/" + r.id, { decision, ...(password === undefined ? {} : { password }) });
+function decide(r, decision, password, snapshot) {
+  return api("/api/requests/" + r.id, { decision, ...(password === undefined ? {} : { password }), ...(snapshot ? { snapshot } : {}) });
+}
+/** Resolves with "make", "skip", "" (nothing to choose) or null (cancelled). */
+async function chooseSnapshot(r) {
+  const found = await api(`/api/requests/${r.id}/snapshot`);
+  if (!found.ask) return "";
+  const can = found.state === "possible", dialog = document.getElementById("dialog");
+  return new Promise((resolve) => {
+    let answer = null;
+    const pick = (value) => () => { answer = value; dialog.close(); };
+    dialog.replaceChildren(h("div", { class: "popup" },
+      h("div", { class: "popup-text" }, h("h2", { id: "dialog-title" }, t(can ? "sTitle" : "sNoTitle")),
+        !can && h("p", {}, t("s_" + found.reason), found.reason === "error" && ` ${found.detail}`), h("p", { class: "muted" }, t(can ? "sText" : "sNoText"))),
+      h("div", { class: "actions" }, button(t("cancel"), pick(null)), can ? [button(t("sSkip"), pick("skip")), button(t("sMake"), pick("make"), "primary")] : button(t("sAnyway"), pick("skip"), "primary"))));
+    dialog.setAttribute("aria-labelledby", "dialog-title");
+    dialog.addEventListener("close", () => resolve(answer), { once: true });
+    dialog.showModal();
+  });
+}
+async function allow(r, event) {
+  const target = event.currentTarget;
+  target.disabled = true;
+  problem = "";
+  try {
+    const snapshot = await chooseSnapshot(r);
+    if (snapshot !== null && r.category === "root") {
+      unlocking = r.id;
+      unlockingSnapshot = snapshot;
+      render(true);
+      document.getElementById("pw")?.focus();
+      return;
+    }
+    if (snapshot !== null) await decide(r, "allow", undefined, snapshot);
+  } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
+  target.disabled = false;
+  refresh();
 }
 async function attempt(event, work) {
   event.currentTarget.disabled = true;
@@ -237,18 +280,14 @@ function approval(r, here) {
       h("div", {}, h("h2", { id: "r" + r.id }, actionTitle(r.action)), !here && h("p", { class: "muted" }, place(r.action.verb, r.vmid))), time(r.created)),
     root && h("pre", { tabindex: "0", "aria-label": t("exact") }, r.action.command),
     r.reason && h("div", { class: "reason" }, h("p", { class: "muted small" }, t("reason")), h("p", {}, r.reason)),
+    r.context.no_snapshot && h("p", { class: "risk" }, icon("alert"), h("span", {}, t("askedBecause"), " ", t("s_" + r.context.no_snapshot.reason), " ", r.context.no_snapshot.reason === "error" && r.context.no_snapshot.detail)),
     r.category === "resources" && h("dl", { class: "values" }, changes(r).map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
     root || r.action.action === "stop" ? h("p", { class: "risk" }, icon("alert"), h("span", {}, t(root ? "n_root" : "n_pull"))) : h("p", { class: "muted" }, t("n_" + r.category + (r.category === "resources" && r.context.type === "qemu" ? "_vm" : ""))),
     unlocking === r.id
-      ? passwordForm({ label: t("allow"), kind: "primary", password: true, cancel: () => { unlocking = ""; render(true); }, run: async (pw) => { await decide(r, "allow", pw); unlocking = ""; await refresh(true); } })
+      ? passwordForm({ label: t("allow"), kind: "primary", password: true, cancel: () => { unlocking = ""; render(true); }, run: async (pw) => { await decide(r, "allow", pw, unlockingSnapshot); unlocking = ""; await refresh(true); } })
       : h("div", { class: "actions" },
         button(t("deny"), (e) => attempt(e, () => decide(r, "deny")), "", { "data-key": "deny" + r.id }),
-        button(t("allow"), (e) => {
-          if (!root) return attempt(e, () => decide(r, "allow"));
-          unlocking = r.id;
-          render(true);
-          document.getElementById("pw").focus();
-        }, "primary", { "data-key": "allow" + r.id })));
+        button(t("allow"), (e) => allow(r, e), "primary", { "data-key": "allow" + r.id })));
 }
 
 const STATES = { done: ["good", "check"], failed: ["bad", "x"], denied: ["", "x"], expired: ["", "history"], running: ["wait", "restart"], approved: ["wait", "restart"] };
@@ -257,7 +296,7 @@ function requestEntry(r, here) {
   const changed = Object.entries(res.changed || {}).map(([k, [a, b]]) => `${k} ${a || "?"} → ${b}`).join(", ");
   const out = [res.reason, res.error, res.exit_code ? res.task : "", res.stdout, res.stderr].filter((x) => typeof x === "string" && x.trim()).join("\n");
   const snap = r.context.snapshot;
-  const below = [snap && h("p", {}, snap.name ? t(snap.created ? "snapNew" : "snapOld", { name: snap.name, hours: snap.age_hours }) : `${t("snapNone")}: ${snap.note}`), changed && h("p", {}, changed), r.category === "resources" && h("p", {}, changes(r).map((x) => x.join(": ")).join(", ")), res.after_restart && h("p", {}, t("afterRestart")), r.auto && h("p", {}, t("auto")), r.action.command && fold(r.id + "c", t("cmd"), r.action.command), out && fold(r.id + "o", t("output"), out)].filter(Boolean);
+  const below = [snap && h("p", {}, snap.name ? t(snap.created ? "snapNew" : "snapOld", { name: snap.name, hours: snap.age_hours }) : t("snapNone")), changed && h("p", {}, changed), r.category === "resources" && h("p", {}, changes(r).map((x) => x.join(": ")).join(", ")), res.after_restart && h("p", {}, t("afterRestart")), r.auto && h("p", {}, t("auto")), r.action.command && fold(r.id + "c", t("cmd"), r.action.command), out && fold(r.id + "o", t("output"), out)].filter(Boolean);
   return h("li", { class: "entry" }, time(r.finished || r.created),
     h("div", { class: "what" }, actionTitle(r.action), !here && [" ", h("span", { class: "where" }, place(r.action.verb, r.vmid))]),
     h("span", { class: "state " + kind }, icon(symbol), t("st_" + r.state)), below.length > 0 && h("div", { class: "below" }, below));

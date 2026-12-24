@@ -372,26 +372,53 @@ def test_snapshots(b: Browser) -> None:
                      {"name": "broken", "snaptime": time.time() - 60, "snapstate": "delete"}]
     res = server.update_container(105)
     assert res["snapshot"] == {"name": "nightly", "created": False, "age_hours": 9.0}, "a snapshot by the user counts"
-    # The storage cannot do it: the change runs and says so
-    res = server.update_container(121)
-    assert res["snapshot"]["name"] is None and "storage" in res["snapshot"]["note"], res
-    # Proxmox reports an error or a lock: the change does not start
+    # Normally without a question. If no snapshot is possible, the admin is asked after all, nothing is blocked for good
+    snaps[105].clear()
+    count = len(ran)
+
+    def ask(vmid: int, reason: str) -> dict:
+        res = server.update_container(vmid)
+        assert res["state"] == "waiting_for_approval" and len(ran) == count, res
+        row = next(r for r in b.call("/api/state")[1]["pending"] if r["id"] == res["job_id"])
+        found = b.call(f"/api/requests/{res['job_id']}/snapshot")[1]
+        assert row["context"]["no_snapshot"]["reason"] == found["reason"] == reason and found["ask"] and found["state"] == "impossible", (row, found)
+        return res
+    res = ask(121, "storage")
+    assert b.post(f"/api/requests/{res['job_id']}", decision="allow", snapshot="maybe")[0] == 400
+    assert b.post(f"/api/requests/{res['job_id']}", decision="allow", snapshot="skip") == (200, None)
+    wait_for(lambda: len(ran) == count + 1, "runs without a snapshot because the admin says so")
+    count = len(ran)
+    FakeProxmox.guests[105]["config"]["lock"] = "backup"
+    b.post(f"/api/requests/{ask(105, 'locked')['job_id']}", decision="deny")
+    del FakeProxmox.guests[105]["config"]["lock"]
+    # The choice with an approval: possible -> popup, recent -> no popup
+    def choose(choice: str | None) -> dict:
+        res = server.update_app(105)
+        found = b.call(f"/api/requests/{res['job_id']}/snapshot")[1]
+        b.post(f"/api/requests/{res['job_id']}", decision="allow", **({"snapshot": choice} if choice else {}))
+        wait_for(lambda: server.job_status(105, res["job_id"])["state"] == "finished", "app update")
+        return found
+    assert choose("skip") == {"state": "possible", "ask": True} and not snaps[105]
+    assert choose("make")["ask"] and len(snaps[105]) == 1
+    assert choose(None) | {"name": "", "age_hours": 0} == {"state": "recent", "ask": False, "name": "", "age_hours": 0} and len(snaps[105]) == 1
+    # Chosen, but it fails: the change does not start, and can be asked for again
     snaps[105].clear()
     count = len(ran)
     FakeProxmox.fail_task = "disk full"
-    assert "disk full" in denied(server.update_container, 105)
+    res = server.update_app(105)
+    b.post(f"/api/requests/{res['job_id']}", decision="allow", snapshot="make")
+    wait_for(lambda: b.call("/api/state")[1]["recent"][0]["state"] == "failed", "failed snapshot")
+    assert "disk full" in denied(server.job_status, 105, res["job_id"]) and len(ran) == count
     FakeProxmox.fail_task = ""
-    FakeProxmox.guests[105]["config"]["lock"] = "backup"
-    assert "locked" in denied(server.update_container, 105) and len(ran) == count, "started without a way back"
-    del FakeProxmox.guests[105]["config"]["lock"]
     # Restarts need none, and the socket offers snapshots only for a change that is about to start
     server.restart_service(105, "nginx")
     assert not snaps[105]
     denied(server.ask_website, "snapshot", id=res["job_id"][::-1])
     assert b.post("/api/rule", vmid=105, category="snapshot", mode="off") == (403, "password_wrong")
     assert b.post("/api/rule", vmid=105, category="snapshot", mode="off", password=PASSWORD) == (200, None)
-    assert "turned snapshots off" in server.update_container(105)["snapshot"]["note"]
-    assert b.post("/api/rule", vmid=105, category="snapshot", mode="on") == (200, None)
+    assert "without a snapshot" in server.update_container(105)["snapshot"]["note"]
+    for mode in ("on", "ask"):
+        assert b.post("/api/rule", vmid=105, category="snapshot", mode=mode) == (200, None)
     assert b.post("/api/rule", vmid=105, category="snapshot", mode="never", password=PASSWORD) == (400, "invalid")
     assert len(ran) > before and all(w[0] == "POST" for w in writes)
     writes.clear()
@@ -427,6 +454,7 @@ def test_notify(b: Browser) -> None:
     topic = b.call("/api/state")[1]["notify"]["topic"]
     assert len(topic) > 30 and b.post("/api/notify", test=True) == (200, None)
     assert received[-1]["topic"] == topic and "wartet" in received[-1]["message"]
+    assert received[-1]["actions"] == [{"action": "view", "label": "Ansehen", "url": received[-1]["click"], "clear": True}]
     received.clear()
     b.post(f"/api/requests/{b.call('/api/state')[1]['pending'][0]['id']}", decision="deny")
     first, second = server.update_app(105), server.run_as_root(105, "secret-command", "secret-reason")
@@ -565,6 +593,8 @@ def test_down() -> None:
 
 def example_data() -> None:
     server.restart_service(105, "immich-web")
+    if "--no-snapshot" in sys.argv:
+        FakeProxmox.guests[105]["no_snapshots"] = True
     server.audit("exec", 110, True, {"cmd_preview": "df -h /", "rc": 0})
     server.update_app(105)
     server.set_guest_resources(300, os.environ.get("REASON2", "Home Assistant nutzt seit Tagen fast den ganzen Speicher."), memory_mib=4096)

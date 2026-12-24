@@ -238,7 +238,7 @@ Open `https://<GATEWAY_IP>:8444` on your computer or phone. The installer prints
 - **Requests:** what the AI wants to do, with the exact command. You allow or deny it. An allowed action starts by itself, the AI does not have to wait for it.
 - **Containers:** what the AI may do where, and which folders are locked.
 - **Connect AI:** one block to paste for your program.
-- **Notifications:** a message to your phone when something waits for you. It uses the free app [ntfy](https://ntfy.sh) and only says that something is waiting, never what or where. Set `MCP_NTFY_SERVER` in `/etc/proxmox-mcp/env` to use your own server.
+- **Notifications:** a message to your phone when something waits for you. It uses the free app [ntfy](https://ntfy.sh) and only says that something is waiting, never what or where. A button in the message opens the website. Set `MCP_NTFY_SERVER` in `/etc/proxmox-mcp/env` to use your own server.
 - **History:** everything the AI has done, and what you have answered.
 - **Emergency stop:** locks the AI out of all containers at once.
 
@@ -516,11 +516,17 @@ All changes follow the rules on the [website](#the-website). If one has to wait 
 
 ### Snapshots before changes
 
-Before updates, package repairs, `docker compose up` and root commands the website makes a snapshot of the container. This is on by default and works as soon as guest control is set up (the installer asks, or `pve-mcp guest-control`). You can turn it off for each container on the website.
+Before updates, package repairs, `docker compose up` and root commands the website recommends a snapshot of the container. You decide:
+
+- When you allow something, it asks: **run with snapshot** or **without**. If none is possible, it warns you, says why, and you can run it anyway.
+- Changes that run without asking get a snapshot whenever that is possible. If it is not, for example while a backup is running, they wait for your answer this one time.
+- For each container you can set it to **automatic**, **always ask** or **never**.
+
+This needs guest control (the installer asks, or `pve-mcp guest-control`). Without it, changes that run without asking have no snapshot.
 
 - **An existing snapshot counts.** If there is a complete one from the last 24 hours, for example your nightly one, no new one is made. A rollback then also undoes everything that changed since. Backups (`vzdump` or PBS) are not snapshots and do not count.
 - **Old ones are deleted.** After three days the website deletes the snapshots that it has made, and no others.
-- **If a snapshot fails, the change does not start,** for example while a backup is running. If the storage cannot make snapshots at all, the change runs and the result says so.
+- **If you have chosen a snapshot and it fails, the change does not start.** The AI can ask again, and you can then run it without one.
 
 The AI has no access to snapshots: neither its token nor its tools can make, delete or roll back one.
 

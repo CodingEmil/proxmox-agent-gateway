@@ -67,10 +67,12 @@ CATEGORIES = {
 }
 GUEST_CATEGORIES = ("start", "stop", "resources")
 STRICTNESS = {"auto": 0, "ask": 1, "never": 2, "off": 0, "on": 1}
-SNAPSHOT_MODES = ("on", "off")
+# Snapshot before larger changes. on: make one without a question, ask: the admin chooses with every approval, off: never.
+# A change that runs without a question gets one whenever that is possible, unless it is off.
+SNAPSHOT_MODES = ("on", "ask", "off")
 SNAPSHOT_SECONDS = 3 * 86400  # then a snapshot made by this website is deleted, it would grow with every change
 NTFY_SERVER = (os.environ.get("MCP_NTFY_SERVER") or "https://ntfy.sh").rstrip("/")
-NOTIFY_TEXT = {"de": "Deine KI wartet auf eine Freigabe.", "en": "Your AI is waiting for an approval."}
+NOTIFY_TEXT = {"de": ("Deine KI wartet auf eine Freigabe.", "Ansehen"), "en": ("Your AI is waiting for an approval.", "Take a look")}
 NOTIFY_PAUSE = 30
 ID_RE = re.compile(r"[a-f0-9]{16}")
 OPEN_STATES = ("pending", "approved", "running")
@@ -97,6 +99,11 @@ def category_of(action: dict) -> str:
 FIELDS = {"update": set(), "repair": set(), "app-update": set(), "restart": {"service"}, "cleanup": {"target", "dry_run"},
           "compose": {"project", "action", "service"}, "root-exec": {"command"},
           "guest-power": {"action"}, "guest-resources": {"memory", "cores"}}
+
+
+def wants_snapshot(action: dict) -> bool:
+    verb = action["verb"]
+    return verb in ("update", "repair", "app-update", "root-exec") or verb == "compose" and action.get("action") == "up"
 
 
 def has_hidden_text(text: str) -> bool:
@@ -212,27 +219,39 @@ class Store:
         entry = self.containers().get(vmid)
         ops = bool(entry and entry["access"] == "ops")
         rules = {c: self.mode(vmid, c) for c in CATEGORIES if (vmid in self.guests.known if c in GUEST_CATEGORIES else ops)}
-        return rules | ({"snapshot": self.snapshot_mode(vmid)} if ops and vmid in self.guests.known else {})
+        return rules | ({"snapshot": self.snapshot_mode(vmid)} if ops else {})
 
     def snapshot_mode(self, vmid: int) -> str:
         row = self.db.execute("SELECT mode FROM rules WHERE vmid=? AND category='snapshot'", (vmid,)).fetchone()
-        return row["mode"] if row else "on"
+        return row["mode"] if row else "ask"
 
     async def snapshot(self, request_id: str) -> dict:
         """Asked by the MCP server right before it starts an allowed change."""
         row = self.get(request_id)
         if not row or row["state"] != "running" or row["category"] in GUEST_CATEGORIES:
             raise ValueError("Snapshots belong to an allowed change that is about to start")
-        if not self.guests.configured:
-            return {"snapshot": {"name": None, "note": "Snapshots are not set up (pve-mcp guest-control)"}}
-        if self.snapshot_mode(row["vmid"]) == "off":
-            return {"snapshot": {"name": None, "note": "The admin has turned snapshots off for this container"}}
-        snap = await self.guests.ensure_snapshot(row["vmid"], row["action"]["verb"])
+        snap = await self.snapshot_for(row)
         if snap.get("created"):
             self.db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?)", (row["vmid"], snap["name"], time.time()))
         self.db.execute("UPDATE requests SET context=? WHERE id=?", (json.dumps({**row["context"], "snapshot": snap}), request_id))
         self.notify()
         return {"snapshot": snap}
+
+    async def snapshot_for(self, row: dict) -> dict:
+        """The admin decides: a snapshot is recommended, never forced."""
+        if not wants_snapshot(row["action"]):
+            return {"name": None, "note": "Not needed for this action"}
+        choice = row["context"].get("snapshot_choice")
+        if choice == "skip" or not choice and self.snapshot_mode(row["vmid"]) == "off":
+            return {"name": None, "note": "The admin has chosen to run this without a snapshot"}
+        found = await self.guests.snapshot_state(row["vmid"])
+        if found["state"] == "recent":
+            return {"name": found["name"], "created": False, "age_hours": found["age_hours"]}
+        if found["state"] == "possible":
+            return {"name": await self.guests.make_snapshot(row["vmid"], row["action"]["verb"]), "created": True, "age_hours": 0.0}
+        if found["reason"] in ("setup", "storage") and not choice:
+            return {"name": None, "note": "Snapshots are not set up" if found["reason"] == "setup" else "The storage cannot make snapshots"}
+        raise RuntimeError(f"The snapshot before the change was not possible: {found.get('detail') or found['reason']}")
 
     async def delete_old_snapshots(self) -> None:
         for row in self.db.execute("SELECT * FROM snapshots WHERE created<?", (time.time() - SNAPSHOT_SECONDS,)).fetchall():
@@ -253,8 +272,9 @@ class Store:
 
     async def push(self) -> None:
         """Message to the phone through ntfy. Says only that something waits, never what or where."""
-        data = {"topic": self.setting("topic"), "title": "Proxmox Gateway", "message": NOTIFY_TEXT[self.setting("lang") or "en"],
-                "click": f"https://{HOST_IP}:{PORT}/#/requests", "tags": ["shield"]}
+        (message, label), url = NOTIFY_TEXT[self.setting("lang") or "en"], f"https://{HOST_IP}:{PORT}/#/requests"
+        data = {"topic": self.setting("topic"), "title": "Proxmox Gateway", "message": message, "tags": ["shield"],
+                "click": url, "actions": [{"action": "view", "label": label, "url": url, "clear": True}]}
 
         def send() -> None:
             req = urllib.request.Request(NTFY_SERVER, json.dumps(data).encode(), {"Content-Type": "application/json"})
@@ -317,7 +337,8 @@ class Store:
         return [self.as_dict(r) for r in self.db.execute(
             f"SELECT * FROM requests WHERE state IN ({marks}) ORDER BY created DESC LIMIT ?", (*states, limit))]
 
-    def request(self, request_id: str, vmid: int, action: dict, reason: str, context: dict | None = None) -> dict:
+    def request(self, request_id: str, vmid: int, action: dict, reason: str, context: dict | None = None,
+                ask: bool = False) -> dict:
         if not ID_RE.fullmatch(request_id) or type(vmid) is not int:
             raise ValueError("Invalid request")
         action = validate_action(action)
@@ -326,6 +347,8 @@ class Store:
         mode = self.mode(vmid, category)
         if mode == "never":
             return {"id": request_id, "state": "denied", "detail": "The admin does not allow this action in this container"}
+        if ask:  # normally without a question, but this time something speaks against it
+            mode = "ask"
         self.expire()
         if mode == "ask":
             same = self.db.execute("SELECT id, state FROM requests WHERE vmid=? AND action=? AND state='pending'", (vmid, text)).fetchone()
@@ -354,13 +377,16 @@ class Store:
         expires = int(time.time()) + APPROVED_SECONDS
         return {"expires": expires, "mac": sign(container_key(self.master, vmid), request_id, action, expires)}
 
-    def decide(self, request_id: str, allow: bool) -> bool:
+    def decide(self, request_id: str, allow: bool, snapshot: str | None = None) -> bool:
         self.expire()
         row = self.db.execute("SELECT * FROM requests WHERE id=? AND state='pending'", (request_id,)).fetchone()
         if not row or allow and self.mode(row["vmid"], row["category"]) == "never":
             return False
         now = time.time()
         here = row["category"] in GUEST_CATEGORIES
+        if allow and snapshot:
+            self.db.execute("UPDATE requests SET context=? WHERE id=?",
+                            (json.dumps({**json.loads(row["context"] or "{}"), "snapshot_choice": snapshot}), request_id))
         self.db.execute("UPDATE requests SET state=?, decided=?, finished=? WHERE id=?",
                         (("running" if here else "approved") if allow else "denied", now, None if allow else now, request_id))
         self.event("allowed" if allow else "denied", row["vmid"], True, {"action": json.loads(row["action"])})
@@ -433,7 +459,13 @@ async def socket_reply(store: Store, req: dict) -> dict:
         action, context = validate_action(req.get("action")), None
         if category_of(action) in GUEST_CATEGORIES:
             context = await store.guests.prepare(req.get("vmid"), action)
-        return store.request(req.get("id", ""), req.get("vmid"), action, req.get("reason", ""), context)
+        # Without a question there is nobody who could choose. So ask after all if the usual snapshot does not work.
+        vmid, ask = req.get("vmid"), False
+        if type(vmid) is int and wants_snapshot(action) and store.mode(vmid, category_of(action)) == "auto" and store.snapshot_mode(vmid) != "off":
+            found = await store.guests.snapshot_state(vmid)
+            ask = found["state"] == "impossible" and found["reason"] != "setup"
+            context = {"no_snapshot": found} if ask else None
+        return store.request(req.get("id", ""), vmid, action, req.get("reason", ""), context, ask)
     if op == "event":
         store.event(str(req.get("verb")), req.get("vmid") if type(req.get("vmid")) is int else None, bool(req.get("ok")),
                     req.get("detail") if isinstance(req.get("detail"), dict) else {})
@@ -625,7 +657,21 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
             return error("frozen", 409)
         if allow and row["category"] == "root" and (fail := await confirm(request, data)):
             return fail
-        return JSONResponse({"ok": True}) if store.decide(row["id"], allow) else error("gone", 409)
+        choice = data.get("snapshot")
+        if choice not in (None, "make", "skip"):
+            return error("invalid", 400)
+        return JSONResponse({"ok": True}) if store.decide(row["id"], allow, choice) else error("gone", 409)
+
+    async def way_back(request: Request) -> Response:
+        """Before the admin allows something: is there a snapshot, or can there be one?"""
+        row = store.get(request.path_params["id"])
+        if not row or row["state"] != "pending":
+            return error("gone", 409)
+        mode = store.snapshot_mode(row["vmid"])
+        if not wants_snapshot(row["action"]) or mode == "off":
+            return JSONResponse({"ask": False})
+        found = await store.guests.snapshot_state(row["vmid"])
+        return JSONResponse({**found, "ask": found["state"] == "impossible" or found["state"] == "possible" and mode == "ask"})
 
     async def rule(request: Request) -> Response:
         data = await body(request)
@@ -673,7 +719,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
     app = Starlette(routes=[
         *(Route(path, static) for path in FILES),
         Route("/api/login", login, methods=["POST"]), Route("/api/logout", logout, methods=["POST"]),
-        Route("/api/state", state), Route("/api/connect", connect_guide), Route("/api/requests/{id}", decide, methods=["POST"]),
+        Route("/api/state", state), Route("/api/connect", connect_guide), Route("/api/requests/{id}", decide, methods=["POST"]), Route("/api/requests/{id}/snapshot", way_back),
         Route("/api/rule", rule, methods=["POST"]), Route("/api/freeze", freeze, methods=["POST"]),
         Route("/api/notify", notify, methods=["POST"]),
     ], exception_handlers={ValueError: invalid})

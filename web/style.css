@@ -173,9 +173,10 @@ details > pre { margin-top: .375rem; }
 .bone { height: 6rem; border-radius: var(--radius-group); background: var(--accent); }
 .bone + .bone { height: 3rem; }
 
-dialog { width: min(26rem, calc(100% - 2rem)); padding: 1.25rem; border: 1px solid var(--border); border-radius: var(--radius-group); background: var(--card); color: inherit; box-shadow: var(--shadow-dialog); }
+dialog { width: min(30rem, calc(100% - 2rem)); padding: 1.25rem; border: 1px solid var(--border); border-radius: var(--radius-group); background: var(--card); color: inherit; box-shadow: var(--shadow-dialog); }
 dialog::backdrop { background: var(--scrim); }
-dialog form { display: grid; gap: 1rem; }
+dialog form, .popup { display: grid; gap: 1.25rem; }
+.popup-text { display: grid; gap: .5rem; }
 dialog h2 { font-size: var(--text-xl); line-height: 1.375; }
 .login { min-height: 100dvh; display: grid; place-content: center; grid-template-columns: minmax(0, 21rem); gap: 1.5rem; padding: 1.5rem; }
 .login img { width: 2.25rem; height: 2.25rem; margin-bottom: .75rem; }
@@ -203,6 +204,7 @@ dialog h2 { font-size: var(--text-xl); line-height: 1.375; }
   .segments { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
   .segments span { height: 2.5rem; line-height: 2.5rem; padding: 0 .25rem; text-align: center; }
   .approval .actions .button { flex: 1; }
+  .popup .actions { flex-direction: column-reverse; }
   .entry { grid-template-columns: minmax(0, 1fr) auto; }
   .entry time { grid-column: 1 / -1; }
   .entry .below { grid-column: 1 / -1; }
