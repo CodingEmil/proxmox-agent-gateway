@@ -210,7 +210,7 @@ cleanup() {
 
 # Wrapped in main() so that an incomplete download never runs half a script
 main() {
-  local host_ip cert sni storage tmpl_storage template bridge vlan ip gw="" net clients secret i client="${SSH_CLIENT:-}" web
+  local host_ip cert sni storage tmpl_storage template bridge vlan ip gw="" net secret i web
 
   printf '\n%s╭%s╮%s\n   %sProxmox MCP%s  •  %s\n%s╰%s╯%s\n\n' \
     "$BL" "$RULE" "$CL" "$BD" "$CL" "$(L "Gateway einrichten" "Set up the gateway")" "$BL" "$RULE" "$CL"
@@ -257,18 +257,10 @@ main() {
     ask "$(L "Router (Standard-Gateway)" "Router (default gateway)")" "$gw" "$IPV4"
     gw="$REPLY"
   fi
-  printf '\n%s\n' "$(L '   Auf welchem PC läuft dein KI-Client (Claude Code, Cursor ...)? Nur dessen IP kommt dann ans Gateway.
-   Mehrere IPs mit Komma trennen. "alle" erlaubt jede IP, dann schützt nur noch das Passwort.' \
-'   Which computer runs your AI client (Claude Code, Cursor ...)? Only its IP can then reach the gateway.
-   Separate several IPs with a comma. "all" lets every IP in, then only the password protects the gateway.')"
-  ask "$(L "IP-Adresse des PCs oder alle" "IP address of the computer, or all")" "${client%% *}" "alle|all|$IPV4(, ?$IPV4)*"
-  clients="127.0.0.1,${REPLY// /}"
-  [[ "$REPLY" != al* ]] || clients="*"
-
   # shellcheck disable=SC2059  # both formats take the same values
-  printf "$(L '\n   Container %s auf %s, Netz %s%s, IP %s\n   Zugriff von %s\n   Proxmox: lesender API-Token für %s\n\n' \
-    '\n   Container %s on %s, network %s%s, IP %s\n   Access from %s\n   Proxmox: read-only API token for %s\n\n')\n" \
-    "$CTID" "$storage" "$bridge" "${vlan:+ (VLAN $vlan)}" "$ip" "$REPLY" "$API_USER"
+  printf "$(L '\n   Container %s auf %s, Netz %s%s, IP %s\n   Zugriff nur aus deinem Heimnetz\n   Proxmox: lesender API-Token für %s\n\n' \
+    '\n   Container %s on %s, network %s%s, IP %s\n   Access only from your home network\n   Proxmox: read-only API token for %s\n\n')\n" \
+    "$CTID" "$storage" "$bridge" "${vlan:+ (VLAN $vlan)}" "$ip" "$API_USER"
   yes "$(L "Jetzt einrichten?" "Set it up now?")" || die "$(L "Abgebrochen. Es wurde nichts verändert." "Cancelled. Nothing was changed.")"
   trap cleanup EXIT
 
@@ -323,7 +315,7 @@ PVE_TOKEN_ID=$API_USER!$TOKEN
 MCP_HOST_IP=$ip
 MCP_PORT=$PORT
 MCP_ALLOWED_HOSTS=$ip:$PORT,127.0.0.1:$PORT,localhost:$PORT
-MCP_ALLOWED_CLIENTS=$clients
+MCP_ALLOWED_CLIENTS=lan
 MCP_WEB_PORT=8444
 MCP_WEB_CLIENTS=lan
 MCP_LANG=$UI

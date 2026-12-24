@@ -131,12 +131,23 @@ class Container:
         assert p.returncode == 0, (req, p.stdout, p.stderr)
         return json.loads(p.stdout)
 
-    def approved(self, job: dict, job_id: str, expires_in: int = 300) -> dict:
-        """Start a job with the signature that the website would make."""
+    def change(self, **action) -> dict:
+        """One signed change. Long ones run as a job, wait for the result."""
+        job_id = os.urandom(8).hex()
+        if action["verb"] in ("restart", "cleanup"):
+            return self.broker(**action, request_id=job_id, approval=self.sign(action, job_id))
+        res = self.approved(action, job_id)
+        return res if "error" in res else self.broker(verb="job", job_id=job_id, wait=45)["result"]
+
+    def sign(self, job: dict, job_id: str, expires_in: int = 300) -> dict:
+        """The signature that the website would make."""
         expires = int(time.time()) + expires_in
         text = json.dumps({"id": job_id, "job": job, "expires": expires}, sort_keys=True, separators=(",", ":"))
-        mac = hmac.new(APPROVAL_KEY.encode(), text.encode(), hashlib.sha256).hexdigest()
-        return self.broker(verb="start", job=job, request_id=job_id, approval={"expires": expires, "mac": mac})
+        return {"expires": expires, "mac": hmac.new(APPROVAL_KEY.encode(), text.encode(), hashlib.sha256).hexdigest()}
+
+    def approved(self, job: dict, job_id: str, expires_in: int = 300) -> dict:
+        """Start a signed job."""
+        return self.broker(verb="start", job=job, request_id=job_id, approval=self.sign(job, job_id, expires_in))
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -203,16 +214,22 @@ def check_ops(c: Container) -> None:
 
 
 def check_restart(c: Container) -> None:
+    action, rid = {"verb": "restart", "service": "cron"}, "77" * 8
+    assert c.broker(**action, request_id=rid)["error"] == "policy_denied", "restart without signature"
+    assert c.broker(**{**action, "service": "ssh"}, request_id=rid, approval=c.sign(action, rid))["error"] == "policy_denied"
     unit = "[Service]\nExecStart=/bin/bash -c '{}'\nRestart=always\nRestartSec=1\n"
     (c.fs / "etc/systemd/system/crash.service").write_text(unit.format("echo DB_PASSWORD=hunter2 boom; exit 3"))
     (c.fs / "etc/systemd/system/good.service").write_text(unit.format("sleep 1000"))
     c.root("systemctl daemon-reload && systemctl start good")
-    good, crash = c.broker(verb="restart", service="good"), c.broker(verb="restart", service="crash")
+    good, crash = c.change(verb="restart", service="good"), c.change(verb="restart", service="crash")
+    again = {"verb": "restart", "service": "good"}
+    first, second = (c.broker(**again, request_id=rid, approval=c.sign(again, rid)) for _ in range(2))
+    assert first["healthy"] and "error" in second, "an approval works once"
     assert good["healthy"] is True and "logs" not in good, good
     assert crash["healthy"] is False and "boom" in crash["logs"] and "hunter2" not in crash["logs"], crash
     for unit in ("ssh", "sshd", "systemd-poweroff", "systemd-reboot", "systemd-journald", "dbus", "user@0", "poweroff.target",
                  "systemd-halt", "systemd-kexec", "systemd-soft-reboot", "console-getty", "rescue", "emergency"):
-        res = c.broker(verb="restart", service=unit)
+        res = c.change(verb="restart", service=unit)
         assert "error" in res, (unit, res)
     assert c.root("systemctl is-system-running", check=False).stdout.strip() in ("running", "degraded")
 
@@ -238,11 +255,11 @@ def check_cleanup(c: Container) -> None:
     assert c.broker(verb="cleanup", target="apt")["dry_run"] is True
     assert c.broker(verb="cleanup", target="apt", dry_run="false")["dry_run"] is True
     assert (c.fs / "var/cache/apt/archives/x_1_all.deb").exists(), "preview deleted something"
-    res = c.broker(verb="cleanup", target="apt", dry_run=False)
+    res = c.change(verb="cleanup", target="apt", dry_run=False)
     assert res["exit_code"] == 0 and not (c.fs / "var/cache/apt/archives/x_1_all.deb").exists(), res
-    assert c.broker(verb="cleanup", target="journal", dry_run=False)["exit_code"] == 0
+    assert c.change(verb="cleanup", target="journal", dry_run=False)["exit_code"] == 0
     assert "MARKER-JOURNAL" in c.root("journalctl -t app --no-pager").stdout, "recent log lines deleted"
-    assert "error" in c.broker(verb="cleanup", target="/srv", dry_run=False)
+    assert "error" in c.change(verb="cleanup", target="/srv", dry_run=False)
 
 
 def check_repair(c: Container) -> None:
@@ -250,7 +267,7 @@ def check_repair(c: Container) -> None:
     c.root("mkdir -p /tmp/p/DEBIAN && printf 'Package: mcp-demo\\nVersion: 1\\nArchitecture: all\\nMaintainer: t <t@example.com>\\n"
            "Description: demo\\n' > /tmp/p/DEBIAN/control && dpkg-deb -b /tmp/p /tmp/p.deb && dpkg --unpack /tmp/p.deb")
     assert c.root("dpkg --audit").stdout, "test setup: nothing to repair"
-    res = c.broker(verb="repair")
+    res = c.change(verb="repair")
     assert res["exit_code"] == 0 and not c.root("dpkg --audit").stdout, res
     assert "install ok installed" in c.root("dpkg -s mcp-demo").stdout
 
@@ -285,24 +302,25 @@ def check_jobs(c: Container) -> None:
            "Description: demo\\n' > /tmp/s/DEBIAN/control && printf '#!/bin/sh\\nsleep 6\\n' > /tmp/s/DEBIAN/postinst && "
            "chmod 755 /tmp/s/DEBIAN/postinst && dpkg-deb -b /tmp/s /tmp/s.deb && dpkg --unpack /tmp/s.deb")
     job = "ab" * 8
-    res = c.broker(verb="start", job={"verb": "repair"}, request_id=job)
+    res = c.approved({"verb": "repair"}, job)
     assert res == {"job_id": job, "state": "running", "request_id": job}, res
     assert c.broker(verb="job", job_id=job)["state"] == "running"
-    assert "job_status" in c.broker(verb="restart", service="good")["detail"], "restart in the middle of an update"
-    assert "error" in c.broker(verb="start", job={"verb": "update"}, request_id="cd" * 8)
+    assert "job_status" in c.change(verb="restart", service="good")["detail"], "restart in the middle of an update"
+    assert "error" in c.approved({"verb": "update"}, "cd" * 8)
+    assert "approval" in c.broker(verb="start", job={"verb": "update"}, request_id="ce" * 8)["detail"], "system update without signature"
     assert c.root(f"systemctl restart ct-ops-job-{job}", check=False).returncode != 0, "needrestart could kill the job"
     res = c.broker(verb="job", wait=40)
     assert res["state"] == "finished" and res["job_id"] == job and res["result"]["exit_code"] == 0, res
     assert "install ok installed" in c.root("dpkg -s mcp-slow").stdout
-    assert "error" in c.broker(verb="start", job={"verb": "restart", "service": "good"}, request_id="ef" * 8)
+    assert "error" in c.approved({"verb": "restart", "service": "good"}, "ef" * 8)
     assert "error" in c.broker(verb="job", job_id="../../etc")
     assert c.root("stat -c %a /var/lib/ct-ops-broker/jobs").stdout == "700\n"
     # Killed job, as after stopping the container
     c.root("dpkg --unpack /tmp/s.deb")
-    c.broker(verb="start", job={"verb": "repair"}, request_id="12" * 8)
+    c.approved({"verb": "repair"}, "12" * 8)
     c.root(f"systemctl kill -s KILL ct-ops-job-{'12' * 8}")
     assert c.broker(verb="job", wait=20)["state"] == "interrupted"
-    assert c.broker(verb="repair")["exit_code"] == 0
+    assert c.change(verb="repair")["exit_code"] == 0
 
 
 FAKE_DOCKER = """#!/bin/sh
@@ -439,7 +457,7 @@ def check_fixed_actions_only(c: Container) -> None:
     c.enroll("--ops", "--no-shell", "--allow-journal", "--protect", "/srv/private", "--protect", "/srv/shared")
     assert c.ai("true").returncode == 255, "shell still open"
     assert c.broker(verb="check").get("ok") is True, c.broker(verb="check")
-    assert c.broker(verb="restart", service="good")["healthy"] is True
+    assert c.change(verb="restart", service="good")["healthy"] is True
     assert "error" in c.broker(verb="disk-usage", path="/srv/shared")
     assert c.root("nft list table inet ai_ops_guard", check=False).returncode != 0
     assert c.root("bash /opt/enroll/enroll-ct.sh --mcp-ip 1.2.3.4 --pubkey x --no-shell", check=False).returncode != 0
@@ -458,9 +476,9 @@ def check_deny_logs_again(c: Container) -> None:
     assert c.ai("id -Gn").stdout.split() == ["ai-ops"]
     assert "MARKER" not in c.ai("journalctl --no-pager 2>&1").stdout
     assert c.ai("cat /var/log/immich/web.log").returncode != 0, "log file of an app is readable"
-    crash = c.broker(verb="restart", service="crash")
+    crash = c.change(verb="restart", service="crash")
     assert crash["healthy"] is False and "logs" not in crash, crash
-    assert "error" in c.broker(verb="cleanup", target="journal", dry_run=False)
+    assert "error" in c.change(verb="cleanup", target="journal", dry_run=False)
     assert c.broker(verb="check").get("ok") is True
     c.root("usermod -aG systemd-journal ai-ops")
     assert c.broker(verb="check").get("ok") is False, "check misses a forbidden group"

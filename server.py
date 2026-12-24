@@ -56,7 +56,10 @@ MCP_ALLOWED_HOSTS = [
     ).split(",") if h.strip()
 ]
 _raw_clients = os.environ.get("MCP_ALLOWED_CLIENTS", "127.0.0.1").strip()
-MCP_ALLOWED_CLIENTS = None if _raw_clients == "*" else {c.strip() for c in _raw_clients.split(",") if c.strip()}
+# Same words as in proxmox-mcp-filter, which already drops everyone else in the firewall
+LAN = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+MCP_ALLOWED_CLIENTS = None if _raw_clients == "*" else [ipaddress.ip_network(c) for c in (
+    "127.0.0.0/8", *(LAN if _raw_clients == "lan" else (c.strip() for c in _raw_clients.split(",") if c.strip())))]
 
 MAX_CAPTURE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 32_768
@@ -2061,7 +2064,7 @@ def execute(vmid: int, action: dict[str, Any], request_id: str, approval: dict[s
             done = res.get("state") == "finished" and res.get("exit_code") == 0
         else:
             with ct_lock(vmid):
-                res = call_ct_broker(vmid, entry["host"], action, timeout=DIRECT_TIMEOUTS[action["verb"]], request_id=request_id)
+                res = call_ct_broker(vmid, entry["host"], {**action, "approval": approval}, timeout=DIRECT_TIMEOUTS[action["verb"]], request_id=request_id)
             done = bool(res.get("healthy", res.get("exit_code") == 0))
             audit(name, vmid, done, {k: res.get(k) for k in ("service", "project", "target") if res.get(k)} | {"rc": res.get("exit_code")},
                   request_id=request_id)
@@ -2415,7 +2418,7 @@ app = mcp.streamable_http_app()
 async def secured(scope, receive, send):
     if scope["type"] == "http":
         client_ip = scope["client"][0]
-        if MCP_ALLOWED_CLIENTS is not None and client_ip not in MCP_ALLOWED_CLIENTS:
+        if MCP_ALLOWED_CLIENTS is not None and not any(ipaddress.ip_address(client_ip) in net for net in MCP_ALLOWED_CLIENTS):
             return await Response(status_code=403)(scope, receive, send)
         headers = dict(scope["headers"])
         if not secrets.compare_digest(headers.get(b"authorization", b""), auth):

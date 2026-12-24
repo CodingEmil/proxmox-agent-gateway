@@ -93,6 +93,15 @@ def run_offline_tests():
     tmpdir = Path(tempfile.mkdtemp(prefix="ct-broker-test-"))
     br.AUDIT_LOG = tmpdir / "audit.jsonl"
     br.LOCK_FILE = tmpdir / "broker.lock"
+    for unsigned in ({"verb": "restart", "service": "x"}, {"verb": "update"}, {"verb": "cleanup", "target": "apt", "dry_run": False},
+                     {"verb": "compose", "project": "app", "action": "up"}, {"verb": "compose", "project": "app", "action": "restart"}):
+        for rid in ({}, {"request_id": "ab" * 8}, {"request_id": "ab" * 8, "approval": {"expires": 1, "mac": "x"}}):
+            try:
+                br.handle_request({**unsigned, **rid}, {"ops_enabled": True})
+                raise AssertionError(f"change without signature: {unsigned}")
+            except PermissionError:
+                pass
+    br._approved_job = True  # the tests below look at what comes after the signature
     br.APPROVAL_KEY = tmpdir / "approval_key"
     br.APPROVAL_KEY.write_text("5e" * 32)
 
@@ -357,7 +366,8 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
     assert rejected({"verb": "start", "job": {"verb": "update"}}, ops_cfg, ValueError), "job without id"
     off = {**ops_cfg, "ops_enabled": False}
     assert rejected(start, off, PermissionError) and rejected({"verb": "job"}, off, PermissionError)
-    with mock.patch.object(br, "run_cmd", return_value=(0, "active\n", "")) as run:
+    assert rejected(start, ops_cfg, PermissionError), "job without signature"
+    with mock.patch.object(br, "run_cmd", return_value=(0, "active\n", "")) as run, mock.patch.object(br, "check_approval"):
         with br.ops_lock():
             assert rejected(start, ops_cfg, RuntimeError) and not run.called
         assert br.handle_request(start, ops_cfg)["job_id"] == rid
@@ -369,7 +379,6 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
         with mock.patch.object(br, "load_config", return_value=ops_cfg), \
              mock.patch.object(br, "handle_packages", return_value={"exit_code": 0}):
             assert br.run_job(rid) == 0
-        br._approved_job = False  # a job is a process of its own
         done = br.handle_request({"verb": "job"}, ops_cfg)
         assert done["state"] == "finished" and done["result"]["exit_code"] == 0, done
         for bad in ({"job_id": "../x"}, {"job_id": "ffffffff"}, {"wait": 46}, {"wait": True}):
@@ -381,7 +390,8 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
     # 12f. App updates: only with permission, only the updater of the community scripts, versions before and after
     updater = Path(tempfile.mkdtemp(prefix="ct-broker-app-")) / "update"
     app_cfg = {**ops_cfg, "app_update": True}
-    assert rejected({"verb": "app-update"}, app_cfg, PermissionError), "runs only as an approved job"
+    with mock.patch.object(br, "_approved_job", False):
+        assert rejected({"verb": "app-update"}, app_cfg, PermissionError), "runs only as an approved job"
     with mock.patch.object(br, "APP_UPDATER", updater), mock.patch.object(br, "_approved_job", True):
         assert rejected({"verb": "app-update"}, app_cfg, ValueError), "no updater"
         uid = mock.patch.object(br.os, "lstat", return_value=mock.Mock(st_mode=0o100755, st_uid=0))

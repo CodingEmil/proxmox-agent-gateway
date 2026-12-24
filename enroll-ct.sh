@@ -399,7 +399,7 @@ EOF
     install -m 0600 -o root -g root "$SCRIPT_DIR/approval_key" /etc/ct-ops-broker/approval_key
     msg_ok "$(L "Schlüssel für Freigaben installiert" "Installed the key for approvals")"
   else
-    msg_warn "$(L "approval_key fehlt: App-Updates und Root-Befehle sind hier nicht möglich" "approval_key is missing: no app updates and root commands here")"
+    msg_warn "$(L "approval_key fehlt: Hier sind keine Änderungen möglich, nur Ansehen" "approval_key is missing: no changes are possible here, only looking")"
   fi
 
   # Secret-sweep compose dirs + write /etc/ct-ops-broker/config.json

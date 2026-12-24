@@ -27,10 +27,10 @@ rule() (
     echo "iifname != \"lo\" tcp dport $1 ${ALLOWED_IPS:+ip saddr != { $ALLOWED_IPS \} }counter drop"
 )
 
-WEB_CLIENTS="${MCP_WEB_CLIENTS:-lan}"
-[ "$WEB_CLIENTS" = "lan" ] && WEB_CLIENTS="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"
-RULE="$(rule "$PORT" "${MCP_ALLOWED_CLIENTS:-127.0.0.1}")"
-WEB_RULE="$(rule "$WEB_PORT" "$WEB_CLIENTS")"
+# "lan": private networks, and 100.64.0.0/10 for Tailscale
+lan() { if [ "$1" = "lan" ]; then echo "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"; else echo "$1"; fi; }
+RULE="$(rule "$PORT" "$(lan "${MCP_ALLOWED_CLIENTS:-127.0.0.1}")")"
+WEB_RULE="$(rule "$WEB_PORT" "$(lan "${MCP_WEB_CLIENTS:-lan}")")"
 
 nft -f - <<EOF
 table inet proxmox_mcp

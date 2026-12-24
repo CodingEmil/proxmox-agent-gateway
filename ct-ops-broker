@@ -94,8 +94,8 @@ APP_UPDATE_REFUSALS = {
 LOGIN_ENV = ["env", "-i", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash", "TERM=xterm", "LANG=C.UTF-8",
              "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "DEBIAN_FRONTEND=noninteractive"]
 COMPOSE_VERBS = ("ps", "logs", "pull", "up", "restart")
-# Only with a signature from the website or from `pve-mcp upgrade` on the gateway, which the MCP server cannot make
-SIGNED_VERBS = ("app-update", "root-exec", "upgrade")
+# Long changes, they run as a job. Every change needs a signature, see check_approval.
+JOB_VERBS = ("update", "repair", "app-update", "root-exec", "upgrade")
 JOB_UNIT_PREFIX = "ct-ops-job-"
 DENIED_SERVICES = {
     "ssh.service", "sshd.service",
@@ -599,15 +599,22 @@ def handle_upgrade(cfg: dict, files: dict, args: list) -> dict:
         return run_change(cfg, "upgrade", [*LOGIN_ENV, "bash", str(Path(tmp, "enroll-ct.sh")), "--skip-missing", *args], JOB_TIMEOUT_SECONDS)
 
 
+def changes_something(req: dict) -> bool:
+    verb = req.get("verb")
+    return (verb in JOB_VERBS or verb == "restart" or verb == "compose" and req.get("action") in ("pull", "up", "restart")
+            or verb == "cleanup" and req.get("dry_run") is False)
+
+
 def check_approval(job: dict, request_id: str, approval) -> None:
-    """The website of the gateway has signed exactly this action for this container. Same text as sign() in web.py."""
+    """The website of the gateway (or `pve-mcp upgrade`) has signed exactly this action for this container. The MCP
+    server cannot do that. Same text as sign() in web.py."""
     try:
         key = APPROVAL_KEY.read_text(encoding="ascii").strip()
     except OSError:
         raise PermissionError("No approval key in this container, the admin has to run pve-mcp add") from None
     expires, mac = (approval.get("expires"), approval.get("mac")) if isinstance(approval, dict) else (None, None)
     if type(expires) is not int or not isinstance(mac, str) or not mac.isascii() or len(key) != 64:
-        raise PermissionError("This action needs an approval on the website of the gateway")
+        raise PermissionError("This change needs an approval by the website of the gateway")
     text = json.dumps({"id": request_id, "job": job, "expires": expires}, sort_keys=True, separators=(",", ":"))
     if not hmac.compare_digest(hmac.new(key.encode(), text.encode(), hashlib.sha256).hexdigest(), mac):
         raise PermissionError("The approval does not belong to this action")
@@ -938,29 +945,35 @@ def job_files() -> list[Path]:
     return sorted(JOB_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
+def claim_job(request_id: str, action: dict) -> dict:
+    """Record of a change. An approval works once: its id must not exist yet."""
+    JOB_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if (JOB_DIR / f"{request_id}.json").exists():
+        raise ValueError("This job already exists")
+    for old in job_files()[KEEP_JOBS - 1:]:
+        if time.time() - old.stat().st_mtime > KEEP_JOB_SECONDS:
+            old.unlink(missing_ok=True)
+    job = {"id": request_id, "request": action, "started": int(time.time())}
+    write_job(job)
+    return job
+
+
 def handle_start(cfg: dict, job: dict, request_id: str | None, approval=None) -> dict:
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
     if not isinstance(job, dict) or not (
-            job.get("verb") in ("update", "repair", "app-update", "root-exec", "upgrade")
+            job.get("verb") in JOB_VERBS
             or job.get("verb") == "compose" and job.get("action") in ("pull", "up")):
         raise ValueError("Only update, repair, app-update, root-exec and compose pull or up can run as a job")
     if request_id is None:
         raise ValueError("A job needs a request_id")
-    if job["verb"] in SIGNED_VERBS:
-        check_approval(job, request_id, approval)
+    check_approval(job, request_id, approval)
     if job["verb"] == "app-update":
         handle_app_update(cfg, True)  # refuse now, not after the start
     if job["verb"] == "compose":
         _resolve_compose(cfg, job.get("project", ""))
     with ops_lock():  # refuse now instead of starting a job that only reports "busy"
-        JOB_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if (JOB_DIR / f"{request_id}.json").exists():
-            raise ValueError("This job already exists")
-        for old in job_files()[KEEP_JOBS - 1:]:
-            if time.time() - old.stat().st_mtime > KEEP_JOB_SECONDS:
-                old.unlink(missing_ok=True)
-        write_job({"id": request_id, "request": job, "started": int(time.time())})
+        claim_job(request_id, job)
     # RefuseManualStop: needrestart, called by apt, must not restart the job that is running apt
     rc, _, err = run_cmd(["systemd-run", "--quiet", "--collect", "--no-ask-password", f"--unit={job_unit(request_id)}",
                           "--property=RefuseManualStop=yes", "--", str(BROKER_PATH), "--job", request_id], timeout=20)
@@ -1031,8 +1044,12 @@ def handle_request(req: dict, cfg: dict) -> dict:
     rid = validate_request_id(req.get("request_id"))
     _current_request_id = rid
     verb = req.get("verb")
-    if verb in SIGNED_VERBS and not _approved_job:
-        raise PermissionError("This action needs an approval and runs only as a job")
+    if changes_something(req) and not _approved_job:
+        if rid is None or verb in JOB_VERBS:
+            raise PermissionError("This change needs an approval and runs only as a job")
+        action = {k: v for k, v in req.items() if k not in ("request_id", "approval")}
+        check_approval(action, rid, req.get("approval"))
+        claim_job(rid, action)
     if verb == "restart":
         res = handle_restart(cfg, req.get("service", ""))
     elif verb == "update":

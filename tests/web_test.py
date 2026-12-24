@@ -20,7 +20,6 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 PASSWORD = "test-password"
@@ -50,6 +49,7 @@ import guests  # noqa: E402  (needs the path above)
 
 cli, broker = load("pve_mcp", ROOT / "pve-mcp"), load("broker", ROOT / "ct-ops-broker")
 PORT = free_port()
+cli.CONFIG_DIR = CREDS  # container keys
 subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-noenc", "-days", "2",
                 "-subj", "/CN=test", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", CREDS / "key", "-out", CONFIG / "server.crt"],
                check=True, capture_output=True)
@@ -139,17 +139,19 @@ ran: list[tuple[int, dict]] = []
 jobs: dict[str, dict] = {}
 
 
+def check(vmid: int, action: dict, request_id: str, approval) -> None:
+    broker.APPROVAL_KEY = TMP / f"key-{vmid}"
+    broker.APPROVAL_KEY.write_text(cli.container_key(vmid))
+    broker.check_approval(action, request_id, approval)
+
+
 def fake_container(vmid: int, _host: str, payload: dict, timeout: int = 0, request_id: str | None = None) -> dict:
     """The container side: checks the approval with the real code of the broker, then pretends to do the work."""
     del timeout
     verb = payload["verb"]
     if verb == "start":
         job = payload["job"]
-        if job["verb"] in broker.SIGNED_VERBS:
-            broker.APPROVAL_KEY = TMP / f"key-{vmid}"
-            cli.CONFIG_DIR = CREDS
-            broker.APPROVAL_KEY.write_text(cli.container_key(vmid))
-            broker.check_approval(job, request_id, payload.get("approval"))
+        check(vmid, job, request_id, payload.get("approval"))
         ran.append((vmid, job))
         jobs[request_id] = {"verb": job["verb"], "polls": 0}
         return {"job_id": request_id, "state": "running", "request_id": request_id}
@@ -159,7 +161,10 @@ def fake_container(vmid: int, _host: str, payload: dict, timeout: int = 0, reque
         done = job["polls"] > 1
         return {"job_id": payload["job_id"], "verb": job["verb"], "request_id": request_id, "state": "finished" if done else "running",
                 **({"result": {"exit_code": 0, "stdout": "all good", "changed": {"immich": ["2.1.0", "2.2.0"]}}} if done else {})}
-    ran.append((vmid, payload))
+    action = {k: v for k, v in payload.items() if k != "approval"}
+    if broker.changes_something(action):
+        check(vmid, action, request_id, payload.get("approval"))
+    ran.append((vmid, action))
     return {"exit_code": 0, "healthy": True, "service": payload.get("service"), "request_id": request_id}
 
 
@@ -288,12 +293,12 @@ def test_signature() -> None:
                  (job, rid, {"expires": now + 9999, "mac": webmod.sign(key, rid, job, now + 9999)}),
                  (job, rid, {"expires": now + 600, "mac": webmod.sign(cli.container_key(121), rid, job, now + 600)})):
         denied(broker.check_approval, *args)
-    with mock.patch.object(cli, "CONFIG_DIR", CREDS):  # `pve-mcp upgrade` signs with the same key
-        req = cli.signed_job(105, {"verb": "upgrade", "files": {}, "args": ["--protect", "/ü"]})
+    # `pve-mcp upgrade` signs with the same key
+    req = cli.signed_job(105, {"verb": "upgrade", "files": {}, "args": ["--protect", "/ü"]})
     broker.check_approval(req["job"], req["request_id"], json.loads(json.dumps(req["approval"])))
     denied(server.ask_website, "request", id="1" * 16, vmid=105, action={"verb": "upgrade"})
     cfg = {"ops_enabled": True, "app_update": True}
-    for verb in broker.SIGNED_VERBS:
+    for verb in broker.JOB_VERBS:
         denied(broker.handle_request, {"verb": verb, "command": "id"}, cfg)
         denied(broker.handle_request, {"verb": "start", "request_id": rid, "job": {"verb": verb, "command": "id"}}, cfg)
 
