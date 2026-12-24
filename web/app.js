@@ -40,6 +40,8 @@ const TEXT = {
     c_start: "Einschalten", c_stop: "Ausschalten und neu starten", c_resources: "RAM und CPU", d_start: "Den ganzen Container oder die VM", d_stop: "Den ganzen Container oder die VM", d_resources: "Zuteilung in Proxmox ändern",
     memory: "RAM", cores: "CPU-Kerne", unlimited: "unbegrenzt", afterRestart: "Gilt nach dem nächsten Neustart", guestProblem: "Die Liste der Container und VMs ist nicht aktuell:", others: "Weitere Gäste", power: "Status", on: "Läuft", off: "Aus",
     onlyOutside: "Nicht verbunden: Die KI kommt nicht hinein. Sie sieht nur Status und Auslastung.", noControl: "Start, Stopp, RAM und CPU sind nicht eingerichtet. Im Gateway-Container:",
+    connect: "KI verbinden", connectLead: "Wähle dein Programm und das System, auf dem es läuft.", program: "Programm", system: "System", otherProgram: "Anderes",
+    copy: "Kopieren", copied: "Kopiert", noAi: "Noch keine KI verbunden", noAiText: "Verbinde zuerst dein KI-Programm, zum Beispiel Claude oder Cursor. Das dauert etwa eine Minute.",
   },
   en: {
     title: "Proxmox Gateway", requests: "Requests", containers: "Containers", menu: "Menu", close: "Close", language: "Deutsch", history: "History", logout: "Sign out",
@@ -79,11 +81,16 @@ const TEXT = {
     c_start: "Switch on", c_stop: "Switch off and restart", c_resources: "Memory and CPU", d_start: "The whole container or VM", d_stop: "The whole container or VM", d_resources: "Change what Proxmox assigns",
     memory: "Memory", cores: "CPU cores", unlimited: "unlimited", afterRestart: "Applies after the next restart", guestProblem: "The list of containers and VMs is not up to date:", others: "Other guests", power: "Status", on: "Running", off: "Off",
     onlyOutside: "Not connected: the AI cannot get in. It only sees status and load.", noControl: "Start, stop, memory and CPU are not set up. In the gateway container:",
+    connect: "Connect AI", connectLead: "Choose your program and the system it runs on.", program: "Program", system: "System", otherProgram: "Other",
+    copy: "Copy", copied: "Copied", noAi: "No AI connected yet", noAiText: "First connect your AI program, for example Claude or Cursor. It takes about a minute.",
   },
 };
 
 // lucide.dev, ISC license
 const ICONS = {
+  plug: [["path", {"d": "M12 22v-5"}], ["path", {"d": "M9 8V2"}], ["path", {"d": "M15 8V2"}], ["path", {"d": "M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"}]],
+  copy: [["rect", {"width": "14", "height": "14", "x": "8", "y": "8", "rx": "2", "ry": "2"}], ["path", {"d": "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"}]],
+  external: [["path", {"d": "M15 3h6v6"}], ["path", {"d": "M10 14 21 3"}], ["path", {"d": "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"}]],
   power: [["path", {"d": "M12 2v10"}], ["path", {"d": "M18.4 6.6a9 9 0 1 1-12.77.04"}]],
   gauge: [["path", {"d": "m12 14 4-4"}], ["path", {"d": "M3.34 19a10 10 0 1 1 17.32 0"}]],
   vm: [["rect", {"width": "20", "height": "14", "x": "2", "y": "3", "rx": "2"}], ["line", {"x1": "8", "x2": "16", "y1": "21", "y2": "21"}], ["line", {"x1": "12", "x2": "12", "y1": "17", "y2": "21"}]],
@@ -199,7 +206,7 @@ function fold(key, label, text) {
   el.addEventListener("toggle", () => { el.open ? opened.add(key) : opened.delete(key); });
   return el;
 }
-const empty = (name, title, text) => h("div", { class: "group empty" }, icon(name), h("h2", {}, title), text && h("p", {}, text));
+const empty = (name, title, text, more) => h("div", { class: "group empty" }, icon(name), h("h2", {}, title), text && h("p", {}, text), more);
 
 // ---- Requests ----
 const KIND_ICON = { root: "terminal", app: "app", system: "system", restart: "restart", start: "power", stop: "power", resources: "gauge" };
@@ -245,11 +252,53 @@ function requestEntry(r, here) {
 }
 function requestsPage() {
   return [heading(t("requests"), t("requestsLead")),
-    data.pending.length ? h("div", { class: "section" }, data.pending.map((r) => approval(r))) : empty("shield", t("none"), t("noneText")),
+    data.pending.length ? h("div", { class: "section" }, data.pending.map((r) => approval(r)))
+      : data.ai_seen ? empty("shield", t("none"), t("noneText")) : empty("plug", t("noAi"), t("noAiText"), h("a", { class: "button primary", href: "#/connect" }, t("connect"))),
     data.running.length > 0 && section(t("running"), h("ul", { class: "group" }, data.running.map((r) => requestEntry(r)))),
     data.recent.length > 0 && section(t("recent"), h("ul", { class: "group" }, data.recent.slice(0, 12).map((r) => requestEntry(r))))];
 }
 const heading = (title, lead) => h("div", { class: "head" }, h("h1", {}, title), h("p", { class: "muted" }, lead));
+
+// ---- Connect an AI client ----
+const guess = /mac/i.test(navigator.platform) ? "mac" : /linux/i.test(navigator.platform) && !/android/i.test(navigator.userAgent) ? "linux" : "windows";
+const chosen = { client: local.get("client") || "claude-code", system: guess, guide: null };
+async function loadGuide() {
+  const query = new URLSearchParams({ client: chosen.client, system: chosen.system, lang });
+  const key = query.toString();
+  chosen.key = key;
+  try {
+    const guide = await api("/api/connect?" + query);
+    if (chosen.key !== key) return; // another choice in the meantime
+    chosen.guide = { ...guide, key };
+  } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
+  render(true);
+}
+function choice(name, label, options) {
+  return h("div", { class: "choice", role: "radiogroup", "aria-label": label }, Object.entries(options).map(([value, text]) => h("label", {},
+    h("input", { type: "radio", name, value, checked: chosen[name] === value, "data-key": name + value, onchange() { chosen[name] = value; if (name === "client") local.set("client", value); render(true); } }),
+    h("span", {}, text || t("otherProgram")))));
+}
+async function copy(text, event) {
+  const target = event.currentTarget;
+  try { await navigator.clipboard.writeText(text); } catch { // older browsers
+    const area = h("textarea", {}); area.value = text; document.body.append(area); area.select(); document.execCommand("copy"); area.remove();
+  }
+  target.lastChild.textContent = t("copied");
+  setTimeout(() => { target.lastChild.textContent = t("copy"); }, 2000);
+}
+function connectPage() {
+  const key = new URLSearchParams({ client: chosen.client, system: chosen.system, lang }).toString();
+  if (chosen.guide?.key !== key && chosen.key !== key) loadGuide();
+  const guide = chosen.guide?.key === key ? chosen.guide : null;
+  const covered = (code) => (guide.secret ? code.replaceAll(guide.secret, "\u2022".repeat(12)) : code);
+  return [heading(t("connect"), t("connectLead")),
+    section(t("program"), choice("client", t("program"), data.clients)),
+    chosen.client !== "other" && section(t("system"), choice("system", t("system"), data.systems)),
+    guide ? h("ol", { class: "steps" }, guide.steps.map((s) => h("li", {}, h("h2", {}, s.title), s.text && h("p", { class: "muted" }, s.text),
+      s.code && h("div", { class: "copybox" }, h("pre", { tabindex: "0" }, covered(s.code)), h("button", { type: "button", class: "button primary", onclick: (e) => copy(s.code, e) }, icon("copy"), h("span", {}, t("copy")))),
+      s.link && h("p", {}, h("a", { class: "button", href: s.link, target: s.link.startsWith("https:") ? "_blank" : null, rel: "noreferrer" }, icon("external"), s.label)))))
+      : h("div", { class: "bone" })];
+}
 
 // ---- One container ----
 const STRICT = { auto: 0, ask: 1, never: 2 };
@@ -318,6 +367,7 @@ function route() {
   const [, page, id] = location.hash.split("/");
   const c = page === "ct" && [...data.containers, ...data.guests].find((x) => String(x.vmid) === id);
   return c ? { key: "ct" + c.vmid, title: nameOf(c.vmid), page: () => containerPage(c) }
+    : page === "connect" ? { key: "connect", title: t("connect"), page: connectPage }
     : page === "history" ? { key: "history", title: t("history"), page: historyPage } : { key: "requests", title: t("requests"), page: requestsPage };
 }
 const count = (n) => n > 0 && h("span", { class: "count" }, String(n));
@@ -327,7 +377,7 @@ function sidebar(current) {
   const guest = (c) => link("ct" + c.vmid, `#/ct/${c.vmid}`, c.type === "qemu" ? "vm" : "box", nameOf(c.vmid), count(waiting(c.vmid)) || h("span", { class: "number" }, String(c.vmid)));
   return h("aside", { class: "sidebar" },
     h("div", { class: "brand" }, h("img", { src: "/icon.svg", alt: "", width: "20", height: "20" }), t("title")),
-    h("nav", { "aria-label": t("menu") }, link("requests", "#/requests", "inbox", t("requests"), count(data.pending.length)), link("history", "#/history", "history", t("history")),
+    h("nav", { "aria-label": t("menu") }, link("requests", "#/requests", "inbox", t("requests"), count(data.pending.length)), link("history", "#/history", "history", t("history")), link("connect", "#/connect", "plug", t("connect")),
       h("h2", {}, t("containers")),
       data.containers.length ? data.containers.map(guest) : h("p", { class: "row muted small" }, t("noContainersText")),
       data.guests.length > 0 && [h("h2", {}, t("others")), data.guests.map(guest)]),

@@ -13,7 +13,7 @@ export LC_ALL=C.UTF-8
 
 TARBALL=https://github.com/CodingEmil/proxmox-agent-gateway/archive/refs/heads/master.tar.gz
 FILES=(server.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer
-  web.py guests.py web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 proxmox-mcp-web.service)
+  web.py guests.py connect.py web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 proxmox-mcp-web.service)
 API_USER=ai-agent@pve
 CONTROL_USER=ai-control@pve
 CONTROL_ROLE=AIGuestControl
@@ -89,7 +89,7 @@ python3 -m venv /opt/proxmox-mcp
 /opt/proxmox-mcp/bin/pip install -q "mcp>=1,<2" uvicorn
 cd /root/proxmox-mcp-src
 install -d -m 0755 /opt/proxmox-mcp/web
-install -m 0644 server.py web.py guests.py /opt/proxmox-mcp/
+install -m 0644 server.py web.py guests.py connect.py /opt/proxmox-mcp/
 install -m 0644 web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 /opt/proxmox-mcp/web/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
@@ -337,18 +337,15 @@ EOF
   ct pve-mcp doctor </dev/null || die "$(L "Der Container $CTID steht, aber die Prüfung oben meldet Fehler. Nach der Korrektur: pct exec $CTID -- pve-mcp doctor" "Container $CTID is there, but the check above reports errors. After fixing them: pct exec $CTID -- pve-mcp doctor")"
 
   if yes "$(L "Jetzt Container verbinden? Du kannst mehrere auswählen." "Connect containers now? You can select several.")"; then link_all "$ip"; fi
-  if yes "$(L "Jetzt KI-Client einrichten (Claude Code, Codex, Pi, Mistral Vibe ...)?" "Set up your AI client now (Claude Code, Codex, Pi, Mistral Vibe ...)?")"; then
-    ct pve-mcp client-config || msg_warn "$(L "Übersprungen. Später: pct exec $CTID -- pve-mcp client-config" "Skipped. Later: pct exec $CTID -- pve-mcp client-config")"
-  fi
 
   printf '\n%s\n' "$web"
   cat <<EOF
 
  ${GN}✓${CL} ${BD}$(L "Fertig." "Done.")${CL} $(L "Das Gateway läuft auf" "The gateway runs at") ${BL}https://$ip:$PORT/mcp${CL}
 
+   ${BD}$(L "Nächster Schritt: Öffne die Website oben und klick auf „KI verbinden“." "Next step: open the website above and click “Connect AI”.")${CL}
+
    $(L "Diese Befehle führst du hier auf dem Host aus:" "Run these commands here on the host:")
-   pct exec $CTID -- cat /etc/proxmox-mcp/bearer    $(L "Passwort für den KI-Client anzeigen, geheim halten" "Show the password for the AI client, keep it secret")
-   pct exec $CTID -- pve-mcp client-config          $(L "Weiteren KI-Client verbinden" "Connect another AI client")
    pct exec $CTID -- pve-mcp add                    $(L "Weiteren Container verbinden" "Connect another container")
    pct exec $CTID -- pve-mcp web-password           $(L "Neues Passwort für die Website" "New password for the website")
 

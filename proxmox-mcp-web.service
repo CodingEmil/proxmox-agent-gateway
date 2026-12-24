@@ -14,6 +14,8 @@ LoadCredential=approval_key:/etc/proxmox-mcp/approval_key
 LoadCredential=web_password:/etc/proxmox-mcp/web_password
 # Empty as long as guest control is not set up (pve-mcp guest-control)
 LoadCredential=guest_token:/etc/proxmox-mcp/guest_token
+# For the instructions that connect an AI client
+LoadCredential=bearer:/etc/proxmox-mcp/bearer
 LoadCredential=key:/etc/proxmox-mcp/server.key
 ExecStartPre=+/usr/local/sbin/proxmox-mcp-filter
 ExecStart=/opt/proxmox-mcp/bin/python -B /opt/proxmox-mcp/web.py

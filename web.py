@@ -19,6 +19,7 @@ import time
 import unicodedata
 from pathlib import Path
 
+import connect
 import guests as pve
 import uvicorn
 from starlette.applications import Starlette
@@ -464,6 +465,9 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
     def error(code: str, status: int) -> JSONResponse:
         return JSONResponse({"error": code}, status_code=status)
 
+    async def invalid(_request: Request, _exc: Exception) -> JSONResponse:
+        return error("invalid", 400)
+
     async def body(request: Request) -> dict:
         data = b""
         async for chunk in request.stream():
@@ -518,8 +522,18 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
             "recent": store.by_state("done", "failed", "denied", "expired", limit=50),
             "containers": containers, "guests": others, "guest_control": store.guests.configured, "guest_problem": store.guests.problem,
             "events": events,
+            "ai_seen": any(e["verb"] not in ("login", "rule", "freeze", "unfreeze", "allowed", "denied") for e in events),
+            "clients": connect.CLIENTS, "systems": connect.SYSTEMS,
             "choices": {c: list(v[1]) for c, v in CATEGORIES.items()},
         })
+
+    async def connect_guide(request: Request) -> Response:
+        """The bearer is the password of the AI for the MCP server. The page shows it covered, but copies it."""
+        q = request.query_params
+        bearer = (CREDS / "bearer").read_text().strip()
+        url = f"https://{HOST_IP}:{os.environ.get('MCP_PORT') or '8443'}/mcp"
+        ca = (CONFIG / "mcp-ca.crt").read_text()
+        return JSONResponse({**connect.guide(q.get("client", ""), q.get("system", ""), q.get("lang", "en"), url, ca, bearer), "secret": bearer})
 
     async def decide(request: Request) -> Response:
         data = await body(request)
@@ -559,9 +573,9 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
     app = Starlette(routes=[
         *(Route(path, static) for path in FILES),
         Route("/api/login", login, methods=["POST"]), Route("/api/logout", logout, methods=["POST"]),
-        Route("/api/state", state), Route("/api/requests/{id}", decide, methods=["POST"]),
+        Route("/api/state", state), Route("/api/connect", connect_guide), Route("/api/requests/{id}", decide, methods=["POST"]),
         Route("/api/rule", rule, methods=["POST"]), Route("/api/freeze", freeze, methods=["POST"]),
-    ])
+    ], exception_handlers={ValueError: invalid})
 
     async def guarded(scope, receive, send):
         if scope["type"] == "lifespan":
@@ -587,10 +601,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
             fail = error("origin", 403)
         elif path.startswith("/api/") and path != "/api/login" and not sessions.valid(request.cookies.get(COOKIE)):
             fail = error("login", 401)
-        try:
-            await (fail or app)(scope, receive, send_with_headers)
-        except ValueError:
-            await error("invalid", 400)(scope, receive, send_with_headers)
+        await (fail or app)(scope, receive, send_with_headers)
 
     return guarded
 

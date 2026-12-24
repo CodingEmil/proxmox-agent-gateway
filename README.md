@@ -73,7 +73,7 @@ Paste this into the **Proxmox host shell** as root:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-agent-gateway/master/install.sh)"
 ```
 
-The script asks for container number, storage, network and the computers that may connect, then does the rest:
+The script asks for language, container number, storage and network, then does the rest:
 
 - creates a small unprivileged Debian 13 container (1 core, 512 MB RAM, 4 GB disk)
 - installs the gateway in it with new keys and a TLS certificate
@@ -89,9 +89,9 @@ On the host it leaves only the container, its Debian template, the API users and
 
 Give the gateway a fixed IP address, because its certificate and keys are tied to it. The certificate is valid for ten years. For a new address, install a new gateway.
 
-Enter the IP address of the computer running your AI client, or `all` to allow every address. With `all`, only the bearer secret protects the gateway, so never forward its port to the internet. To change this later, edit `MCP_ALLOWED_CLIENTS` in `/etc/proxmox-mcp/env` (`*` means all) and run `systemctl restart proxmox-mcp`.
+Every device in your home network can reach the gateway, a long random password protects it. Never forward its ports to the internet. To let in only some computers, set `MCP_ALLOWED_CLIENTS` in `/etc/proxmox-mcp/env` to their addresses and run `systemctl restart proxmox-mcp`.
 
-At the end the script helps you [connect your AI client](#connect-your-ai-client) and prints the command that shows the bearer secret.
+At the end the script prints the address and password of the website. There you [connect your AI client](#connect-your-ai-client).
 
 <details>
 <summary>Try a local checkout, or uninstall</summary>
@@ -145,7 +145,7 @@ install -d -m 0755 /etc/proxmox-mcp /opt/proxmox-mcp
 python3 -m venv /opt/proxmox-mcp
 /opt/proxmox-mcp/bin/pip install 'mcp>=1,<2' uvicorn
 install -d -m 0755 /opt/proxmox-mcp/web
-install -m 0644 server.py web.py guests.py /opt/proxmox-mcp/
+install -m 0644 server.py web.py guests.py connect.py /opt/proxmox-mcp/
 install -m 0644 web/* /opt/proxmox-mcp/web/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
@@ -196,7 +196,7 @@ nano /etc/proxmox-mcp/pve.pem    # paste the certificate from step 1
 | `PVE_SERVER_HOSTNAME` | Name in the Proxmox certificate, usually the node name such as `pve` |
 | `MCP_HOST_IP` | IP address of the gateway |
 | `MCP_ALLOWED_HOSTS` | Replace the example IP with the gateway IP, keep the `127.0.0.1` and `localhost` entries |
-| `MCP_ALLOWED_CLIENTS` | IPv4 addresses of the computers running your AI client. Keep `127.0.0.1`. A firewall rule blocks everyone else. `*` alone allows every address, so only the bearer protects the gateway. |
+| `MCP_ALLOWED_CLIENTS` | Who may reach the MCP server: `lan` for private networks, or a list of addresses. A firewall rule blocks everyone else. `*` allows every address, so only the bearer protects the gateway. |
 
 If Proxmox uses its own certificate, for example from Let's Encrypt, put the CA of that certificate into `pve.pem` instead.
 
@@ -215,21 +215,14 @@ pve-mcp doctor
 
 ### Connect your AI client
 
-Run this in the gateway, for example after `pct enter 200` on the host:
+Open the website of the gateway and click **Connect AI**. The installer prints the address and the password.
 
-```bash
-pve-mcp client-config
-```
+Choose your program (Claude Code, Codex, Claude Desktop, Cursor, VS Code, Pi, Mistral Vibe or any other) and your system. You get one block to paste into the terminal, or a link that opens the program. The block contains the certificate of the gateway and the password of the AI, so do not show it to anybody. You can paste it again at any time, it only replaces its own entries.
 
-Choose your program: Claude Code, Codex, Pi, Mistral Vibe, Cursor, VS Code or Claude Desktop. Then choose how to set it up:
-
-- **Prompt for the agent:** paste it into the program and the agent does the setup. You enter the bearer secret yourself in a separate terminal, so it never ends up in the chat. Not available for Claude Desktop.
-- **Step-by-step guide** for Windows or for macOS and Linux.
-
-Both contain the CA certificate and the exact commands. Neither prints the bearer secret. To see it, run `cat /etc/proxmox-mcp/bearer` in the gateway. To skip the menus, pass both choices, for example `pve-mcp client-config codex prompt`.
+Then ask your AI: *Which containers are running on my Proxmox?* Monitoring now works for the whole cluster. For work inside a container, connect it as described below.
 
 <details>
-<summary>Other MCP clients</summary>
+<summary>Other MCP clients, by hand</summary>
 
 | Setting | Value |
 |---|---|
@@ -239,8 +232,6 @@ Both contain the CA certificate and the exact commands. Neither prints the beare
 | Trust | `/etc/proxmox-mcp/mcp-ca.crt` |
 
 </details>
-
-Then ask your AI to list the Proxmox nodes. Monitoring now works for the whole cluster. For a shell inside a container, connect it as described next.
 
 ## The website
 
@@ -350,7 +341,7 @@ bash enroll-ct.sh --mcp-ip 192.0.2.157 \
   --pubkey "$(cat ai_ops_key.pub)" --protect /opt/secret
 ```
 
-For maintenance, place `ct-ops-broker` and `broker_key.pub` alongside the installer and append `--ops --broker-pubkey "$(cat broker_key.pub)" --compose app=/opt/app`. Never copy private keys. The journal stays locked unless you append `--allow-journal`.
+This gives access for diagnosis. Maintenance needs a key that belongs to this container, use the wizard for that. The journal stays locked unless you append `--allow-journal`.
 
 On the gateway, verify and pin the reported key as `<target-ip> ssh-ed25519 <key>` in `ct_known_hosts`. Register the VMID, host, tier and matching policy in `targets.json`, then run `pve-mcp check 110`. [targets.example.json](targets.example.json) shows the format.
 
@@ -390,7 +381,7 @@ It also sets up the website and prints its password. After that, run `pve-mcp ad
 | `pve-mcp freeze` | **Emergency stop:** lock the AI out of all containers at once. Monitoring keeps running. |
 | `pve-mcp unfreeze` | Lift the emergency stop |
 | `pve-mcp doctor` | Check the whole gateway |
-| `pve-mcp client-config [APP]` | Connect an AI client: guide or ready-made prompt for the agent |
+| `pve-mcp client-config` | Show where to connect an AI client, and the settings for doing it by hand |
 | `pve-mcp upgrade` | Update the gateway and all connected containers (`--check` only looks) |
 | `pve-mcp web-password` | Set up the website or give it a new password (`--ask` to choose it yourself) |
 | `pve-mcp guest-control` | Let the AI ask to start, stop and resize containers and VMs (`--remove` turns it off) |
@@ -511,7 +502,7 @@ All changes follow the rules on the [website](#the-website). If one has to wait 
 
 **Maintenance runs as root inside the target.** A separate key forces `ai-broker` (new UID **49151**) through sudo into `ct-ops-broker`. The broker allowlists verbs and Compose projects. Service restarts use a denylist for protected units. Review what each service or Compose project executes before granting `ops`.
 
-**The AI cannot approve itself.** The website is a separate process with its own user, password and key. The MCP server hands in requests over a Unix socket that offers no way to answer them. For app updates and root commands the website signs the exact action, the container and an expiry time of ten minutes. The broker in the container checks this signature before it starts anything, and each container has a key of its own. So even a compromised MCP server cannot run a root command. The other rules (restarts, system updates, `docker compose up`) are enforced on the gateway. If the website is not running, all changes are refused.
+**The AI cannot approve itself.** The website is a separate process with its own user, password and key. The MCP server hands in requests over a Unix socket that offers no way to answer them. The website signs every change: the exact action, the container and an expiry time of ten minutes. The broker in the container checks this signature before it starts anything, and each container has a key of its own. An approval works once. So even a compromised MCP server can change nothing that your rules do not allow. If the website is not running, all changes are refused.
 
 **Updates use the same lock.** `pve-mcp upgrade` runs as root on the gateway, signs the new broker with the key of each container and hands it over through the old one. The MCP server cannot do that. The new version comes from this repository on GitHub over HTTPS, like the installer.
 
@@ -554,7 +545,7 @@ Run from the checkout on Linux or WSL. The standalone CLI check also works witho
 
 ```bash
 python3 tests/selfcheck.py          # 18 broker, 17 CLI, 16 server and 3 installer checks
-python3 tests/web_test.py           # Website and approvals over real HTTPS, needs the packages mcp and uvicorn (10 checks)
+python3 tests/web_test.py           # Website and approvals over real HTTPS, needs the packages mcp and uvicorn (11 checks)
 pve-mcp --selftest                  # Installed CLI only (14 checks)
 sudo python3 tests/container_test.py  # Real enrollment over SSH in throwaway Debian 12 and 13 containers (about 30 seconds)
 python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (33 tools, 3 prompts, 2 resources)
@@ -565,7 +556,7 @@ python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (33 t
 | **Broker · 18** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff`, log tail and redaction, crash loop detection, `disk-usage` path policy, cleanup preview and `deny_logs`, jobs, app updates |
 | **CLI · 17** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup, wizard suggestions, log consent, upgrade and complete translation |
 | **Server · 16** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial, disk growth trend, snapshot reuse and job replies |
-| **Website · 10** | Login, cookies, foreign origins and hosts, guessing the password, automatic and approved actions, denial, signatures bound to action, container and time, rules, starting and resizing guests against a small stand-in for the Proxmox API, emergency stop, website not running |
+| **Website · 11** | Login, cookies, foreign origins and hosts, guessing the password, automatic and approved actions, denial, signatures bound to action, container and time, rules, the blocks that connect AI clients, starting and resizing guests against a small stand-in for the Proxmox API, emergency stop, website not running |
 | **Installer · 3** | `install.sh` copies existing files and writes every required setting, firewall rule for listed clients, all clients and invalid input, temporary key handling |
 | **Live** | Missing bearer rejection, MCP initialization, exact 33-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
 | **Container · 18** | Real `enroll-ct.sh`, SSH and broker: user rights, locked home, process cleanup with parallel connections, journal consent and its withdrawal, crash loop, protected units, bind mounts, cleanup, package repair, locked data folders in a Compose project, jobs, app detection, app updates, signed root commands, upgrade, network guard, access without a shell, downgrade and uninstall. Not covered: Docker and the Proxmox API |
@@ -580,7 +571,7 @@ Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses lo
 |---|---|
 | [install.sh](install.sh) | Creates and sets up the gateway container from the Proxmox host |
 | [server.py](server.py) · [service](proxmox-mcp.service) · [daily check](proxmox-mcp-check.timer) · [filter](proxmox-mcp-filter) | HTTPS gateway, systemd credentials and nftables |
-| [web.py](web.py) · [guests.py](guests.py) · [web/](web) · [service](proxmox-mcp-web.service) | Website: approvals, rules and history. Look based on [T3 Code](https://github.com/pingdotgg/t3code), [licenses](web/LICENSES.txt) of font and icons |
+| [web.py](web.py) · [guests.py](guests.py) · [connect.py](connect.py) · [web/](web) · [service](proxmox-mcp-web.service) | Website: approvals, rules and history. Look based on [T3 Code](https://github.com/pingdotgg/t3code), [licenses](web/LICENSES.txt) of font and icons |
 | [pve-mcp](pve-mcp) · [enroll-ct.sh](enroll-ct.sh) · [ct-ops-broker](ct-ops-broker) | Gateway CLI, target installer and privileged maintenance |
 | [env.example](env.example) · [targets.example.json](targets.example.json) | Gateway configuration and per-VMID policy |
 | [tests/selfcheck.py](tests/selfcheck.py) | Offline and live verification |

@@ -386,7 +386,8 @@ rm -r /srv/demo; mkdir /srv/demo
     assert plan["app"] == "demo" and plan["versions"] == {"demo": "1.0.0"}, plan
     job = "34" * 8
     assert "approval" in c.broker(verb="start", job={"verb": "app-update"}, request_id=job)["detail"], "no signature"
-    assert c.approved({"verb": "app-update"}, job)["state"] == "running"
+    res = c.approved({"verb": "app-update"}, job)
+    assert res.get("state") == "running", res
     res = c.broker(verb="job", wait=30)["result"]
     assert res["exit_code"] == 0 and res["changed"] == {"demo": ["1.0.0", "1.1.0"]} and res["stdout"].strip() == "done", res
     assert c.ai("ls /srv/demo").returncode != 0, "a replaced folder lost its lock"
@@ -404,7 +405,8 @@ def check_root_commands(c: Container) -> None:
     cmd = {"verb": "root-exec", "command": "id -u; echo 'ü $HOME'; rm -r /srv/demo; mkdir /srv/demo"}
     for res in (c.broker(verb="start", job=cmd, request_id="a1" * 8), c.broker(**cmd), c.approved(cmd, "a1" * 8, -5)):
         assert res["error"] == "policy_denied", res
-    assert c.approved(cmd, "a1" * 8)["state"] == "running"
+    res = c.approved(cmd, "a1" * 8)
+    assert res.get("state") == "running", res
     res = c.broker(verb="job", job_id="a1" * 8, wait=20)["result"]
     assert res["exit_code"] == 0 and res["stdout"] == "0\nü $HOME\n", res
     assert c.ai("ls /srv/demo").returncode != 0, "a replaced folder lost its lock"
@@ -423,7 +425,8 @@ def check_upgrade(c: Container) -> None:
            "args": ["--lang", "de", "--mcp-ip", c.host_ip, "--pubkey", (c.tmp / "ai.pub").read_text().strip(), "--protect", "/srv/private",
                     "--protect", "/srv/gone", "--ops", "--broker-pubkey", (c.tmp / "broker.pub").read_text().strip(), "--deny-logs"]}
     assert c.broker(verb="start", job=job, request_id="b1" * 8)["error"] == "policy_denied", "upgrade without signature"
-    assert c.approved(job, "b1" * 8)["state"] == "running"
+    res = c.approved(job, "b1" * 8)
+    assert res.get("state") == "running", res
     res = c.broker(verb="job", job_id="b1" * 8, wait=40)
     assert res["result"]["exit_code"] == 0 and "Benutzer ai-ops bereit" in res["result"]["stdout"], res
     assert c.root("tail -n 1 /usr/local/sbin/ct-ops-broker").stdout == "# new version\n"

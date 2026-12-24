@@ -945,17 +945,15 @@ def job_files() -> list[Path]:
     return sorted(JOB_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
-def claim_job(request_id: str, action: dict) -> dict:
-    """Record of a change. An approval works once: its id must not exist yet."""
+def claim_job(request_id: str, action: dict, direct: bool = False) -> None:
+    """Record of a change. An approval works once: its id must not exist yet. direct: done at once, nobody asks for it later."""
     JOB_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     if (JOB_DIR / f"{request_id}.json").exists():
         raise ValueError("This job already exists")
     for old in job_files()[KEEP_JOBS - 1:]:
         if time.time() - old.stat().st_mtime > KEEP_JOB_SECONDS:
             old.unlink(missing_ok=True)
-    job = {"id": request_id, "request": action, "started": int(time.time())}
-    write_job(job)
-    return job
+    write_job({"id": request_id, "request": action, "started": int(time.time()), **({"direct": True} if direct else {})})
 
 
 def handle_start(cfg: dict, job: dict, request_id: str | None, approval=None) -> dict:
@@ -992,10 +990,9 @@ def handle_job(cfg: dict, job_id: str, wait: int) -> dict:
     if not isinstance(job_id, str) or job_id and not REQUEST_ID_RE.fullmatch(job_id):
         raise ValueError("Invalid job_id")
     if not job_id:
-        files = job_files()
-        if not files:
+        job_id = next((p.stem for p in job_files() if not read_job(p.stem).get("direct")), "")
+        if not job_id:
             raise ValueError("No job has been started in this container")
-        job_id = files[0].stem
     if not (JOB_DIR / f"{job_id}.json").is_file():
         raise ValueError(f"Unknown job {job_id}")
     deadline = time.monotonic() + wait
@@ -1049,7 +1046,7 @@ def handle_request(req: dict, cfg: dict) -> dict:
             raise PermissionError("This change needs an approval and runs only as a job")
         action = {k: v for k, v in req.items() if k not in ("request_id", "approval")}
         check_approval(action, rid, req.get("approval"))
-        claim_job(rid, action)
+        claim_job(rid, action, direct=True)
     if verb == "restart":
         res = handle_restart(cfg, req.get("service", ""))
     elif verb == "update":

@@ -5,12 +5,14 @@ of ct-ops-broker. Only SSH into a container is replaced, and Proxmox by a small 
     pip install 'mcp>=1,<2' uvicorn && python3 tests/web_test.py
     python3 tests/web_test.py --serve    # keep the website running with example data, password: test-password
 """
+import base64
 import http.client
 import http.server
 import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import ssl
 import subprocess
@@ -45,7 +47,8 @@ def free_port() -> int:
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT))
-import guests  # noqa: E402  (needs the path above)
+import connect  # noqa: E402  (needs the path above)
+import guests  # noqa: E402
 
 cli, broker = load("pve_mcp", ROOT / "pve-mcp"), load("broker", ROOT / "ct-ops-broker")
 PORT = free_port()
@@ -53,6 +56,7 @@ cli.CONFIG_DIR = CREDS  # container keys
 subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-noenc", "-days", "2",
                 "-subj", "/CN=test", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", CREDS / "key", "-out", CONFIG / "server.crt"],
                check=True, capture_output=True)
+(CONFIG / "mcp-ca.crt").write_bytes((CONFIG / "server.crt").read_bytes())
 (CONFIG / "pve.pem").write_bytes((CONFIG / "server.crt").read_bytes())
 (CREDS / "bearer").write_text("b" * 64)
 (CREDS / "approval_key").write_text("5e" * 32 + "\n")
@@ -219,6 +223,7 @@ def test_access(b: Browser) -> None:
     assert b.call("/api/login", {"password": PASSWORD}, Origin="https://evil.example")[0] == 403
     assert b.call("/api/login", {"password": PASSWORD}, Content_Type="text/plain")[0] == 403
     assert b.post("/api/login", password="x") == (403, "password_wrong") and b.post("/api/login") == (403, "password_wrong")
+    assert b.call("/api/login", [1])[0] == 400
     assert b.call("/../web.py")[0] == 404 and b.call("/web.py")[0] == 404
     status, _, headers = b.call("/api/login", {"password": PASSWORD})
     cookie = headers["set-cookie"].lower()
@@ -370,6 +375,45 @@ def test_guests(b: Browser) -> None:
     wait_for(lambda: FakeProxmox.guests[300]["status"] == "running", "automatic start")
     assert b.post("/api/rule", vmid=300, category="stop", mode="never") == (200, None)
     assert "does not allow" in denied(server.guest_power, 300, "stop", "x") and len(writes) == before + 1, writes[before:]
+
+
+def test_connect(b: Browser) -> None:
+    """The blocks for macOS and Linux run for real, in an empty home with stand-ins for the programs."""
+    assert Browser().call("/api/connect?client=codex&system=linux")[0] == 401, "contains the password of the AI"
+    assert b.call("/api/connect?client=x&system=linux")[0] == 400
+    ca, bearer = (CONFIG / "mcp-ca.crt").read_text().strip(), "b" * 64
+    for client in connect.CLIENTS:
+        for system in connect.SYSTEMS:
+            for lang in ("de", "en"):
+                status, guide, _ = b.call(f"/api/connect?client={client}&system={system}&lang={lang}")
+                assert status == 200 and guide["secret"] == bearer and all(s["title"] for s in guide["steps"]), guide
+                links = "".join(base64.b64decode(q["config"][0]).decode() if "config" in (q := urllib.parse.parse_qs(urllib.parse.urlsplit(s.get("link", "")).query)) else "" for s in guide["steps"])
+                assert bearer in str(guide["steps"]) + links and any(ca in s.get("code", "") for s in guide["steps"]), (client, system)
+            if system == "windows" or client == "other" or client == "desktop" and not shutil.which("node"):
+                continue
+            home = Path(tempfile.mkdtemp(dir=TMP))
+            (home / "bin").mkdir()
+            for name in ("claude", "codex", "pi", "vibe", "launchctl", "security"):
+                (home / "bin" / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "$HOME/calls"\n')
+                (home / "bin" / name).chmod(0o755)
+            (home / ".bashrc").write_text("alias keep=this\n")
+            (settings := home / ".config/Claude/claude_desktop_config.json").parent.mkdir(parents=True)
+            settings.write_text('{"theme": "dark", "mcpServers": {"other": {"command": "x"}}}')
+            code = next(s["code"] for s in guide["steps"] if "code" in s)
+            for _ in range(2):  # pasting twice must not leave anything twice
+                p = subprocess.run(["bash", "-c", code], capture_output=True, text=True,
+                                   env={"HOME": str(home), "PATH": f"{home}/bin:{os.environ['PATH']}", "SHELL": "/bin/bash"})
+                assert p.returncode == 0, (client, system, p)
+            assert (home / connect.CA_FILE).read_text().strip() == ca
+            rc = (home / ".bashrc").read_text()
+            assert rc.startswith("alias keep=this\n") and rc.count("NODE_EXTRA_CA_CERTS") == (client in ("claude-code", "pi")), rc
+            if client in ("codex", "vibe"):
+                env = (home / f".{client}/.env").read_text().splitlines()
+                assert env == [f"SSL_CERT_FILE='{home}/{connect.CA_FILE}'", f"PROXMOX_MCP_BEARER={bearer}"], env
+            if client == "desktop":
+                config = json.loads(settings.read_text())
+                assert config["theme"] == "dark" and set(config["mcpServers"]) == {"other", "proxmox"}, config
+                assert config["mcpServers"]["proxmox"]["env"]["AUTH"] == f"Bearer {bearer}"
 
 
 def test_freeze(b: Browser) -> None:
