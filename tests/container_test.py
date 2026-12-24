@@ -450,6 +450,7 @@ def check_remote_uninstall(c: Container) -> None:
     wait_for(lambda: c.root("systemctl list-units --no-legend 'ct-ops-job-*'").stdout == "", "job ended")
     assert "49150" not in c.root("getfacl -pn /srv/private /var/log/journal/.. 2>/dev/null").stdout, "lock left behind"
     assert not c.root("ls -d /var/lib/ct-ops-broker 2>/dev/null", check=False).stdout, "files left behind"
+    c.enroll("--ops", "--protect", "/srv/private", "--allow-journal")  # connected again for the next checks
 
 
 def check_network_guard(c: Container) -> None:
