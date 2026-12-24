@@ -300,7 +300,7 @@ main() {
 
   run "$(L "Template-Liste aktualisieren" "Update the template list")" pveam update
   arch="$(dpkg --print-architecture)"
-  template="$(pveam available --section system | awk -v a="_${arch}\\." '$2 ~ /^debian-13-standard/ && $2 ~ a {print $2}' | sort -V | tail -n1)"
+  template="$(pveam available --section system | awk -v a="_${arch}[.]" '$2 ~ /^debian-13-standard/ && $2 ~ a {print $2}' | sort -V | tail -n1)"
   [[ -n "$template" ]] || die "$(L "Kein Debian-13-Template ($arch) gefunden." "Found no Debian 13 template ($arch).")"
   run "$(L "$template laden" "Download $template")" pveam download "$tmpl_storage" "$template"
 
