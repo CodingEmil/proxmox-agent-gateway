@@ -821,7 +821,7 @@ row() {  # PATH MUST_LOCK
     e ~ /^(pdf|docx?|odt|xlsx?|ods|eml)$/ { t++ }
     e ~ /^(mp3|flac|m4a|ogg|opus)$/ { m++ }
     e ~ /^(sqlite3?|db|ibd|kdbx)$/ { b++ }
-    END { print p >= 20 ? "photos" : t >= 20 ? "docs" : m >= 20 ? "music" : b ? "db" : "" }')
+    END { print (p >= 20 ? "photos" : t >= 20 ? "docs" : m >= 20 ? "music" : b ? "db" : "") }')
   nolock=
   case "$(findmnt -nro FSTYPE,OPTIONS --target "$1" 2>/dev/null)" in
     nfs*|cifs*|smb*|fuse*|9p*|virtiofs*|vfat*|exfat*|ntfs*|*noacl*) nolock=1 ;;

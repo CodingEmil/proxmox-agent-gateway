@@ -287,7 +287,7 @@ To skip the questions about rights and folders, pass them as options:
 pve-mcp add 121 --ops --compose app=/opt/app --protect /opt/secret --yes
 ```
 
-- The folder of a managed Compose project cannot be locked as a whole, but its subfolders can. The wizard preselects those that usually hold user data or a database, for example `library` and `postgres` of Immich. `.env`, `*.key` and `*.pem` files are locked individually, up to two levels deep.
+- The folder of a managed Compose project cannot be locked as a whole, but its subfolders can. The wizard locks them by default, for example `library` and `postgres` of Immich. `.env`, `*.key` and `*.pem` files are locked individually, up to two levels deep.
 - Bind mounts owned by a host user, NFS and SMB shares and ZFS datasets without ACLs cannot be locked from inside the container. The wizard then proposes access without a shell. With `--yes` this happens only together with `--ops`, otherwise it prints a warning. `--no-shell` chooses it directly.
 - `--ip 198.51.100.10` helps if discovery fails, `--deny-logs` locks the system journal and Compose logs for the AI. `--yes` never grants more log access than before: only the wizard opens the journal or lifts a lock.
 - Privileged LXCs, the gateway itself and entries marked `none` are rejected.
