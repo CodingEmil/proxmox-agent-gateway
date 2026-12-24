@@ -343,7 +343,7 @@ EOF
 
  ${GN}✓${CL} ${BD}$(L "Fertig." "Done.")${CL} $(L "Das Gateway läuft auf" "The gateway runs at") ${BL}https://$ip:$PORT/mcp${CL}
 
-   ${BD}$(L "Nächster Schritt: Öffne die Website oben und klick auf „KI verbinden“." "Next step: open the website above and click “Connect AI”.")${CL}
+   ${BD}$(L "Nächster Schritt: Öffne die Website oben und klick auf: KI verbinden" "Next step: open the website above and click: Connect AI")${CL}
 
    $(L "Diese Befehle führst du hier auf dem Host aus:" "Run these commands here on the host:")
    pct exec $CTID -- pve-mcp add                    $(L "Weiteren Container verbinden" "Connect another container")
