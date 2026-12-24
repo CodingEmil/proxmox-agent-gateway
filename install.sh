@@ -40,21 +40,68 @@ run() {
   log="$("$@" 2>&1 </dev/null)" || { printf '%s\n' "$log" >&2; die "$(L "$text ist fehlgeschlagen." "$text failed.")"; }
 }
 
+TITLE="Proxmox MCP"
+has_tui() { command -v whiptail >/dev/null 2>&1 && [[ -t 1 ]]; }
+
 # ask TEXT DEFAULT REGEX: repeats until the answer matches, result in $REPLY
 ask() {
+  local text="$1" def="${2:-}" re="$3" err=""
+  if has_tui; then
+    while :; do
+      REPLY="$(whiptail --title "$TITLE" --backtitle "$TITLE" \
+        --inputbox "${err:+$err\n\n}$text" 12 68 "$def" 3>&1 1>&2 2>&3)" \
+        || die "$(L "Abgebrochen." "Cancelled.")"
+      REPLY="${REPLY#"${REPLY%%[![:space:]]*}"}"
+      REPLY="${REPLY%"${REPLY##*[![:space:]]}"}"
+      REPLY="${REPLY:-$def}"
+      [[ "$REPLY" =~ ^($re)$ ]] && return
+      def="$REPLY"
+      err="$(L "Ungültige Eingabe. Bitte prüfen." "Invalid input. Please check.")"
+    done
+  fi
   while :; do
-    read -rp " ${YW}?${CL} $1${2:+ [$2]}: " || die "$(L "Abgebrochen." "Cancelled.")"
-    REPLY="${REPLY:-$2}"
-    [[ "$REPLY" =~ ^($3)$ ]] && return
+    read -rp " ${YW}?${CL} $text${def:+ [$def]}: " || die "$(L "Abgebrochen." "Cancelled.")"
+    REPLY="${REPLY:-$def}"
+    [[ "$REPLY" =~ ^($re)$ ]] && return
     msg_warn "$(L "Ungültige Eingabe." "Invalid input.")"
   done
 }
 
+# menu TEXT TAG LABEL [TAG LABEL ...]: whiptail menu with terminal fallback, result in $REPLY
+menu() {
+  local text="$1" items=() keys=() k v h; shift
+  while [[ $# -ge 2 ]]; do
+    k="$1"; v="$2"; shift 2
+    items+=("$k" "$v")
+    keys+=("$k")
+  done
+  REPLY="${keys[0]:-}"
+  [[ ${#keys[@]} -gt 1 ]] || return 0
+  if has_tui; then
+    h=$(( ${#keys[@]} + 8 ))
+    (( h > 20 )) && h=20
+    REPLY="$(whiptail --title "$TITLE" --backtitle "$TITLE" \
+      --menu "$text" "$h" 68 "${#keys[@]}" "${items[@]}" 3>&1 1>&2 2>&3)" \
+      || die "$(L "Abgebrochen." "Cancelled.")"
+    return 0
+  fi
+  choose "$text" "${keys[@]}"
+}
+
 # choose TEXT OPTION...: asks only if there is more than one option, result in $REPLY
 choose() {
-  local text="$1" opts; shift
+  local text="$1" opts items=() o h; shift
   REPLY="${1:-}"
   [[ $# -gt 1 ]] || return 0
+  if has_tui; then
+    for o in "$@"; do items+=("$o" ""); done
+    h=$(( $# + 8 ))
+    (( h > 20 )) && h=20
+    REPLY="$(whiptail --title "$TITLE" --backtitle "$TITLE" --noitem \
+      --menu "$text" "$h" 68 "$#" "${items[@]}" 3>&1 1>&2 2>&3)" \
+      || die "$(L "Abgebrochen." "Cancelled.")"
+    return 0
+  fi
   opts="$*"
   while :; do
     ask "$text (${opts// /, })" "$1" '[^ ]+'
@@ -63,7 +110,15 @@ choose() {
   done
 }
 
-yes() { read -rp " ${YW}?${CL} $1 [$(L J Y)/n] " && [[ "$REPLY" =~ ^([jJyY].*)?$ ]]; }
+yes() {
+  if has_tui; then
+    whiptail --title "$TITLE" --backtitle "$TITLE" \
+      --yes-button "$(L "Ja" "Yes")" --no-button "$(L "Nein" "No")" \
+      --yesno "$1" 14 70 3>&1 1>&2 2>&3
+    return $?
+  fi
+  read -rp " ${YW}?${CL} $1 [$(L J Y)/n] " && [[ "$REPLY" =~ ^([jJyY].*)?$ ]]
+}
 
 storages() { pvesm status --content "$1" | awk 'NR > 1 && $3 == "active" {print $1}'; }
 
@@ -243,15 +298,18 @@ uninstall() {
 
 # Wrapped in main() so that an incomplete download never runs half a script
 main() {
-  local host_ip cert sni storage tmpl_storage arch template bridge vlan ip gw="" net secret i web
+  local host_ip cert sni mode storage tmpl_storage arch template bridge vlan="" ip="dhcp" gw="" net secret i web summary
 
   printf '\n%s╭%s╮%s\n   %sProxmox MCP%s  •  %s\n%s╰%s╯%s\n\n' \
     "$BL" "$RULE" "$CL" "$BD" "$CL" "$(L "Gateway einrichten" "Set up the gateway")" "$BL" "$RULE" "$CL"
   [[ "$(id -u)" -eq 0 ]] || die "$(L "Bitte als root starten." "Please run this as root.")"
   command -v pct >/dev/null && command -v pveum >/dev/null || die "$(L "Dieses Skript gehört auf den Proxmox-Host." "This script belongs on the Proxmox host.")"
   [[ -t 0 ]] || die "$(L "Das Skript stellt Fragen. Bitte genau mit dem Befehl aus der README starten, nicht mit curl | bash." "This script asks questions. Please start it exactly with the command from the README, not with curl | bash.")"
-  # shellcheck disable=SC2046  # the default comes first
-  choose "Sprache / Language" $(L "de en" "en de")
+  if [[ "$UI" == de ]]; then
+    menu "Sprache / Language" "de" "Deutsch" "en" "English"
+  else
+    menu "Sprache / Language" "en" "English" "de" "Deutsch"
+  fi
   UI="$REPLY"
   if [[ "${1:-}" == uninstall ]]; then uninstall "${2:-}"; return; fi
 
@@ -265,9 +323,17 @@ main() {
     || die "$(L "Kein Hostname im Zertifikat $cert gefunden." "Found no host name in the certificate $cert.")"
   sni="${sni/#\*/pve}"   # any name matches a wildcard certificate
 
-  ask "$(L "Nummer des neuen Containers" "Number of the new container")" "$(pvesh get /cluster/nextid | tr -d '"')" '[1-9][0-9]{2,5}'
-  CTID="$REPLY"
-  pvesh get /cluster/nextid --vmid "$CTID" >/dev/null 2>&1 || die "$(L "Die Nummer $CTID ist schon vergeben." "The number $CTID is already taken.")"
+  menu "$(L "Wie möchtest du das Gateway einrichten?" "How would you like to set up the gateway?")" \
+    "default" "$(L "Standard (nächste freie ID, DHCP, kein VLAN)" "Default (next free ID, DHCP, no VLAN)")" \
+    "advanced" "$(L "Erweitert (Container-ID, VLAN, feste IP wählen)" "Advanced (choose container ID, VLAN, static IP)")"
+  mode="$REPLY"
+
+  CTID="$(pvesh get /cluster/nextid | tr -d '"')"
+  if [[ "$mode" == advanced ]]; then
+    ask "$(L "Nummer des neuen Containers" "Number of the new container")" "$CTID" '[1-9][0-9]{2,5}'
+    CTID="$REPLY"
+    pvesh get /cluster/nextid --vmid "$CTID" >/dev/null 2>&1 || die "$(L "Die Nummer $CTID ist schon vergeben." "The number $CTID is already taken.")"
+  fi
 
   # shellcheck disable=SC2046  # storage and bridge names contain no spaces
   choose "$(L "Speicher für den Container" "Storage for the container")" $(storages rootdir)
@@ -275,27 +341,39 @@ main() {
   # shellcheck disable=SC2046
   choose "$(L "Speicher für das Debian-Template" "Storage for the Debian template")" $(storages vztmpl)
   tmpl_storage="${REPLY:?$(L "Kein Speicher für Templates gefunden" "Found no storage for templates")}"
-  # shellcheck disable=SC2046
-  choose "$(L "Netzwerk-Bridge" "Network bridge")" $(pvesh get "/nodes/$(hostname)/network" --type any_bridge --output-format json \
-    | grep -oE '"iface" ?: ?"[^"]+"' | cut -d'"' -f4 | sort)
-  bridge="${REPLY:?$(L "Keine Netzwerk-Bridge gefunden" "Found no network bridge")}"
-  ask "$(L "VLAN-Tag (leer = keins)" "VLAN tag (empty = none)")" "" '([1-9][0-9]{0,3})?'
-  vlan="$REPLY"
-  ask "$(L "IP-Adresse mit Präfix, z. B. 192.168.1.50/24, oder dhcp" "IP address with prefix, e.g. 192.168.1.50/24, or dhcp")" "dhcp" "dhcp|$IPV4/([89]|[12][0-9]|3[0-2])"
-  ip="$REPLY"
+  if [[ "$mode" == advanced ]]; then
+    # shellcheck disable=SC2046
+    choose "$(L "Netzwerk-Bridge" "Network bridge")" $(pvesh get "/nodes/$(hostname)/network" --type any_bridge --output-format json \
+      | grep -oE '"iface" ?: ?"[^"]+"' | cut -d'"' -f4 | sort)
+    bridge="${REPLY:?$(L "Keine Netzwerk-Bridge gefunden" "Found no network bridge")}"
+    ask "$(L "VLAN-Tag (leer lassen für keins)" "VLAN tag (leave empty for none)")" "" '([1-9][0-9]{0,3})?'
+    vlan="$REPLY"
+    menu "$(L "IP-Adresse des Gateways" "IP address of the gateway")" \
+      "static" "$(L "Feste IP-Adresse (empfohlen)" "Static IP address (recommended)")" \
+      "dhcp" "$(L "Automatisch per DHCP" "Automatic via DHCP")"
+    if [[ "$REPLY" == static ]]; then
+      ask "$(L "IP-Adresse (z. B. 10.10.90.157 oder 10.10.90.157/24)" "IP address (e.g. 10.10.90.157 or 10.10.90.157/24)")" "" "$IPV4(/([89]|[12][0-9]|3[0-2]))?"
+      ip="$REPLY"
+      [[ "$ip" == */* ]] || ip="$ip/24"
+      ! ping -c1 -W1 "${ip%/*}" >/dev/null 2>&1 || die "$(L "Die Adresse ${ip%/*} wird schon benutzt." "The address ${ip%/*} is already in use.")"
+      [[ -n "$vlan" ]] || gw="$(ip -4 route show default | awk 'NR == 1 {print $3}')"
+      [[ -n "$gw" ]] || gw="${ip%.*}.1"
+      ask "$(L "Router (Standard-Gateway)" "Router (default gateway)")" "$gw" "$IPV4"
+      gw="$REPLY"
+    fi
+  else
+    bridge="$(pvesh get "/nodes/$(hostname)/network" --type any_bridge --output-format json \
+      | grep -oE '"iface" ?: ?"[^"]+"' | cut -d'"' -f4 | sort | head -n1)"
+    [[ -n "$bridge" ]] || die "$(L "Keine Netzwerk-Bridge gefunden" "Found no network bridge")"
+  fi
   if [[ "$ip" == dhcp ]]; then
     msg_warn "$(L "Reserviere die IP danach im Router. Zertifikat und Schlüssel gelten nur für diese Adresse." "Reserve this IP in your router afterwards. Certificate and keys are only valid for this address.")"
-  else
-    ! ping -c1 -W1 "${ip%/*}" >/dev/null 2>&1 || die "$(L "Die Adresse ${ip%/*} wird schon benutzt." "The address ${ip%/*} is already in use.")"
-    [[ -n "$vlan" ]] || gw="$(ip -4 route show default | awk 'NR == 1 {print $3}')"
-    ask "$(L "Router (Standard-Gateway)" "Router (default gateway)")" "$gw" "$IPV4"
-    gw="$REPLY"
   fi
   # shellcheck disable=SC2059  # both formats take the same values
-  printf "$(L '\n   Container %s auf %s, Netz %s%s, IP %s\n   Zugriff nur aus deinem Heimnetz\n   Proxmox: lesender API-Token für %s\n\n' \
-    '\n   Container %s on %s, network %s%s, IP %s\n   Access only from your home network\n   Proxmox: read-only API token for %s\n\n')\n" \
-    "$CTID" "$storage" "$bridge" "${vlan:+ (VLAN $vlan)}" "$ip" "$API_USER"
-  yes "$(L "Jetzt einrichten?" "Set it up now?")" || die "$(L "Abgebrochen. Es wurde nichts verändert." "Cancelled. Nothing was changed.")"
+  summary="$(printf "$(L 'Container %s auf %s\nNetz: %s%s, IP: %s%s\nZugriff: nur aus deinem Heimnetz\nProxmox: lesender API-Token für %s\n\nJetzt einrichten?' \
+    'Container %s on %s\nNetwork: %s%s, IP: %s%s\nAccess: home network only\nProxmox: read-only API token for %s\n\nSet it up now?')" \
+    "$CTID" "$storage" "$bridge" "${vlan:+ (VLAN $vlan)}" "$ip" "${gw:+, GW $gw}" "$API_USER")"
+  yes "$summary" || die "$(L "Abgebrochen. Es wurde nichts verändert." "Cancelled. Nothing was changed.")"
   trap cleanup EXIT
 
   run "$(L "Template-Liste aktualisieren" "Update the template list")" pveam update
@@ -355,13 +433,18 @@ MCP_WEB_PORT=8444
 MCP_WEB_CLIENTS=lan
 MCP_LANG=$UI
 EOF
-  printf '\n%s\n' "$(L '   Soll die KI anfragen dürfen, Container und VMs zu starten, zu stoppen und RAM oder CPU zu ändern?
-   Du bestätigst jede Aktion auf der Website. Vor Updates macht sie damit auch Snapshots.
-   Der Schlüssel dafür darf nur das und liegt nicht bei der KI.' \
-'   May the AI ask to start and stop containers and VMs and to change memory or CPU?
-   You confirm every action on the website. It also uses this to make snapshots before updates.
-   The key for this can do nothing else, and the AI does not have it.')"
-  if yes "$(L "Einrichten?" "Set it up?")"; then guest_control || msg_warn "$(L "Nicht eingerichtet. Später im Gateway: pve-mcp guest-control" "Not set up. Later in the gateway: pve-mcp guest-control")"; fi
+  if yes "$(L 'Soll die KI anfragen dürfen, Container und VMs zu starten, zu stoppen und RAM oder CPU zu ändern?
+
+Du bestätigst jede Aktion auf der Website. Vor Updates macht sie damit auch Snapshots.
+Der Schlüssel dafür darf nur das und liegt nicht bei der KI.
+
+Einrichten?' \
+'May the AI ask to start and stop containers and VMs and to change memory or CPU?
+
+You confirm every action on the website. It also uses this to make snapshots before updates.
+The key for this can do nothing else, and the AI does not have it.
+
+Set it up?')"; then guest_control || msg_warn "$(L "Nicht eingerichtet. Später im Gateway: pve-mcp guest-control" "Not set up. Later in the gateway: pve-mcp guest-control")"; fi
   web="$(ct pve-mcp web-password </dev/null)" || die "$(L "Die Website konnte nicht eingerichtet werden: $web" "Cannot set up the website: $web")"
   run "$(L "Dienst starten" "Start the service")" ct systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
   DONE=1
