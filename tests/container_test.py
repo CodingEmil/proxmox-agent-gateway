@@ -10,6 +10,7 @@ The base images are built once in /var/cache/proxmox-mcp-test (delete a folder t
 works on an overlay of them, so nothing a test does survives. Docker and the Proxmox API are not covered.
 """
 import argparse
+import base64
 import hashlib
 import hmac
 import importlib.machinery
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -392,6 +394,28 @@ def check_root_commands(c: Container) -> None:
     c.root("rm -r /srv/demo")
 
 
+def check_upgrade(c: Container) -> None:
+    """`pve-mcp upgrade` replaces the broker through the broker and keeps the rights."""
+    c.root("mkdir -p /srv/gone")
+    c.enroll("--ops", "--protect", "/srv/private", "--protect", "/srv/gone", "--deny-logs")
+    c.root("rm -r /srv/gone")
+    files = {f: (ROOT / f).read_bytes() for f in ("enroll-ct.sh", "ct-ops-broker")}
+    files["ct-ops-broker"] += b"# new version\n"
+    job = {"verb": "upgrade", "files": {k: base64.b64encode(zlib.compress(v)).decode() for k, v in files.items()},
+           "args": ["--mcp-ip", c.host_ip, "--pubkey", (c.tmp / "ai.pub").read_text().strip(), "--protect", "/srv/private",
+                    "--protect", "/srv/gone", "--ops", "--broker-pubkey", (c.tmp / "broker.pub").read_text().strip(), "--deny-logs"]}
+    assert c.broker(verb="start", job=job, request_id="b1" * 8)["error"] == "policy_denied", "upgrade without signature"
+    assert c.approved(job, "b1" * 8)["state"] == "running"
+    res = c.broker(verb="job", job_id="b1" * 8, wait=40)
+    assert res["result"]["exit_code"] == 0, res
+    assert c.root("tail -n 1 /usr/local/sbin/ct-ops-broker").stdout == "# new version\n"
+    assert c.root("cat /etc/ct-ops-broker/approval_key").stdout == APPROVAL_KEY
+    assert c.ai("cat /srv/private/f").returncode != 0 and c.ai("true").returncode == 0
+    cfg = json.loads(c.root("cat /etc/ct-ops-broker/config.json").stdout)
+    assert cfg["deny_logs"] is True and cfg["ops_enabled"] is True, cfg
+    assert not c.root("ls -d /var/lib/ct-ops-broker/ct-ops-upgrade-* 2>/dev/null", check=False).stdout, "temporary files left"
+
+
 def check_network_guard(c: Container) -> None:
     listen = "import socket,time; s=[socket.create_server(('127.0.0.1',p)) for p in (5432,8099)]; time.sleep(60)"
     c.root(f'setsid python3 -c "{listen}" >/dev/null 2>&1 </dev/null & sleep 1; '
@@ -456,7 +480,7 @@ def check_downgrade_and_uninstall(c: Container) -> None:
 
 
 CHECKS = [check_unprivileged, check_home_locked, check_process_cleanup, check_ops, check_restart, check_disk_usage,
-          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands,
+          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands, check_upgrade,
           check_network_guard, check_fixed_actions_only, check_deny_logs_again, check_downgrade_and_uninstall]
 
 

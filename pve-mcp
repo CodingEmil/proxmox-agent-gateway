@@ -40,7 +40,11 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unicodedata
+import urllib.parse
+import urllib.request
+import zlib
 from pathlib import Path
 from typing import NamedTuple
 
@@ -1309,6 +1313,26 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
     return Access(ops, shell, compose, protect, left_open, app_update)
 
 
+def enroll_args(entry: dict) -> list[str]:
+    """Options of enroll-ct.sh for the rights in targets.json."""
+    args = ["--mcp-ip", mcp_ip(), "--pubkey", (CONFIG_DIR / "ai_ops_key.pub").read_text().strip()]
+    for p in entry.get("protect_paths") or []:
+        args += ["--protect", p]
+    if entry["access"] == "ops":
+        args += ["--ops", "--broker-pubkey", (CONFIG_DIR / "broker_key.pub").read_text().strip()]
+        for n, d in valid_compose(entry.get("compose")).items():
+            args += ["--compose", f"{n}={d}"]
+    if entry.get("shell") is False:
+        args.append("--no-shell")
+    if entry.get("app_update") is True:
+        args.append("--app-update")
+    if entry.get("deny_logs"):
+        args.append("--deny-logs")
+    elif entry.get("journal") is True:
+        args.append("--allow-journal")
+    return args
+
+
 def cmd_add(a) -> int:
     for c in a.compose:
         if not COMPOSE_RE.fullmatch(c):
@@ -1356,25 +1380,24 @@ def cmd_add(a) -> int:
             if not ask(f"{paint('?', 'yellow', 'bold')} So einrichten? [J/n] ", default_yes=True):
                 raise CliError("Abgebrochen – nichts eingerichtet.")
 
-        args = ["--remove-enroll-key", "--mcp-ip", mcp_ip(),
-                "--pubkey", (CONFIG_DIR / "ai_ops_key.pub").read_text().strip()]
-        for p in protect:
-            args += ["--protect", p]
+        entry = {
+            "name": name,
+            "host": ip,
+            "access": "ops" if ops else "unprivileged",
+            "deny_logs": bool(deny_logs),
+            "journal": journal,
+            "snapshot_before_change": bool(old.get("snapshot_before_change", False)),
+            "compose": dict(compose) if ops else {},
+            "protect_paths": list(protect),
+            "shell": shell,
+            "open_paths": left_open,
+            "app_update": app_update,
+            "agent": agent_version(OPT_DIR),
+        }
+        args = ["--remove-enroll-key", *enroll_args(entry)]
         for p in old.get("protect_paths") or []:
             if p not in protect:
                 args += ["--unprotect", p]
-        if ops:
-            args += ["--ops", "--broker-pubkey", (CONFIG_DIR / "broker_key.pub").read_text().strip()]
-            for n, d in compose.items():
-                args += ["--compose", f"{n}={d}"]
-        if not shell:
-            args.append("--no-shell")
-        if app_update:
-            args.append("--app-update")
-        if deny_logs:
-            args.append("--deny-logs")
-        elif journal:
-            args.append("--allow-journal")
         step(4, 5, "Container einrichten")
         res = parse_enroll_json(run_enroll_script(remote, args, ops, container_key(vmid) if ops else ""))
     if res["host_key"] != scanned:
@@ -1382,19 +1405,7 @@ def cmd_add(a) -> int:
 
     step(5, 5, "Speichern und prüfen")
     set_known_host(ip, res["host_key"])
-    update_targets(lambda t: t["containers"].update({str(vmid): {
-        "name": name,
-        "host": ip,
-        "access": "ops" if ops else "unprivileged",
-        "deny_logs": bool(deny_logs),
-        "journal": journal,
-        "snapshot_before_change": bool(old.get("snapshot_before_change", False)),
-        "compose": dict(compose) if ops else {},
-        "protect_paths": list(protect),
-        "shell": shell,
-        "open_paths": left_open,
-        "app_update": app_update,
-    }}))
+    update_targets(lambda t: t["containers"].update({str(vmid): entry}))
     ok("Freigabe auf dem Gateway gespeichert")
     rc = cmd_check(argparse.Namespace(vmid=vmid, all=False))
     print("\n" + box([
@@ -1741,6 +1752,283 @@ def cmd_web_password(a) -> int:
     return 0
 
 
+# ==================== Upgrade: gateway first, then the connected containers ====================
+
+REPO = "CodingEmil/proxmox-agent-gateway"
+AGENT_FILES = ("enroll-ct.sh", "ct-ops-broker")
+UNITS = ("proxmox-mcp-web.service", "proxmox-mcp.service", "proxmox-mcp-check.timer")
+INSTALL = {  # file in the repository -> (folder on the gateway, mode). install.sh does the same for a new gateway.
+    **{f: ("/opt/proxmox-mcp", 0o644) for f in ("server.py", "web.py")},
+    **{f: ("/opt/proxmox-mcp/web", 0o644) for f in ("web/index.html", "web/app.js", "web/style.css", "web/icon.svg", "web/inter.woff2")},
+    **{f: ("/opt/proxmox-mcp", 0o755) for f in AGENT_FILES},
+    **{f: ("/usr/local/sbin", 0o755) for f in ("pve-mcp", "proxmox-mcp-filter")},
+    **{f: ("/etc/systemd/system", 0o644) for f in ("proxmox-mcp.service", "proxmox-mcp-web.service", "proxmox-mcp-check.service",
+                                                   "proxmox-mcp-check.timer")},
+}
+
+
+def agent_version(folder: Path) -> str:
+    """Identifies what runs inside the containers."""
+    return hashlib.sha256(b"\0".join((folder / f).read_bytes() for f in AGENT_FILES)).hexdigest()[:12]
+
+
+def fetch(url: str, limit: int) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "pve-mcp"})
+    with urllib.request.urlopen(req, timeout=30) as res:
+        data = res.read(limit + 1)
+    if len(data) > limit:
+        raise CliError(f"Antwort von {urllib.parse.urlsplit(url).netloc} ist zu groß")
+    return data
+
+
+def unpack(data: bytes, dest: Path) -> str:
+    """Write the regular files of a GitHub archive below dest, return its commit."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        commit = str(tar.pax_headers.get("comment", ""))
+        for m in tar:
+            parts = m.name.split("/")[1:]
+            if not m.isreg() or not parts or any(p in ("", ".", "..") for p in parts):
+                continue
+            target = dest.joinpath(*parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(tar.extractfile(m).read())
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or not (dest / "pve-mcp").is_file():
+        raise CliError("Das Archiv von GitHub ist unvollständig")
+    return commit
+
+
+def show_changes(old: str, new: str) -> None:
+    """Best effort: titles of the changes between two versions."""
+    try:
+        data = json.loads(fetch(f"https://api.github.com/repos/{REPO}/compare/{old}...{new}", 5_000_000))
+        titles = [printable(c["commit"]["message"].split("\n")[0])[:100] for c in data["commits"]]
+    except (OSError, ValueError, KeyError, TypeError, CliError):
+        return
+    if titles:
+        print(paint(f"  Neu ({len(titles)}):", "bold"))
+        for title in titles[::-1][:12]:
+            print(f"   • {title}")
+
+
+def install_files(src: Path, root: Path = Path("/")) -> dict[Path, tuple[bytes, int] | None]:
+    """Replace the program files, each one atomically. Returns what was there before."""
+    before: dict[Path, tuple[bytes, int] | None] = {}
+    new = {root / folder.lstrip("/") / Path(name).name: ((src / name).read_bytes(), mode) for name, (folder, mode) in INSTALL.items()}
+    try:
+        for path, (data, mode) in new.items():
+            before[path] = (path.read_bytes(), path.stat().st_mode & 0o777) if path.is_file() else None
+            write_file(path, data, mode)
+    except OSError:
+        restore_files(before)
+        raise
+    return before
+
+
+def write_file(path: Path, data: bytes, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.new")
+    tmp.write_bytes(data)
+    tmp.chmod(mode)
+    os.replace(tmp, path)
+
+
+def restore_files(before: dict[Path, tuple[bytes, int] | None]) -> None:
+    for path, old in before.items():
+        if old is None:
+            path.unlink(missing_ok=True)
+        else:
+            write_file(path, *old)
+
+
+def run_quiet(*args: str, timeout: int = 300) -> str:
+    p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise CliError(f"{' '.join(args[:3])} ist fehlgeschlagen: {printable((p.stderr or p.stdout).strip()[-600:])}")
+    return p.stdout
+
+
+def services_ok(seconds: float = 40) -> str | None:
+    """None if both services answer, otherwise what is wrong."""
+    ctx = ssl.create_default_context(cafile=str(CONFIG_DIR / "mcp-ca.crt"))
+    checks = ((int(os.environ.get("MCP_PORT") or 8443), "POST", "/mcp", (401, 403)), (int(os.environ.get("MCP_WEB_PORT") or 8444), "GET", "/", (200,)))
+    end, problem = time.monotonic() + seconds, ""
+    while time.monotonic() < end:
+        problem = ""
+        for port, method, path, good in checks:
+            try:
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=ctx)
+                conn.request(method, path)
+                status = conn.getresponse().status
+                conn.close()
+                if status not in good:
+                    problem = f"Port {port} antwortet mit HTTP {status}"
+            except (OSError, http.client.HTTPException) as exc:
+                problem = f"Port {port} antwortet nicht ({type(exc).__name__})"
+        if not problem:
+            return None
+        time.sleep(1)
+    return problem
+
+
+def upgrade_gateway(src: Path) -> None:
+    """Install the version in src. Everything goes back to the old state if the services do not come up."""
+    run_quiet(sys.executable, "-B", str(src / "pve-mcp"), "--selftest")
+    ok("Neue Version geprüft")
+    pip = str(OPT_DIR / "bin/pip")
+    packages = run_quiet(pip, "freeze", "--all")
+    new_website = not (CONFIG_DIR / "web_password").is_file()
+    before = install_files(src)
+    try:
+        run_quiet(pip, "install", "-q", "--upgrade", "mcp>=1,<2", "uvicorn", timeout=900)
+        run_quiet("systemctl", "daemon-reload")
+        if new_website:
+            cmd_web_password(argparse.Namespace(ask=False))
+        run_quiet("systemctl", "enable", "--quiet", *UNITS)
+        run_quiet("systemctl", "restart", *UNITS)
+        problem = services_ok()
+        if problem:
+            raise CliError(problem)
+    except (CliError, OSError, subprocess.SubprocessError) as exc:
+        warn(f"Die neue Version läuft nicht: {exc}")
+        info("Stelle die alte Version wieder her ...")
+        restore_files(before)
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as fh:
+            fh.write(packages)
+            fh.flush()
+            for args in ((pip, "install", "-q", "-r", fh.name), ("systemctl", "daemon-reload"),
+                         ("systemctl", "restart", "proxmox-mcp.service")):
+                try:
+                    run_quiet(*args, timeout=900)
+                except (CliError, OSError, subprocess.SubprocessError) as again:
+                    warn(str(again))
+        if not new_website:
+            subprocess.run(["systemctl", "restart", "proxmox-mcp-web.service"], capture_output=True)
+        raise CliError("Update abgebrochen. " + ("Die alte Version läuft wieder." if new_website or services_ok() is None else
+                                                 "Auch die alte Version antwortet nicht, bitte prüfen: pve-mcp doctor")) from exc
+    ok("Gateway aktualisiert, beide Dienste antworten")
+
+
+def signed_job(vmid: int, job: dict) -> dict:
+    """Start request that the broker accepts without the website: only root on the gateway can read the key. See web.py sign()."""
+    rid, expires = secrets.token_hex(8), int(time.time()) + 600
+    text = json.dumps({"id": rid, "job": job, "expires": expires}, sort_keys=True, separators=(",", ":"))
+    mac = hmac.new(container_key(vmid).encode(), text.encode(), hashlib.sha256).hexdigest()
+    return {"verb": "start", "request_id": rid, "job": job, "approval": {"expires": expires, "mac": mac}}
+
+
+def ask_broker(entry: dict, req: dict, timeout: int = 60) -> dict:
+    rc, out = run_capped(ssh_args(CONFIG_DIR / "broker_key", "ai-broker", str(entry["host"]), CONFIG_DIR / "ct_known_hosts"),
+                         json.dumps(req).encode() + b"\n", timeout)
+    try:
+        res = json.loads(out.decode("utf-8", errors="replace"))
+    except ValueError:
+        res = None
+    if rc != 0 or not isinstance(res, dict):
+        raise CliError(f"nicht erreichbar (rc={rc})")
+    if "error" in res:
+        raise CliError(printable(str(res.get("detail") or res["error"]))[:300])
+    return res
+
+
+def upgrade_container(vmid: int, entry: dict) -> None:
+    files = {f: base64.b64encode(zlib.compress((OPT_DIR / f).read_bytes(), 9)).decode() for f in AGENT_FILES}
+    job = {"verb": "upgrade", "files": files, "args": enroll_args(entry)}
+    job_id = ask_broker(entry, signed_job(vmid, job))["job_id"]
+    deadline = time.monotonic() + 900
+    state: dict = {}
+    while state.get("state") != "finished":
+        if state.get("state") == "interrupted" or time.monotonic() > deadline:
+            raise CliError("Das Update im Container wurde nicht fertig")
+        try:
+            state = ask_broker(entry, {"verb": "job", "job_id": job_id, "wait": 30}, 60)
+        except CliError:  # the broker is being replaced right now
+            time.sleep(3)
+    result = state.get("result") if isinstance(state.get("result"), dict) else {}
+    if result.get("exit_code") != 0:
+        text = str(result.get("detail") or result.get("stderr") or result.get("stdout") or "unbekannter Fehler").strip()
+        raise CliError(printable(text.splitlines()[-1] if text else "unbekannter Fehler")[:300])
+    update_targets(lambda t: t["containers"][str(vmid)].update({"agent": agent_version(OPT_DIR)}))
+
+
+def outdated_containers() -> dict[str, dict]:
+    current = agent_version(OPT_DIR)
+    return {k: v for k, v in load_targets()["containers"].items()
+            if isinstance(v, dict) and v.get("access") in ("unprivileged", "ops") and v.get("agent") != current}
+
+
+def upgrade_containers() -> bool:
+    """True if every container is up to date afterwards."""
+    todo = outdated_containers()
+    if not todo:
+        ok("Alle verbundenen Container sind aktuell")
+        return True
+    by_hand = []
+    for vmid, entry in sorted(todo.items(), key=lambda kv: int(kv[0])):
+        name = f"CT {vmid} ({printable(str(entry.get('name') or '?'))})"
+        if entry["access"] != "ops" or not entry.get("agent"):
+            by_hand.append(vmid)  # no broker, or one from before `pve-mcp upgrade` existed
+            continue
+        info(f"{name} wird aktualisiert ...")
+        try:
+            upgrade_container(int(vmid), entry)
+            result = check_one(vmid, load_targets()["containers"][vmid])
+            update_status(lambda s, v=vmid, r=result: s["containers"].update({v: r}))
+            if not result["ok"]:
+                raise CliError("aktualisiert, aber die Prüfung meldet Fehler: pve-mcp check " + vmid)
+            ok(f"{name} ist aktuell")
+        except (CliError, OSError, subprocess.SubprocessError, KeyError) as exc:
+            warn(f"{name}: {exc}")
+            by_hand.append(vmid)
+    if by_hand:
+        print("\n" + box([
+            paint("Diese Container brauchen dich einmal", "yellow", "bold"), "",
+            *(f"  pve-mcp add {v}" for v in by_hand), "",
+            "  Bis dahin gelten dort die bisherigen Rechte, einzelne Aktionen können fehlen.",
+            "  Container mit Wartungsrechten aktualisiert pve-mcp upgrade danach selbst.",
+        ], "yellow"))
+    return not by_hand
+
+
+def cmd_upgrade(a) -> int:
+    version_file = CONFIG_DIR / "version"
+    if a.source:  # second half: this is already the new pve-mcp
+        upgrade_gateway(Path(a.source))
+        atomic_write(version_file, json.dumps({"commit": a.commit, "ref": a.ref, "installed": now_iso()}) + "\n")
+        return 0 if upgrade_containers() else 1
+    installed = read_json(version_file, {}) if version_file.is_file() else {}
+    ref = a.ref or installed.get("ref") or "master"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}", ref) or ".." in ref:
+        raise CliError("Ungültige Version")
+    step(1, 3, "Neue Version suchen")
+    with tempfile.TemporaryDirectory(prefix="pve-mcp-upgrade-") as tmp:
+        try:
+            commit = unpack(fetch(f"https://codeload.github.com/{REPO}/tar.gz/{urllib.parse.quote(ref)}", 50_000_000), Path(tmp))
+        except (OSError, tarfile.TarError) as exc:
+            raise CliError(f"GitHub ist nicht erreichbar oder kennt diese Version nicht: {exc}") from exc
+        old = str(installed.get("commit") or "")
+        is_new = commit != old
+        if is_new:
+            ok(f"Neue Version {commit[:7]}" + (f", installiert ist {old[:7]}" if old else ""))
+            if re.fullmatch(r"[0-9a-f]{40}", old):
+                show_changes(old, commit)
+        else:
+            ok(f"Das Gateway ist aktuell ({commit[:7]})")
+        if a.check:
+            waiting = outdated_containers()
+            if waiting and not is_new:
+                info("Noch nicht aktuell: CT " + ", ".join(sorted(waiting, key=int)))
+            return 0
+        if is_new:
+            if not a.yes and not ask(f"{paint('?', 'yellow', 'bold')} Gateway und verbundene Container jetzt aktualisieren? [J/n] ", default_yes=True):
+                raise CliError("Abgebrochen, es wurde nichts verändert.")
+            step(2, 3, "Gateway aktualisieren")
+            # The new version installs itself, so it knows its own files and steps
+            sys.stdout.flush()
+            return subprocess.run([sys.executable, "-B", f"{tmp}/pve-mcp", "upgrade", "--from", tmp, "--commit", commit, "--ref", ref]).returncode
+    step(3, 3, "Container aktualisieren")
+    return 0 if upgrade_containers() else 1
+
+
 def cmd_doctor(a) -> int:
     checks: list[dict] = []
 
@@ -1886,6 +2174,12 @@ def cmd_doctor(a) -> int:
         target_errs.append(f"targets.json: {exc}")
     add_check("targets_and_known_hosts", "FAIL" if target_errs else "OK",
               "; ".join(target_errs) if target_errs else "targets.json & ct_known_hosts konsistent")
+    try:
+        waiting = sorted(outdated_containers(), key=int)
+        add_check("container_version", "WARN" if waiting else "OK",
+                  f"nicht aktuell: CT {', '.join(waiting)}  →  pve-mcp upgrade" if waiting else "alle verbundenen Container sind aktuell")
+    except (OSError, ValueError) as exc:
+        add_check("container_version", "WARN", f"nicht prüfbar: {exc}")
     if no_journal_answer:
         add_check("log_access", "WARN", f"CT {', '.join(no_journal_answer)}: vor der Journal-Frage eingerichtet, die KI kann noch "
                   "Zugriff auf Logs haben. Für jeden Container erneut ausführen: pve-mcp add <vmid>")
@@ -2681,7 +2975,7 @@ def selftest() -> int:
         # Overview: aligned, plain without color, every command has working --help
         ov = overview(False)
         rows = [l for l in ov.splitlines() if any(l.startswith(f"  {n} ") for g in COMMANDS.values() for n in g)]
-        assert len(rows) == 11 and all(l[20] == " " and l[21] != " " for l in rows), ov
+        assert len(rows) == 12 and all(l[20] == " " and l[21] != " " for l in rows), ov
         assert max(map(len, ov.splitlines())) <= 100 and ANSI_RE.sub("", overview(True)) == ov
         for name in (n for g in COMMANDS.values() for n in g):
             try:
@@ -2710,6 +3004,7 @@ COMMANDS = {
         "unfreeze": ("", "Sperre wieder aufheben"),
     },
     "Gateway einrichten": {
+        "upgrade": ("", "Gateway und alle verbundenen Container aktualisieren"),
         "doctor": ("", "Das ganze Gateway prüfen: Schlüssel, Zertifikate, Dienst, Rechte"),
         "client-config": ("", "KI-Client verbinden: Anleitung oder fertiger Prompt für den Agenten"),
         "web-password": ("", "Website zum Freigeben einrichten oder ihr ein neues Passwort geben"),
@@ -2770,6 +3065,12 @@ def main(argv=None) -> int:
     s.add_argument("--keep-users", action="store_true", help="Nur auf dem Gateway entfernen, Benutzer im Container behalten")
     s = cmds["freeze"]
     s.add_argument("--reason", default="", metavar="TEXT", help="Grund, wird in status angezeigt")
+    s = cmds["upgrade"]
+    s.add_argument("--check", action="store_true", help="Nur nachsehen, ob es etwas Neues gibt")
+    s.add_argument("--yes", action="store_true", help="Ohne Rückfrage aktualisieren")
+    s.add_argument("--ref", metavar="ZWEIG", help="Andere Version statt master, z. B. zum Testen. Gilt auch für spätere Updates")
+    s.add_argument("--from", dest="source", metavar="ORDNER", help="Aus einem Checkout statt von GitHub installieren")
+    s.add_argument("--commit", default="", help=argparse.SUPPRESS)
     s = cmds["web-password"]
     s.add_argument("--ask", action="store_true", help="Passwort selbst wählen statt ein zufälliges zu erzeugen")
     s = cmds["doctor"]
@@ -2792,7 +3093,7 @@ def main(argv=None) -> int:
     global COLOR
     COLOR = use_color()
     err_on = use_color(sys.stderr)
-    if not getattr(a, "json", False) and a.cmd not in ("client-config", "token-help"):
+    if not getattr(a, "json", False) and a.cmd not in ("client-config", "token-help") and not getattr(a, "source", None):
         banner()
     handlers = {
         "status": cmd_status,
@@ -2803,6 +3104,7 @@ def main(argv=None) -> int:
         "unfreeze": cmd_unfreeze,
         "doctor": cmd_doctor,
         "web-password": cmd_web_password,
+        "upgrade": cmd_upgrade,
         "pbs-init": cmd_pbs_init,
         "client-config": cmd_client_config,
         "token-help": cmd_token_help,

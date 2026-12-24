@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 PASSWORD = "test-password"
@@ -218,6 +219,10 @@ def test_signature() -> None:
                  (job, rid, {"expires": now + 9999, "mac": webmod.sign(key, rid, job, now + 9999)}),
                  (job, rid, {"expires": now + 600, "mac": webmod.sign(cli.container_key(121), rid, job, now + 600)})):
         denied(broker.check_approval, *args)
+    with mock.patch.object(cli, "CONFIG_DIR", CREDS):  # `pve-mcp upgrade` signs with the same key
+        req = cli.signed_job(105, {"verb": "upgrade", "files": {}, "args": ["--protect", "/ü"]})
+    broker.check_approval(req["job"], req["request_id"], json.loads(json.dumps(req["approval"])))
+    denied(server.ask_website, "request", id="1" * 16, vmid=105, action={"verb": "upgrade"})
     cfg = {"ops_enabled": True, "app_update": True}
     for verb in broker.SIGNED_VERBS:
         denied(broker.handle_request, {"verb": verb, "command": "id"}, cfg)

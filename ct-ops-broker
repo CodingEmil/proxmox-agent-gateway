@@ -9,6 +9,7 @@ executes safe maintenance verbs (restart, update, plan-update, repair, app-updat
 plan-compose, docker-status, disk-usage, check), and writes one JSON response line to stdout.
 update, repair, app-update and compose pull|up can also run as a job (start, job) in a systemd unit of their own.
 """
+import base64
 import datetime
 import fcntl
 import glob
@@ -19,10 +20,13 @@ import json
 import os
 import re
 import select
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+import zlib
 from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 
@@ -34,7 +38,7 @@ LOCK_FILE = Path("/run/ct-ops-broker.lock")
 JOB_DIR = Path("/var/lib/ct-ops-broker/jobs")
 
 AI_USER = "ai-ops"
-MAX_REQUEST_BYTES = 32_768
+MAX_REQUEST_BYTES = 262_144  # an upgrade carries the new broker
 MAX_CAPTURE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 32_768
 MAX_DIFF_ITEMS = 50
@@ -90,8 +94,8 @@ APP_UPDATE_REFUSALS = {
 LOGIN_ENV = ["env", "-i", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash", "TERM=xterm", "LANG=C.UTF-8",
              "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "DEBIAN_FRONTEND=noninteractive"]
 COMPOSE_VERBS = ("ps", "logs", "pull", "up", "restart")
-# Only with a signature from the website of the gateway, which the MCP server cannot make
-SIGNED_VERBS = ("app-update", "root-exec")
+# Only with a signature from the website or from `pve-mcp upgrade` on the gateway, which the MCP server cannot make
+SIGNED_VERBS = ("app-update", "root-exec", "upgrade")
 JOB_UNIT_PREFIX = "ct-ops-job-"
 DENIED_SERVICES = {
     "ssh.service", "sshd.service",
@@ -578,6 +582,21 @@ def handle_root_exec(cfg: dict, command: str) -> dict:
     return run_change(cfg, "root-exec", [*LOGIN_ENV, "bash", "-c", command], JOB_TIMEOUT_SECONDS)
 
 
+UPGRADE_FILES = ("enroll-ct.sh", "ct-ops-broker")
+
+
+def handle_upgrade(cfg: dict, files: dict, args: list) -> dict:
+    """`pve-mcp upgrade`: run the new enroll-ct.sh with the rights that the admin chose earlier."""
+    if not isinstance(files, dict) or sorted(files) != sorted(UPGRADE_FILES) or not isinstance(args, list) \
+            or not all(isinstance(a, str) and "\x00" not in a for a in args):
+        raise ValueError("Invalid upgrade")
+    with tempfile.TemporaryDirectory(prefix="ct-ops-upgrade-", dir="/var/lib/ct-ops-broker") as tmp:
+        for name in UPGRADE_FILES:
+            Path(tmp, name).write_bytes(zlib.decompress(base64.b64decode(files[name], validate=True)))
+        shutil.copyfile(APPROVAL_KEY, Path(tmp, "approval_key"))
+        return run_change(cfg, "upgrade", [*LOGIN_ENV, "bash", str(Path(tmp, "enroll-ct.sh")), "--skip-missing", *args], JOB_TIMEOUT_SECONDS)
+
+
 def check_approval(job: dict, request_id: str, approval) -> None:
     """The website of the gateway has signed exactly this action for this container. Same text as sign() in web.py."""
     try:
@@ -921,7 +940,7 @@ def handle_start(cfg: dict, job: dict, request_id: str | None, approval=None) ->
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
     if not isinstance(job, dict) or not (
-            job.get("verb") in ("update", "repair", "app-update", "root-exec")
+            job.get("verb") in ("update", "repair", "app-update", "root-exec", "upgrade")
             or job.get("verb") == "compose" and job.get("action") in ("pull", "up")):
         raise ValueError("Only update, repair, app-update, root-exec and compose pull or up can run as a job")
     if request_id is None:
@@ -1020,6 +1039,8 @@ def handle_request(req: dict, cfg: dict) -> dict:
         res = handle_packages(cfg, "repair", REPAIR_SH)
     elif verb in ("app-update", "plan-app-update"):
         res = handle_app_update(cfg, verb == "plan-app-update")
+    elif verb == "upgrade":
+        res = handle_upgrade(cfg, req.get("files"), req.get("args"))
     elif verb == "root-exec":
         res = handle_root_exec(cfg, req.get("command", ""))
     elif verb == "cleanup":

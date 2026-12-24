@@ -347,7 +347,28 @@ On the gateway, verify and pin the reported key as `<target-ip> ssh-ed25519 <key
 
 </details>
 
-After a gateway update, run `pve-mcp web-password` if the website is new, then `pve-mcp add` once more for each connected container. Only then does it get the new broker and the log access you choose. Until then the container keeps the old rules, including journal access it already had. `pve-mcp doctor` lists the containers that are still missing this step.
+### Update everything
+
+```bash
+pve-mcp upgrade
+```
+
+It shows what is new, updates the gateway and then every connected container with maintenance rights. Your rights, locked folders and keys stay as they are. If the new version does not start, the old one comes back by itself. `pve-mcp upgrade --check` only looks.
+
+Containers with `Diagnose` have no maintenance access, so nothing can update them from outside. The command lists them, run `pve-mcp add` there once. `pve-mcp doctor` also shows containers that are not up to date.
+
+<details>
+<summary>Your gateway does not know the command yet</summary>
+
+Run this once in the gateway container:
+
+```bash
+python3 -c "import urllib.request as u; exec(u.urlopen('https://raw.githubusercontent.com/CodingEmil/proxmox-agent-gateway/master/pve-mcp').read())" upgrade
+```
+
+It also sets up the website and prints its password. After that, run `pve-mcp add` once for each connected container. From then on `pve-mcp upgrade` does everything.
+
+</details>
 
 ### All commands
 
@@ -361,6 +382,7 @@ After a gateway update, run `pve-mcp web-password` if the website is new, then `
 | `pve-mcp unfreeze` | Lift the emergency stop |
 | `pve-mcp doctor` | Check the whole gateway |
 | `pve-mcp client-config [APP]` | Connect an AI client: guide or ready-made prompt for the agent |
+| `pve-mcp upgrade` | Update the gateway and all connected containers (`--check` only looks) |
 | `pve-mcp web-password` | Set up the website or give it a new password (`--ask` to choose it yourself) |
 | `pve-mcp token-help` | Print the commands for Proxmox tokens with minimal rights |
 | `pve-mcp pbs-init` | Connect a Proxmox Backup Server (optional, read-only) |
@@ -473,6 +495,8 @@ All changes follow the rules on the [website](#the-website). If one has to wait 
 
 **The AI cannot approve itself.** The website is a separate process with its own user, password and key. The MCP server hands in requests over a Unix socket that offers no way to answer them. For app updates and root commands the website signs the exact action, the container and an expiry time of ten minutes. The broker in the container checks this signature before it starts anything, and each container has a key of its own. So even a compromised MCP server cannot run a root command. The other rules (restarts, system updates, `docker compose up`) are enforced on the gateway. If the website is not running, all changes are refused.
 
+**Updates use the same lock.** `pve-mcp upgrade` runs as root on the gateway, signs the new broker with the key of each container and hands it over through the old one. The MCP server cannot do that. The new version comes from this repository on GitHub over HTTPS, like the installer.
+
 **An approved root command can do everything in that container.** It can read locked folders, and the AI sees the output. The website shows the command exactly as it will run and refuses invisible characters, but it cannot judge it. An AI that controls your signed-in browser could click `Allow` for an app update. Root commands, looser rules and lifting the emergency stop therefore ask for the password again.
 
 **App updates run code from the internet.** `update_app` starts `/usr/bin/update` as root, exactly like you would by typing `update`. It downloads the current script of the community project. The AI can neither choose the script nor pass anything to it, and the broker accepts only an updater of the community scripts that nobody but root can change. Questions get their safe default. An app that insists on an answer has to be updated by hand. The wizard shows the permission in its proposal, `Selbst anpassen` turns it off.
@@ -509,7 +533,7 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 Run from the checkout on Linux or WSL. The standalone CLI check also works without a live cluster.
 
 ```bash
-python3 tests/selfcheck.py          # 18 broker, 15 CLI, 16 server and 3 installer checks
+python3 tests/selfcheck.py          # 18 broker, 16 CLI, 16 server and 3 installer checks
 python3 tests/web_test.py           # Website and approvals over real HTTPS, needs the packages mcp and uvicorn (9 checks)
 pve-mcp --selftest                  # Installed CLI only (14 checks)
 sudo python3 tests/container_test.py  # Real enrollment over SSH in throwaway Debian 12 and 13 containers (about 30 seconds)
@@ -519,12 +543,12 @@ python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (31 t
 | Suite | Coverage |
 |---|---|
 | **Broker · 18** | Disabled operations, protected services and aliases, Compose input and log policy, writable directories, failed parent checks, forbidden verbs, bounded output, stealth-Unicode stripping & `server.py` parity, `request_id` correlation & log-injection rejection, exclusive locking, `plan-update` simulation, NDJSON/array `compose ps` & pre/post `service_diff`, log tail and redaction, crash loop detection, `disk-usage` path policy, cleanup preview and `deny_logs`, jobs, app updates |
-| **CLI · 15** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup, wizard suggestions and log consent |
+| **CLI · 16** | Atomic target and host-key updates, bootstrap restrictions, status rendering, self and privileged guest refusal, enrollment parsing and fingerprints, latest audit lookup, terminal behavior, `FREEZE` fail-closed handling, Anti-SSRF blocked IPs, `client-config` (no bearer leak), `token-help`, PBS setup, wizard suggestions, log consent and upgrade |
 | **Server · 16** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial, disk growth trend, snapshot reuse and job replies |
 | **Website · 9** | Login, cookies, foreign origins and hosts, guessing the password, automatic and approved actions, denial, signatures bound to action, container and time, rules, emergency stop, website not running |
 | **Installer · 3** | `install.sh` copies existing files and writes every required setting, firewall rule for listed clients, all clients and invalid input, temporary key handling |
 | **Live** | Missing bearer rejection, MCP initialization, exact 31-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
-| **Container · 17** | Real `enroll-ct.sh`, SSH and broker: user rights, locked home, process cleanup with parallel connections, journal consent and its withdrawal, crash loop, protected units, bind mounts, cleanup, package repair, locked data folders in a Compose project, jobs, app detection, app updates, signed root commands, network guard, access without a shell, downgrade and uninstall. Not covered: Docker and the Proxmox API |
+| **Container · 18** | Real `enroll-ct.sh`, SSH and broker: user rights, locked home, process cleanup with parallel connections, journal consent and its withdrawal, crash loop, protected units, bind mounts, cleanup, package repair, locked data folders in a Compose project, jobs, app detection, app updates, signed root commands, upgrade, network guard, access without a shell, downgrade and uninstall. Not covered: Docker and the Proxmox API |
 
 `container_test.py` never runs on your Proxmox host or a real container. It needs a Linux machine or WSL with systemd and `apt install systemd-container debootstrap debian-archive-keyring`. The first run downloads the base images to `/var/cache/proxmox-mcp-test` (about 640 MB). `--keep` leaves the containers running for debugging.
 
@@ -541,7 +565,7 @@ Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses lo
 | [env.example](env.example) · [targets.example.json](targets.example.json) | Gateway configuration and per-VMID policy |
 | [tests/selfcheck.py](tests/selfcheck.py) | Offline and live verification |
 | [tests/web_test.py](tests/web_test.py) | Website and approvals end to end |
-| [tests/gateway_test.sh](tests/gateway_test.sh) | Installation and both services under systemd, only on a CI runner |
+| [tests/gateway_test.sh](tests/gateway_test.sh) | Installation, both services under systemd, upgrade and rollback, only on a CI runner |
 | [tests/container_test.py](tests/container_test.py) | Enrollment and broker in real throwaway containers |
 | [assets/render.py](assets/render.py) | Renders the terminal pictures above from the real CLI output |
 

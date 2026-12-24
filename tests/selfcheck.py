@@ -520,7 +520,7 @@ def run_log_consent_test():
         enroll, menu = mock.Mock(side_effect=Reached), mock.Mock(return_value=picked)
         with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
             (Path(td) / "ai_ops_key.pub").write_text("pub")
-            for name, value in (("CONFIG_DIR", Path(td)), ("mcp_ip", lambda: "192.0.2.1"), ("tcp22", lambda _ip: "ok"),
+            for name, value in (("CONFIG_DIR", Path(td)), ("OPT_DIR", ROOT), ("mcp_ip", lambda: "192.0.2.1"), ("tcp22", lambda _ip: "ok"),
                                 ("load_targets", lambda: {"containers": {"110": {"deny_logs": old, "journal": journal}} if old is not None else {}}),
                                 ("inspect_ct", lambda *_a: ("192.0.2.2", "web", {})), ("root_session", session),
                                 ("choose_access", lambda *_a: (False, True, {}, [], [], False)), ("ask", lambda *_a, **_k: True),
@@ -544,6 +544,66 @@ def run_log_consent_test():
     # Preselected answer: "Nein" without consent, "Ja" for a new container or after consent
     assert [flags(False, *a)[1].kwargs["start"] for a in ((False, 0), (None, 0), (False, 0, True), (True, 0))] == [1, 0, 0, 1]
     print("[PASS] 13a. pve-mcp add asks for log access, --yes never opens the journal or lifts a log lock")
+
+
+def run_upgrade_test():
+    import tarfile
+    loader = importlib.machinery.SourceFileLoader("pve_mcp_up", str(ROOT / "pve-mcp"))
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader("pve_mcp_up", loader))
+    loader.exec_module(cli)
+    shipped = re.search(r"^FILES=\(([^)]+)\)$", (ROOT / "install.sh").read_text(encoding="utf-8"), re.M).group(1).split()
+    assert set(shipped) == set(cli.INSTALL), set(shipped) ^ set(cli.INSTALL)
+
+    def archive(files, commit="a" * 40):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": commit}) as tar:
+            for name, kind in files:
+                m = tarfile.TarInfo(name)
+                m.type, m.linkname, m.size = kind, "/etc/passwd" if kind != tarfile.REGTYPE else "", 1 if kind == tarfile.REGTYPE else 0
+                tar.addfile(m, io.BytesIO(b"x") if m.size else None)
+        return buf.getvalue()
+    reg = tarfile.REGTYPE
+    with tempfile.TemporaryDirectory() as td:
+        dest = Path(td) / "a" / "b"
+        dest.mkdir(parents=True)
+        assert cli.unpack(archive([("r/pve-mcp", reg), ("r/web/x", reg), ("r/../../evil", reg), ("/r//evil2", reg), ("r/link", tarfile.SYMTYPE)]), dest) == "a" * 40
+        assert sorted(str(p.relative_to(td)) for p in Path(td).rglob("*") if not p.is_dir()) == ["a/b/pve-mcp", "a/b/web/x"]
+        for bad in (archive([("r/pve-mcp", reg)], "x"), archive([("r/other", reg)])):
+            try:
+                cli.unpack(bad, Path(tempfile.mkdtemp(dir=td)))
+                raise AssertionError("incomplete archive accepted")
+            except cli.CliError:
+                pass
+        # Install and roll back: contents, modes and files that did not exist before
+        root = Path(td) / "root"
+        old = root / "opt/proxmox-mcp/server.py"
+        old.parent.mkdir(parents=True)
+        old.write_text("old")
+        old.chmod(0o600)
+        before = cli.install_files(ROOT, root)
+        assert old.read_bytes() == (ROOT / "server.py").read_bytes() and (root / "usr/local/sbin/pve-mcp").stat().st_mode & 0o777 == 0o755
+        assert (root / "opt/proxmox-mcp/web/index.html").is_file() and len(before) == len(cli.INSTALL)
+        cli.restore_files(before)
+        assert [p for p in root.rglob("*") if p.is_file()] == [old] and old.read_text() == "old" and old.stat().st_mode & 0o777 == 0o600
+        cli.CONFIG_DIR = Path(td)
+        for name in ("ai_ops_key.pub", "broker_key.pub"):
+            (Path(td) / name).write_text(name)
+        with mock.patch.object(cli, "mcp_ip", lambda: "192.0.2.1"):
+            args = cli.enroll_args({"access": "ops", "protect_paths": ["/a b"], "compose": {"x": "/opt/x"}, "shell": False,
+                                    "app_update": True, "journal": True, "deny_logs": True})
+            assert args[4:] == ["--protect", "/a b", "--ops", "--broker-pubkey", "broker_key.pub", "--compose", "x=/opt/x",
+                                "--no-shell", "--app-update", "--deny-logs"], args
+            assert cli.enroll_args({"access": "unprivileged", "journal": True})[4:] == ["--allow-journal"]
+        # Which containers are updated by themselves
+        targets = {"containers": {"1": {"access": "ops", "agent": "old", "host": "h"}, "2": {"access": "ops"}, "3": {"access": "unprivileged", "agent": "old"},
+                                  "4": {"access": "none"}, "5": {"access": "ops", "agent": cli.agent_version(ROOT)}}}
+        done = []
+        with mock.patch.multiple(cli, OPT_DIR=ROOT, load_targets=lambda: targets, upgrade_container=lambda v, e: done.append(v),
+                                 check_one=lambda *_: {"ok": True}, update_status=lambda fn: None), \
+             mock.patch.object(sys, "stdout", io.StringIO()) as out:
+            assert cli.upgrade_containers() is False and done == [1], done
+            assert "pve-mcp add 2" in out.getvalue() and "pve-mcp add 3" in out.getvalue() and "pve-mcp add 5" not in out.getvalue()
+    print("[PASS] 13b. pve-mcp upgrade: archive, file list, rollback, rights of the containers")
 
 
 def run_upid_regex_test():
@@ -1273,6 +1333,7 @@ if __name__ == "__main__":
     run_pve_mcp_selftest()
     if sys.platform == "linux":
         run_log_consent_test()
+        run_upgrade_test()
     run_upid_regex_test()
     run_pbs_offline_tests()
     run_backup_tests()

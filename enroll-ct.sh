@@ -18,6 +18,7 @@ DENY_LOGS=0
 ALLOW_JOURNAL=0
 NO_SHELL=0
 APP_UPDATE=0
+SKIP_MISSING=0
 UNINSTALL=0
 REMOVE_ENROLL_KEY=0
 PROTECT_PATHS=()
@@ -53,6 +54,7 @@ while [[ $# -gt 0 ]]; do
     --allow-journal) ALLOW_JOURNAL=1; shift ;;
     --no-shell) NO_SHELL=1; shift ;;
     --app-update) APP_UPDATE=1; shift ;;
+    --skip-missing) SKIP_MISSING=1; shift ;;  # upgrade: a folder that is gone must not stop it
     --uninstall) UNINSTALL=1; shift ;;
     --remove-enroll-key) REMOVE_ENROLL_KEY=1; shift ;;
     *) die "Unbekanntes Argument: $1" ;;
@@ -314,6 +316,10 @@ for ldir in /var/log/*/; do
   fi
 done
 for ppath in "${PROTECT_PATHS[@]}"; do
+  if [[ ! -e "$ppath" && "$SKIP_MISSING" -eq 1 ]]; then
+    msg_warn "Gibt es nicht mehr: $ppath"
+    continue
+  fi
   if [[ ! -e "$ppath" ]]; then
     die "Geschützter Pfad existiert nicht: $ppath"
   fi
@@ -404,6 +410,8 @@ for item in sys.argv[7].split("\n"):
     if "=" in item:
         k, v = item.split("=", 1)
         compose[k] = v
+        if not os.path.isdir(v):
+            continue
         # Secret sweep
         out = subprocess.check_output(
             ["find", v, "-maxdepth", "2", "-type", "f",

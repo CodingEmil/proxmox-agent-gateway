@@ -41,3 +41,18 @@ pve-mcp unfreeze >/dev/null
 check "pve-mcp unfreeze lifts it" "$(test -e /var/lib/proxmox-mcp-web/FREEZE && echo there || echo gone)" gone
 check "website user cannot read the SSH keys" "$(runuser -u proxmox-mcp-web -- cat /etc/proxmox-mcp/broker_key 2>/dev/null | wc -c)" 0
 nft list table inet proxmox_mcp | grep -q 'dport 8444 ip saddr !=' && echo "[PASS] gateway: firewall covers the website"
+
+# pve-mcp upgrade: a good version is installed, a broken one is rolled back
+new=/tmp/new-version; rm -rf $new; mkdir $new; tar -cz "${FILES[@]/#/./}" | tar -xz -C $new
+echo "# new version" >> $new/server.py
+pve-mcp upgrade --from $new
+check "upgrade installs the new version" "$(tail -n 1 /opt/proxmox-mcp/server.py)" "# new version"
+check "services run after the upgrade" "$(curl "${ca[@]}" -X POST https://127.0.0.1:8443/mcp) $(curl "${ca[@]}" "$web/")" "401 200"
+sed -i '1i raise SystemExit("broken")' $new/server.py
+trap - ERR
+broken=0; pve-mcp upgrade --from $new || broken=$?
+check "broken upgrade reports an error" "$broken" 1
+check "broken upgrade is rolled back" "$(head -n 1 /opt/proxmox-mcp/server.py)" "$(head -n 1 server.py)"
+check "services run after the rollback" "$(curl "${ca[@]}" -X POST https://127.0.0.1:8443/mcp) $(curl "${ca[@]}" "$web/")" "401 200"
+# The real download, without installing it
+check "upgrade --check reads GitHub" "$(pve-mcp upgrade --check | grep -c 'Neue Version [0-9a-f]')" 1
