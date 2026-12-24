@@ -522,6 +522,7 @@ Enable?')"; then host_logs || msg_warn "$(L "Nicht eingerichtet. Später im Gate
 
    $(L "Diese Befehle führst du hier auf dem Host aus:" "Run these commands here on the host:")
    pct exec $CTID -- pve-mcp add                    $(L "Weiteren Container verbinden" "Connect another container")
+   pct exec $CTID -- pve-mcp host-logs              $(L "Proxmox-Host-Journal ein-/ausschalten" "Turn Proxmox host journal on or off")
    pct exec $CTID -- pve-mcp web-password           $(L "Neues Passwort für die Website" "New password for the website")
 
 EOF

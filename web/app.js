@@ -41,6 +41,7 @@ const TEXT = {
     memory: "RAM", cores: "CPU-Kerne", unlimited: "unbegrenzt", afterRestart: "Gilt nach dem nächsten Neustart", guestProblem: "Die Liste der Container und VMs ist nicht aktuell:", others: "Weitere Gäste", power: "Status", on: "Läuft", off: "Aus",
     onlyOutside: "Nicht verbunden: Die KI kommt nicht hinein. Sie sieht nur Status und Auslastung.", connectCt: "Container verbinden", connectCtHow: "Im Gateway-Container ausführen:", noControl: "Start, Stopp, RAM und CPU sind nicht eingerichtet. Im Gateway-Container:",
     connect: "KI verbinden", connectLead: "Kopiere den Prompt und füge ihn in deinen KI-Agenten ein — er richtet die Verbindung selbst ein.",
+    hostLogsTitle: "Proxmox-Host-Journal (optional)", hostLogsText: "Die KI darf auch das Host-Journal lesen (Dienste, Kernel, ZFS, Backups — nur lesend, Geheimnisse geschwärzt). Im Gateway-Container ein- oder ausschalten:",
     copy: "Kopieren", copied: "Kopiert", noAi: "Noch keine KI verbunden", noAiText: "Verbinde zuerst dein KI-Programm, zum Beispiel Claude oder Cursor. Das dauert etwa eine Minute.",
     c_snapshot: "Snapshot vor Änderungen", d_snapshot: "Vor Updates und Root-Befehlen, nach 3 Tagen gelöscht", m_on: "Automatisch", m_off: "Nie", snapNew: "Snapshot {name} erstellt", snapOld: "Snapshot {name} von vor {hours} Stunden genutzt", snapNone: "Ohne Snapshot",
     notify: "Benachrichtigung", notifyLead: "Eine Nachricht aufs Handy, wenn die KI auf dich wartet.", notifyOn: "Einschalten", notifyOff: "Ausschalten",
@@ -91,6 +92,7 @@ const TEXT = {
     memory: "Memory", cores: "CPU cores", unlimited: "unlimited", afterRestart: "Applies after the next restart", guestProblem: "The list of containers and VMs is not up to date:", others: "Other guests", power: "Status", on: "Running", off: "Off",
     onlyOutside: "Not connected: the AI cannot get in. It only sees status and load.", connectCt: "Connect container", connectCtHow: "Run in the gateway container:", noControl: "Start, stop, memory and CPU are not set up. In the gateway container:",
     connect: "Connect AI", connectLead: "Copy the prompt and paste it into your AI agent — it sets up the connection itself.",
+    hostLogsTitle: "Proxmox host journal (optional)", hostLogsText: "The AI can also read the Proxmox host journal (services, kernel, ZFS, backups — read-only, secrets redacted). Turn on or off in the gateway container:",
     copy: "Copy", copied: "Copied", noAi: "No AI connected yet", noAiText: "First connect your AI program, for example Claude or Cursor. It takes about a minute.",
     c_snapshot: "Snapshot before changes", d_snapshot: "Before updates and root commands, deleted after 3 days", m_on: "Automatic", m_off: "Never", snapNew: "Made snapshot {name}", snapOld: "Used snapshot {name} from {hours} hours ago", snapNone: "Without snapshot",
     notify: "Notifications", notifyLead: "A message to your phone when the AI is waiting for you.", notifyOn: "Turn on", notifyOff: "Turn off",
@@ -341,7 +343,10 @@ function connectPage() {
     step ? section(step.title, step.text && h("p", { class: "muted" }, step.text),
       step.code && h("div", { class: "copybox" }, h("pre", { tabindex: "0" }, covered(step.code)),
         h("button", { type: "button", class: "button primary", onclick: (e) => copy(step.code, e) }, icon("copy"), h("span", {}, t("copy")))))
-      : h("div", { class: "bone" })];
+      : h("div", { class: "bone" }),
+    section(t("hostLogsTitle"), h("p", { class: "muted" }, t("hostLogsText")),
+      h("div", { class: "copybox" }, h("pre", { tabindex: "0" }, "pve-mcp host-logs"),
+        h("button", { type: "button", class: "button", onclick: (e) => copy("pve-mcp host-logs", e) }, icon("copy"), h("span", {}, t("copy")))))];
 }
 
 // ---- Notifications ----
