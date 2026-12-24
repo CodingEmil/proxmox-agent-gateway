@@ -34,7 +34,7 @@ This is a private project without guaranteed response times and without a bug bo
 
 ## Known limits
 
-These follow from the design and are described in the [security model](README.md#security-model):
+These follow from the design and are described in the [security model](docs/security.md):
 
 - Anyone with the bearer and network access can use every right you granted.
 - The AI can run any command as the unprivileged user `ai-ops` and read every file that all users can read.
