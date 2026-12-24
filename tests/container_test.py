@@ -80,10 +80,14 @@ class Container:
         for f in ("enroll-ct.sh", "ct-ops-broker"):
             shutil.copy(ROOT / f, self.fs / "opt/enroll" / f)
         (self.fs / "opt/enroll/approval_key").write_text(APPROVAL_KEY)
+        # No name server: sudo looks up its own host name and would wait minutes for one that is out of reach
+        (self.fs / "etc/hosts").write_text(f"127.0.0.1 localhost {self.name}\n")
+        (self.fs / "etc/resolv.conf").unlink(missing_ok=True)
+        (self.fs / "etc/resolv.conf").write_text("")
         self.log = (self.tmp / "boot.log").open("w")
         self.proc = subprocess.Popen(
             ["systemd-nspawn", "-q", "-D", str(self.fs), "-M", self.name, "-b", "--network-veth", "--private-users=no",
-             "--register=no", "--console=pipe", "--link-journal=no"],
+             "--register=no", "--resolv-conf=off", "--console=pipe", "--link-journal=no"],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT)
         self.leader = wait_for(self._find_leader, "container init")
         wait_for(lambda: self.root("systemctl is-system-running", check=False).stdout.strip() in ("running", "degraded"),
