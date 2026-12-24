@@ -367,10 +367,15 @@ def check_deny_logs_again(c: Container) -> None:
     """Re-enrolling with --deny-logs takes the journal away, also from a process that is already running."""
     c.root("runuser -u ai-ops -- setsid journalctl -f >/dev/null 2>&1 </dev/null & sleep 0.5")
     assert c.root("pgrep -u ai-ops journalctl", check=False).returncode == 0, "test setup: no process"
+    c.root("mkdir -p /var/log/immich && echo IMG_1.jpg > /var/log/immich/web.log")
+    c.enroll("--protect", "/srv/private", "--ops", "--allow-journal")
+    assert c.ai("cat /var/log/immich/web.log").returncode == 0, "test setup: log should be readable"
+    c.root("runuser -u ai-ops -- setsid journalctl -f >/dev/null 2>&1 </dev/null & sleep 0.5")
     c.enroll("--protect", "/srv/private", "--ops", "--allow-journal", "--deny-logs")
     assert c.root("pgrep -u ai-ops", check=False).returncode == 1, "old process keeps the journal group"
     assert c.ai("id -Gn").stdout.split() == ["ai-ops"]
     assert "MARKER" not in c.ai("journalctl --no-pager 2>&1").stdout
+    assert c.ai("cat /var/log/immich/web.log").returncode != 0, "log file of an app is readable"
     crash = c.broker(verb="restart", service="crash")
     assert crash["healthy"] is False and "logs" not in crash, crash
     assert "error" in c.broker(verb="cleanup", target="journal", dry_run=False)
@@ -381,6 +386,7 @@ def check_deny_logs_again(c: Container) -> None:
 
 def check_downgrade_and_uninstall(c: Container) -> None:
     c.enroll("--unprotect", "/srv/private")
+    assert c.ai("cat /var/log/immich/web.log").returncode == 0, "log lock not lifted"
     assert c.ai("cat /srv/private/f").stdout == "geheim\n", "lock not lifted"
     assert c.ssh("broker", "ai-broker", stdin="{}\n").returncode == 255, "broker survives the downgrade"
     c.root("mkdir -p /root/.ssh && printf 'ssh-ed25519 AAAA admin\\nssh-ed25519 BBBB pve-mcp-enroll\\n' > /root/.ssh/authorized_keys")

@@ -301,6 +301,16 @@ EOF
 fi
 
 msg_info "Setze ACL-Ordnerschutz ..."
+# Many apps write their own log files, readable for everybody, e.g. /var/log/immich. A "no" to logs covers them too.
+for ldir in /var/log/*/; do
+  ldir="${ldir%/}"
+  [[ -d "$ldir" && ! -L "$ldir" && "$ldir" != /var/log/journal ]] || continue
+  if [[ "$DENY_LOGS" -eq 1 ]]; then
+    setfacl -m u:ai-ops:--- "$ldir" || die "Log-Ordner $ldir kann nicht gesperrt werden"
+  else
+    setfacl -x u:ai-ops "$ldir" 2>/dev/null || true
+  fi
+done
 for ppath in "${PROTECT_PATHS[@]}"; do
   if [[ ! -e "$ppath" ]]; then
     die "Geschützter Pfad existiert nicht: $ppath"

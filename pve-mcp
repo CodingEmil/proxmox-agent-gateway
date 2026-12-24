@@ -911,6 +911,7 @@ APPS = [
 ]
 DATABASE_IMAGE_RE = re.compile(r"(?i)(postgres|pgvecto|mariadb|mysql|mongo|redis|valkey|influxdb|couchdb|clickhouse)")
 DATABASE_DIRS = ("/var/lib/postgresql", "/var/lib/mysql", "/var/lib/mongodb", "/var/lib/redis", "/var/lib/influxdb")
+KNOWN_DIRS = {"/opt/staging": "Zwischenspeicher für Updates"}  # community scripts build libraries here, with test images
 NATIVE_DIRS = tuple(d for _, _, dirs, _ in APPS for d in dirs) + DATABASE_DIRS
 
 
@@ -992,6 +993,10 @@ def folder_choices(scan: dict, mounts: list[str], old: list[str], compose: list[
 
     def content(path: str) -> str:
         f = folders[path]
+        if path == "/root" or path.startswith("/home/") and path.count("/") == 2:  # caches there say nothing
+            return "Benutzerordner"
+        if path in KNOWN_DIRS:
+            return KNOWN_DIRS[path]
         if path in used and not (used[path].startswith("Daten von") and f["content"]):
             return used[path]
         if f["content"]:
@@ -1000,7 +1005,6 @@ def folder_choices(scan: dict, mounts: list[str], old: list[str], compose: list[
             return "Datenbank"
         app = next((a[0] for a in APPS if path in a[2]), None)
         return (f"Daten von {app}" if app else "Eingebundener Speicher" if path in mounts
-                else "Benutzerordner" if path == "/root" or path.startswith("/home/")
                 else "Passwörter oder Schlüssel" if f["secret"] else "App-Daten")
 
     for path in dict.fromkeys(mounts + old):
@@ -1138,17 +1142,27 @@ def level_name(ops: bool, shell: bool) -> str:
     return LEVELS[0 if not ops else 1 if shell else 2][0]
 
 
-def summary_lines(apps: list[str], ops: bool, shell: bool, compose: dict, rows: list[tuple[str, str]], limit: int = 12) -> list[str]:
+def native_apps(scan: dict) -> list[str]:
+    """Known apps that do not run in Docker, e.g. from a community script: no fixed action can update them yet."""
+    docker = {a[0] for a in map(app_of_image, scan["images"]) if a}
+    return [n for n in find_apps(scan) if n not in docker]
+
+
+def summary_lines(apps: list[str], ops: bool, shell: bool, compose: dict, rows: list[tuple[str, str]], limit: int = 12,
+                  native: list[str] | tuple = ()) -> list[str]:
     """The recommendation in plain words. rows = (path, content)."""
-    can = (["Status sehen, Dienste neu starten, Updates installieren"] if ops else ["Status sehen"]) + (
+    can = (["Status sehen, Dienste neu starten, Systemupdates installieren"] if ops else ["Status sehen"]) + (
         ["Eigene Befehle ohne root ausführen"] if shell else ["Keine eigenen Befehle"])
     if compose:
         can.append("Docker-Apps verwalten: " + ", ".join(compose))
     if compose:
         rows = [*rows, ("Passwort-Dateien (.env, *.key, *.pem)", "Passwörter")]
+    rows = [(p, c.split(", ")[0]) for p, c in rows]  # notes such as "already protected" are for the long list
     width = min(34, max((cells(c) for _, c in rows), default=0))
     lines = [paint(" und ".join(apps) + " erkannt" if apps else "Vorschlag für diesen Container", "bold"), "",
-             paint("Die KI darf", "green", "bold"), *[f"  {c}" for c in can], "", paint("Gesperrt", "yellow", "bold")]
+             paint("Die KI darf", "green", "bold"), *[f"  {c}" for c in can],
+             *([f"  Noch nicht möglich: {', '.join(native)} selbst aktualisieren"] if ops and native else []),
+             "", paint("Gesperrt", "yellow", "bold")]
     lines += [f"  {clip(c, width)}{' ' * (width - cells(clip(c, width)))}  {paint(p, 'dim')}" for p, c in rows[:limit]]
     if len(rows) > limit:
         lines.append(f"  und {len(rows) - limit} weitere Ordner")
@@ -1188,7 +1202,7 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
     custom = False
     if interactive:
         rows = [items[i] for i in sorted(locked)] + [(p, "Nicht einzeln sperrbar") for p in unlockable if not shell]
-        print("\n" + box(summary_lines(apps, ops, shell, compose, rows), "cyan"))
+        print("\n" + box(summary_lines(apps, ops, shell, compose, rows, native=native_apps(scan)), "cyan"))
         if unlockable:
             warn("Nicht sperrbar, z. B. Speicher vom Proxmox-Host oder NAS: " + ", ".join(unlockable))
             print(paint("  Darum schlage ich einen Zugang ohne eigene Befehle vor. Dann kommt die KI dort nicht hin." if not shell else
@@ -2489,6 +2503,13 @@ def selftest() -> int:
                                   ("vaultwarden/server:latest", "/data", "Passwort-Tresor"), ("mariadb:11", "/var/lib/mysql", "db"),
                                   ("ghcr.io/x/thing:1", "/x", "Daten von thing"), ("immich-server", "/etc/x", "Daten von Immich")):
             assert docker_content(image, dest) == want, (image, dest, docker_content(image, dest))
+        native = parse_scan(d("/opt/immich", kind="photos") + d("/opt/staging", kind="photos") + d("/root", mode=700, kind="db")
+                            + d("/var/lib/postgresql"))
+        items, _, _, _ = folder_choices(native, [], [], [])
+        assert dict(items) == {"/opt/immich": "Fotos und Videos", "/opt/staging": "Zwischenspeicher für Updates",
+                               "/root": "Benutzerordner, schon durch Linux-Rechte geschützt", "/var/lib/postgresql": "Datenbank"}, items
+        text = "\n".join(summary_lines(["Immich"], True, True, {}, items, native=native_apps(native)))
+        assert "Immich selbst aktualisieren" in text and "schon durch" not in text and native_apps(scan) == [], text
         assert "Immich erkannt" in summary_lines(["Immich"], True, True, {"immich": "/opt/immich"}, [("/x", "Fotos")])[0]
         entry = {"open_paths": ["/opt/web"], "compose": {"immich": "/opt/immich"}}
         out = "O\t/opt/web\nO\t/opt/web/a\nO\t/opt/immich\nO\t/opt/immich/new\nO\t/srv/x\nO\t/srv/x/y\nO\tbad\nnoise\n"
