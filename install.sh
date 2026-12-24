@@ -340,8 +340,8 @@ main() {
   UI="$REPLY"
   if [[ "${1:-}" == uninstall ]]; then uninstall "${2:-}"; return; fi
 
-  host_ip="$(getent ahostsv4 "$(hostname)" | awk '$1 !~ /^127\./ {print $1; exit}')" || true
-  [[ -n "$host_ip" ]] || host_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | cut -d' ' -f2)" \
+  host_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | cut -d' ' -f2)" || true
+  [[ -n "$host_ip" ]] || host_ip="$(getent ahostsv4 "$(hostname)" | awk '$1 !~ /^127\./ {print $1; exit}')" \
     || die "$(L "Die IP des Proxmox-Hosts ist nicht lesbar." "Cannot find the IP of the Proxmox host.")"
   # pveproxy serves the custom certificate if there is one
   cert=/etc/pve/local/pveproxy-ssl.pem
@@ -399,9 +399,9 @@ main() {
   ask_password "$(L "Root-Passwort für die Container-Konsole (optional, leer = keins)" "Root password for the container console (optional, empty = none)")"
   root_pw="$REPLY"
   # shellcheck disable=SC2059  # both formats take the same values
-  summary="$(printf "$(L 'Container %s auf %s\nNetz: %s%s, IP: %s%s\nZugriff: nur aus deinem Heimnetz\nProxmox: lesender API-Token für %s\n\nJetzt einrichten?' \
-    'Container %s on %s\nNetwork: %s%s, IP: %s%s\nAccess: home network only\nProxmox: read-only API token for %s\n\nSet it up now?')" \
-    "$CTID" "$storage" "$bridge" "${vlan:+ (VLAN $vlan)}" "$ip" "${gw:+, GW $gw}" "$API_USER")"
+  summary="$(printf "$(L 'Container %s auf %s\nNetz: %s%s, IP: %s%s\nProxmox-Host: %s (lesender API-Token für %s)\nZugriff: nur aus deinem Heimnetz\n\nJetzt einrichten?' \
+    'Container %s on %s\nNetwork: %s%s, IP: %s%s\nProxmox host: %s (read-only API token for %s)\nAccess: home network only\n\nSet it up now?')" \
+    "$CTID" "$storage" "$bridge" "${vlan:+ (VLAN $vlan)}" "$ip" "${gw:+, GW $gw}" "$host_ip" "$API_USER")"
   yes "$summary" || die "$(L "Abgebrochen. Es wurde nichts verändert." "Cancelled. Nothing was changed.")"
   trap cleanup EXIT
 
