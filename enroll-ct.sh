@@ -380,6 +380,15 @@ EOF
 
   install_authorized_key ai-broker "$(printf 'from="%s",restrict,command="/usr/bin/sudo -n /usr/local/sbin/ct-ops-broker" %s' "$MCP_IP" "$BROKER_PUBKEY")"
 
+  # Signatures of the website are checked with this key. It is only valid for this container.
+  install -d -m 0755 -o root -g root /etc/ct-ops-broker
+  if [[ -f "$SCRIPT_DIR/approval_key" ]]; then
+    install -m 0600 -o root -g root "$SCRIPT_DIR/approval_key" /etc/ct-ops-broker/approval_key
+    msg_ok "Schlüssel für Freigaben installiert"
+  else
+    msg_warn "approval_key fehlt: App-Updates und Root-Befehle sind hier nicht möglich"
+  fi
+
   # Secret-sweep compose dirs + write /etc/ct-ops-broker/config.json
   install -d -m 0755 -o root -g root /etc/ct-ops-broker
   python3 - "$ENABLE_OPS" "$DENY_LOGS" "$ALLOW_JOURNAL" "$NO_SHELL" "$APP_UPDATE" "$(printf '%s\n' "${PROTECT_PATHS[@]}")" "$(printf '%s\n' "${COMPOSE_ENTRIES[@]}")" <<'PY'

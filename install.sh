@@ -9,7 +9,8 @@ set -euo pipefail
 export LC_ALL=C.UTF-8
 
 TARBALL=https://github.com/CodingEmil/proxmox-agent-gateway/archive/refs/heads/master.tar.gz
-FILES=(server.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer)
+FILES=(server.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer
+  web.py web/index.html web/app.js web/style.css web/icon.svg proxmox-mcp-web.service)
 API_USER=ai-agent@pve
 PORT=8443
 OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
@@ -82,11 +83,13 @@ install -d -m 0755 /etc/proxmox-mcp /opt/proxmox-mcp
 python3 -m venv /opt/proxmox-mcp
 /opt/proxmox-mcp/bin/pip install -q "mcp>=1,<2" uvicorn
 cd /root/proxmox-mcp-src
-install -m 0644 server.py /opt/proxmox-mcp/
+install -d -m 0755 /opt/proxmox-mcp/web
+install -m 0644 server.py web.py /opt/proxmox-mcp/
+install -m 0644 web/index.html web/app.js web/style.css web/icon.svg /opt/proxmox-mcp/web/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
 ln -sf /usr/local/sbin/pve-mcp /usr/bin/pve-mcp   # `pct enter` has no /usr/local/sbin in PATH
-install -m 0644 proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer /etc/systemd/system/
+install -m 0644 proxmox-mcp.service proxmox-mcp-web.service proxmox-mcp-check.service proxmox-mcp-check.timer /etc/systemd/system/
 echo "[[ \$- == *i* ]] && timeout --foreground 10 pve-mcp status" >> /root/.bashrc
 rm -rf /root/proxmox-mcp-src
 
@@ -186,7 +189,7 @@ cleanup() {
 
 # Wrapped in main() so that an incomplete download never runs half a script
 main() {
-  local host_ip cert sni storage tmpl_storage template bridge vlan ip gw="" net clients secret i client="${SSH_CLIENT:-}"
+  local host_ip cert sni storage tmpl_storage template bridge vlan ip gw="" net clients secret i client="${SSH_CLIENT:-}" web
 
   printf '\n%s╭%s╮%s\n   %sProxmox MCP%s  •  Gateway einrichten\n%s╰%s╯%s\n\n' \
     "$BL" "$RULE" "$CL" "$BD" "$CL" "$BL" "$RULE" "$CL"
@@ -290,7 +293,10 @@ MCP_HOST_IP=$ip
 MCP_PORT=$PORT
 MCP_ALLOWED_HOSTS=$ip:$PORT,127.0.0.1:$PORT,localhost:$PORT
 MCP_ALLOWED_CLIENTS=$clients
+MCP_WEB_PORT=8444
+MCP_WEB_CLIENTS=lan
 EOF
+  web="$(ct pve-mcp web-password </dev/null)" || die "Die Website konnte nicht eingerichtet werden: $web"
   run "Dienst starten" ct systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
   DONE=1
 
@@ -306,6 +312,7 @@ EOF
     ct pve-mcp client-config || msg_warn "Übersprungen. Später: pct exec $CTID -- pve-mcp client-config"
   fi
 
+  printf '\n%s\n' "$web"
   cat <<EOF
 
  ${GN}✓${CL} ${BD}Fertig.${CL} Das Gateway läuft auf ${BL}https://$ip:$PORT/mcp${CL}
@@ -314,6 +321,7 @@ EOF
    pct exec $CTID -- cat /etc/proxmox-mcp/bearer    Passwort für den KI-Client anzeigen, geheim halten
    pct exec $CTID -- pve-mcp client-config          Weiteren KI-Client verbinden
    pct exec $CTID -- pve-mcp add                    Weiteren Container verbinden
+   pct exec $CTID -- pve-mcp web-password           Neues Passwort für die Website
 
 EOF
 }

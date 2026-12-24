@@ -22,12 +22,14 @@ import contextlib
 import datetime
 import getpass
 import hashlib
+import hmac
 import http.client
 import io
 import ipaddress
 import json
 import os
 import re
+import secrets
 import shlex
 import select
 import shutil
@@ -89,6 +91,7 @@ BOOTSTRAP_TTL_MIN = 15
 
 HOST_KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]+={0,3}$")
 # Same limits as enroll-ct.sh: absolute, no control characters, quotes or backslashes
+WEB_STATE = Path("/var/lib/proxmox-mcp-web")
 SAFE_PATH_RE = re.compile(r'^/[^\x00-\x1f\x7f-\x9f"\\]+$')
 IMAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}")
 COMPOSE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}=/[^\s]*$")
@@ -567,7 +570,12 @@ def cluster_blocked_ips() -> frozenset[str]:
 
 
 def freeze_info() -> dict:
-    path = CONFIG_DIR / "FREEZE"
+    """The emergency stop has two switches: `pve-mcp freeze` and the website."""
+    cli = read_freeze(CONFIG_DIR / "FREEZE")
+    return cli if cli["frozen"] else read_freeze(WEB_STATE / "FREEZE")
+
+
+def read_freeze(path: Path) -> dict:
     try:
         os.stat(path)
     except FileNotFoundError:
@@ -750,7 +758,16 @@ def printable(text: str) -> str:
     return re.sub(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]", "", ANSI_RE.sub("", text))
 
 
-def run_enroll_script(remote, enroll_args: list[str], with_broker: bool) -> str:
+def container_key(vmid: int) -> str:
+    """Checks approvals of the website inside this container only. Same in web.py."""
+    try:
+        master = (CONFIG_DIR / "approval_key").read_bytes().strip()
+    except OSError:
+        raise CliError("Die Website ist noch nicht eingerichtet. Zuerst: pve-mcp web-password") from None
+    return hmac.new(master, f"ct:{vmid}".encode(), hashlib.sha256).hexdigest()
+
+
+def run_enroll_script(remote, enroll_args: list[str], with_broker: bool, approval_key: str = "") -> str:
     """Push enroll-ct.sh (and the broker) over SSH and run it. Shows only results, on failure the tail."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -760,6 +777,10 @@ def run_enroll_script(remote, enroll_args: list[str], with_broker: bool) -> str:
             ti.mode, ti.uid, ti.gid, ti.uname, ti.gname = 0o755, 0, 0, "root", "root"
             with src.open("rb") as fh:
                 tar.addfile(ti, fh)
+        if approval_key:  # as a file: arguments are visible to every process in the container
+            ti = tarfile.TarInfo("approval_key")
+            ti.mode, ti.size = 0o600, len(approval_key)
+            tar.addfile(ti, io.BytesIO(approval_key.encode()))
     cmd = ('d=$(mktemp -d) && tar -xf - -C "$d" && "$d"/enroll-ct.sh '
            + " ".join(shlex.quote(a) for a in enroll_args)
            + '; rc=$?; rm -rf "$d"; exit $rc')
@@ -1355,7 +1376,7 @@ def cmd_add(a) -> int:
         elif journal:
             args.append("--allow-journal")
         step(4, 5, "Container einrichten")
-        res = parse_enroll_json(run_enroll_script(remote, args, ops))
+        res = parse_enroll_json(run_enroll_script(remote, args, ops, container_key(vmid) if ops else ""))
     if res["host_key"] != scanned:
         raise CliError("Hostkey aus ENROLL_JSON weicht vom bestätigten Hostkey ab – nichts gespeichert!")
 
@@ -1663,18 +1684,60 @@ def cmd_freeze(a) -> int:
 
 
 def cmd_unfreeze(_a) -> int:
-    path = CONFIG_DIR / "FREEZE"
     existed = False
-    try:
-        path.unlink()
-        existed = True
-    except FileNotFoundError:
-        pass
+    for path in (CONFIG_DIR / "FREEZE", WEB_STATE / "FREEZE"):
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+            existed = True
     _syslog(f"FREEZE disabled existed={existed}")
     if existed:
         ok("FREEZE aufgehoben – CT-SSH- und Broker-Tools sind wieder freigegeben.")
     else:
         info("FREEZE war nicht aktiv.")
+    return 0
+
+
+def web_url() -> str:
+    return f"https://{mcp_ip()}:{os.environ.get('MCP_WEB_PORT') or '8444'}"
+
+
+def hash_password(password: str) -> str:
+    """Checked by check_password() in web.py."""
+    salt = os.urandom(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2 ** 14, r=8, p=1)
+    return f"scrypt${base64.b64encode(salt).decode()}${base64.b64encode(digest).decode()}\n"
+
+
+def new_password() -> str:
+    """Easy to type on a phone: 4 groups of 4, about 79 bits, no characters that look alike."""
+    return "-".join("".join(secrets.choice("abcdefghijkmnpqrstuvwxyz23456789") for _ in range(4)) for _ in range(4))
+
+
+def cmd_web_password(a) -> int:
+    """Also sets up the website on a gateway that was installed before it existed."""
+    password = new_password()
+    if a.ask:
+        password = getpass.getpass("Neues Passwort für die Website (mindestens 10 Zeichen): ")
+        if len(password) < 10 or len(password) > 200:
+            raise CliError("Das Passwort braucht 10 bis 200 Zeichen")
+        if getpass.getpass("Noch einmal: ") != password:
+            raise CliError("Die beiden Eingaben sind verschieden")
+    if subprocess.run(["id", "proxmox-mcp-web"], capture_output=True).returncode != 0:
+        subprocess.run(["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "proxmox-mcp-web"],
+                       check=True, capture_output=True)
+    if not (CONFIG_DIR / "approval_key").is_file():
+        atomic_write(CONFIG_DIR / "approval_key", secrets.token_hex(32) + "\n", 0o600)
+    (CONFIG_DIR / "web_password").unlink(missing_ok=True)  # atomic_write keeps the mode of an existing file
+    atomic_write(CONFIG_DIR / "web_password", hash_password(password), 0o600)
+    subprocess.run(["systemctl", "enable", "--quiet", "proxmox-mcp-web.service"], check=True, capture_output=True)
+    subprocess.run(["systemctl", "restart", "proxmox-mcp-web.service"], check=True, capture_output=True)
+    print(box([
+        paint("Website zum Freigeben", "bold"), "",
+        f"  Adresse    {paint(web_url(), 'cyan')}",
+        *([] if a.ask else [f"  Passwort   {paint(password, 'green', 'bold')}"]), "",
+        "  Der Browser warnt beim ersten Aufruf, weil das Zertifikat von diesem Gateway stammt.",
+        "  Gib das Passwort nie der KI. Neues Passwort: pve-mcp web-password",
+    ], "cyan"))
     return 0
 
 
@@ -1685,7 +1748,7 @@ def cmd_doctor(a) -> int:
         checks.append({"check": name, "status": status, "detail": detail})
 
     # 1. Secret files (root-owned, not group/world readable)
-    secret_files = ("token", "bearer", "server.key", "ai_ops_key", "broker_key")
+    secret_files = ("token", "bearer", "server.key", "ai_ops_key", "broker_key", "approval_key", "web_password")
     bad_secrets = []
     for fname in secret_files:
         p = CONFIG_DIR / fname
@@ -1696,7 +1759,7 @@ def cmd_doctor(a) -> int:
         if st.st_uid != 0 or (st.st_mode & 0o077):
             bad_secrets.append(f"{fname}: uid={st.st_uid} mode={oct(st.st_mode & 0o777)}")
     add_check("secret_files", "FAIL" if bad_secrets else "OK",
-              "; ".join(bad_secrets) if bad_secrets else "alle 5 Geheimnisse root-only (0600)")
+              "; ".join(bad_secrets) if bad_secrets else f"alle {len(secret_files)} Geheimnisse root-only (0600)")
 
     # 2. Public config / certs
     missing_pub = [f for f in ("pve.pem", "server.crt", "env") if not (CONFIG_DIR / f).is_file()]
@@ -1833,13 +1896,14 @@ def cmd_doctor(a) -> int:
         add_check("snap_token", "OK", "snap_token vorhanden")
 
     # 5. systemd service
-    try:
-        rc_svc = subprocess.run(["systemctl", "is-active", "--quiet", "proxmox-mcp.service"],
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=5).returncode
-        add_check("systemd_service", "OK" if rc_svc == 0 else "FAIL",
-                  "proxmox-mcp.service aktiv" if rc_svc == 0 else "proxmox-mcp.service nicht aktiv")
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        add_check("systemd_service", "FAIL", f"systemctl nicht ausführbar: {exc}")
+    for check, unit in (("systemd_service", "proxmox-mcp.service"), ("website", "proxmox-mcp-web.service")):
+        try:
+            rc_svc = subprocess.run(["systemctl", "is-active", "--quiet", unit],
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=5).returncode
+            hint = "" if check != "website" else f", {web_url()}" if rc_svc == 0 else ", einrichten: pve-mcp web-password"
+            add_check(check, "OK" if rc_svc == 0 else "FAIL", f"{unit} {'aktiv' if rc_svc == 0 else 'nicht aktiv'}{hint}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            add_check(check, "FAIL", f"systemctl nicht ausführbar: {exc}")
 
     # 6. Loopback MCP HTTPS 401/403 without bearer
     port = int(os.environ.get("MCP_PORT", "8443"))
@@ -2617,7 +2681,7 @@ def selftest() -> int:
         # Overview: aligned, plain without color, every command has working --help
         ov = overview(False)
         rows = [l for l in ov.splitlines() if any(l.startswith(f"  {n} ") for g in COMMANDS.values() for n in g)]
-        assert len(rows) == 10 and all(l[20] == " " and l[21] != " " for l in rows), ov
+        assert len(rows) == 11 and all(l[20] == " " and l[21] != " " for l in rows), ov
         assert max(map(len, ov.splitlines())) <= 100 and ANSI_RE.sub("", overview(True)) == ov
         for name in (n for g in COMMANDS.values() for n in g):
             try:
@@ -2648,6 +2712,7 @@ COMMANDS = {
     "Gateway einrichten": {
         "doctor": ("", "Das ganze Gateway prüfen: Schlüssel, Zertifikate, Dienst, Rechte"),
         "client-config": ("", "KI-Client verbinden: Anleitung oder fertiger Prompt für den Agenten"),
+        "web-password": ("", "Website zum Freigeben einrichten oder ihr ein neues Passwort geben"),
         "token-help": ("", "Befehle für einen Proxmox-API-Token mit minimalen Rechten anzeigen"),
         "pbs-init": ("", "Proxmox Backup Server anbinden (optional, nur lesend)"),
     },
@@ -2705,6 +2770,8 @@ def main(argv=None) -> int:
     s.add_argument("--keep-users", action="store_true", help="Nur auf dem Gateway entfernen, Benutzer im Container behalten")
     s = cmds["freeze"]
     s.add_argument("--reason", default="", metavar="TEXT", help="Grund, wird in status angezeigt")
+    s = cmds["web-password"]
+    s.add_argument("--ask", action="store_true", help="Passwort selbst wählen statt ein zufälliges zu erzeugen")
     s = cmds["doctor"]
     s.add_argument("--json", action="store_true", help="Ausgabe als JSON für Skripte")
     s = cmds["client-config"]
@@ -2735,6 +2802,7 @@ def main(argv=None) -> int:
         "freeze": cmd_freeze,
         "unfreeze": cmd_unfreeze,
         "doctor": cmd_doctor,
+        "web-password": cmd_web_password,
         "pbs-init": cmd_pbs_init,
         "client-config": cmd_client_config,
         "token-help": cmd_token_help,

@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import select
+import socket
 import ssl
 import statistics
 import subprocess
@@ -30,6 +31,10 @@ CONFIG = Path(os.environ.get("PVE_AGENT_CONFIG_DIR", "/etc/proxmox-mcp"))
 CREDS = Path(os.environ["CREDENTIALS_DIRECTORY"])
 STATE_DIR = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/proxmox-mcp"))
 AUDIT_LOG = STATE_DIR / "audit.jsonl"
+
+WEB_STATE = Path("/var/lib/proxmox-mcp-web")
+WEB_SOCKET = os.environ.get("MCP_WEB_SOCKET", "/run/proxmox-mcp-web/requests.sock")
+WEB_URL = f"https://{os.environ.get('MCP_HOST_IP', '127.0.0.1').strip()}:{os.environ.get('MCP_WEB_PORT') or '8444'}"
 
 PVE_HOST = os.environ.get("PVE_HOST", "192.0.2.10")
 PVE_PORT = int((os.environ.get("PVE_PORT") or "8006").strip() or "8006")
@@ -177,6 +182,23 @@ def sanitize_value(value: Any, depth: int = 0) -> Any:
     return sanitize_text(str(value), 256)
 
 
+def ask_website(op: str, timeout: float = 5, **fields) -> dict[str, Any]:
+    """One question to the website process (web.py). It decides, this process only asks."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(WEB_SOCKET)
+            conn.sendall(json.dumps({"op": op, **fields}).encode() + b"\n")
+            with conn.makefile("rb") as fh:
+                res = json.loads(fh.readline(1_000_000))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("The approval service of the gateway does not answer. The admin should check: "
+                           f"systemctl status proxmox-mcp-web ({type(exc).__name__})") from exc
+    if "error" in res:
+        raise RuntimeError(f"Approval service: {sanitize_text(str(res['error']), 300)}")
+    return res
+
+
 def audit(verb: str, vmid: int | None, ok: bool, detail: dict | None = None,
           request_id: str | None = None) -> None:
     entry = {
@@ -193,11 +215,18 @@ def audit(verb: str, vmid: int | None, ok: bool, detail: dict | None = None,
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError:
         pass
+    with contextlib.suppress(RuntimeError):  # history on the website, the log file above is the record
+        ask_website("event", timeout=2, verb=verb, vmid=vmid, ok=ok, detail=entry["detail"])
 
 
 def freeze_state() -> dict[str, Any]:
-    """Fail-closed check for /etc/proxmox-mcp/FREEZE (never uses Path.exists())."""
-    path = CONFIG / "FREEZE"
+    """The emergency stop has two switches: `pve-mcp freeze` and the website."""
+    cli = read_freeze(CONFIG / "FREEZE")
+    return cli if cli["frozen"] else read_freeze(WEB_STATE / "FREEZE")
+
+
+def read_freeze(path: Path) -> dict[str, Any]:
+    """Fail-closed (never uses Path.exists())."""
     try:
         os.stat(path)
     except FileNotFoundError:
@@ -222,7 +251,7 @@ def require_not_frozen(verb: str, vmid: int | None, request_id: str | None = Non
     if st["frozen"]:
         audit("denied:frozen", vmid, False, {"verb": verb, "reason": st["reason"]}, request_id=request_id)
         detail = f": {st['reason']}" if st["reason"] else ""
-        raise PermissionError(f"Gateway is FROZEN (/etc/proxmox-mcp/FREEZE active){detail}")
+        raise PermissionError(f"Gateway is FROZEN (emergency stop by the admin){detail}")
 
 
 def run_bounded(args: list[str], timeout: int = 75, input_bytes: bytes | None = None,
@@ -1949,47 +1978,177 @@ def job_reply(vmid: int, res: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
-def run_job(vmid: int, entry: dict, targets: dict, verb: str, job: dict[str, Any], label: str,
-            request_id: str) -> dict[str, Any]:
+JOB_VERBS = ("update", "repair", "app-update", "root-exec")
+
+
+def is_job(action: dict[str, Any]) -> bool:
+    return action["verb"] in JOB_VERBS or action["verb"] == "compose" and action.get("action") in ("pull", "up")
+
+
+def action_name(action: dict[str, Any]) -> str:
+    return f"compose-{action['action']}" if action["verb"] == "compose" else action["verb"]
+
+
+def run_job(vmid: int, entry: dict, targets: dict, job: dict[str, Any], request_id: str,
+            approval: dict[str, Any]) -> dict[str, Any]:
     """Start a long change as a job inside the CT and wait a moment for it. Snapshot first, if the admin wants one."""
+    name = action_name(job)
     with ct_lock(vmid):
         snap = None
         if entry.get("snapshot_before_change", False):
-            snap = ensure_snapshot(vmid, label, int(targets.get("keep_snapshots", 5)))
-        res = call_ct_broker(vmid, entry["host"], {"verb": "start", "job": job}, timeout=45, request_id=request_id)
-    audit(f"{verb}-start", vmid, True, {"project": job.get("project"), "snapshot": snap and snap["name"]}, request_id=request_id)
+            snap = ensure_snapshot(vmid, name, int(targets.get("keep_snapshots", 5)))
+        res = call_ct_broker(vmid, entry["host"], {"verb": "start", "job": job, "approval": approval}, timeout=45, request_id=request_id)
+    audit(f"{name}-start", vmid, True, {"project": job.get("project"), "snapshot": snap and snap["name"]}, request_id=request_id)
     try:
         res = call_ct_broker(vmid, entry["host"], {"verb": "job", "job_id": request_id, "wait": JOB_WAIT_SECONDS},
                              timeout=JOB_WAIT_SECONDS + 20, request_id=request_id)
     except (RuntimeError, ValueError) as exc:  # the job itself is not affected
         res["status_error"] = sanitize_text(str(exc), 300)
-    audit_job(vmid, res, request_id)
+    if res.get("state") == "running":
+        threading.Thread(target=follow_job, args=(vmid, request_id, job), daemon=True).start()
+    else:
+        audit_job(vmid, res, job, request_id)
     return {**job_reply(vmid, res), "snapshot": snap}
 
 
-def audit_job(vmid: int, res: dict[str, Any], request_id: str) -> None:
+def follow_job(vmid: int, request_id: str, job: dict[str, Any]) -> None:
+    """Wait for the end of a job, also when nobody asks, and tell the website how it went."""
+    deadline = time.monotonic() + 4 * 3600
+    while time.monotonic() < deadline:
+        try:
+            _, entry = require_target(vmid, ("ops",), request_id=request_id)
+            res = call_ct_broker(vmid, entry["host"], {"verb": "job", "job_id": request_id, "wait": JOB_WAIT_SECONDS},
+                                 timeout=JOB_WAIT_SECONDS + 20, request_id=request_id)
+        except PermissionError as exc:  # disconnected in the meantime
+            return report(request_id, False, {"error": sanitize_text(str(exc), 300)})
+        except (RuntimeError, ValueError, OSError):
+            time.sleep(20)
+            continue
+        if res.get("state") in ("finished", "interrupted"):
+            audit_job(vmid, res, job, request_id)
+            try:
+                done = job_reply(vmid, res)
+            except RuntimeError as exc:
+                return report(request_id, False, {"error": sanitize_text(str(exc), 2000)})
+            return report(request_id, done.get("state") == "finished" and done.get("exit_code") == 0, done)
+    report(request_id, False, {"error": "No result after 4 hours"})
+
+
+def report(request_id: str, ok: bool, result: dict[str, Any]) -> None:
+    for _ in range(5):
+        try:
+            ask_website("finish", id=request_id, ok=ok, result=result)
+            return
+        except RuntimeError:
+            time.sleep(3)
+
+
+DIRECT_TIMEOUTS = {"restart": 70, "cleanup": 230, "compose": 90}
+
+
+def execute(vmid: int, action: dict[str, Any], request_id: str, approval: dict[str, Any]) -> dict[str, Any]:
+    """Run an approved action and report the outcome to the website."""
+    name = action_name(action)
+    try:
+        require_not_frozen(name, vmid, request_id=request_id)
+        targets, entry = require_target(vmid, ("ops",), request_id=request_id)
+        if is_job(action):
+            res = run_job(vmid, entry, targets, action, request_id, approval)
+            if res.get("state") == "running":
+                return res  # follow_job reports the end
+            done = res.get("state") == "finished" and res.get("exit_code") == 0
+        else:
+            with ct_lock(vmid):
+                res = call_ct_broker(vmid, entry["host"], action, timeout=DIRECT_TIMEOUTS[action["verb"]], request_id=request_id)
+            done = bool(res.get("healthy", res.get("exit_code") == 0))
+            audit(name, vmid, done, {k: res.get(k) for k in ("service", "project", "target") if res.get(k)} | {"rc": res.get("exit_code")},
+                  request_id=request_id)
+    except Exception as exc:
+        report(request_id, False, {"error": sanitize_text(str(exc), 2000)})
+        raise
+    report(request_id, done, res)
+    return res
+
+
+def change(vmid: int, action: dict[str, Any], request_id: str, reason: str = "") -> dict[str, Any]:
+    """Every change goes through here: the rules of the admin decide whether it runs, waits for an answer or is refused."""
+    require_not_frozen(action_name(action), vmid, request_id=request_id)
+    asked = ask_website("request", id=request_id, vmid=vmid, action=action, reason=reason)
+    if asked["state"] == "denied":
+        audit(f"denied:{action_name(action)}", vmid, False, {"reason": "rule"}, request_id=request_id)
+        raise PermissionError(f"{asked.get('detail')}. The admin can change this rule on {WEB_URL}")
+    if asked["state"] == "approved":
+        return execute(vmid, action, request_id, asked["approval"])
+    audit(f"ask:{action_name(action)}", vmid, True, {}, request_id=request_id)
+    return request_reply(ask_website("wait", timeout=JOB_WAIT_SECONDS + 10, id=asked["id"], wait=JOB_WAIT_SECONDS))
+
+
+def request_reply(row: dict[str, Any]) -> dict[str, Any]:
+    """What the AI learns about a request that needs or needed an answer from the admin."""
+    state, again = row["state"], f"job_status(vmid={row['vmid']}, job_id=\"{row['id']}\")"
+    if state in ("done", "failed"):
+        result = row.get("result") or {}
+        if "error" in result and "exit_code" not in result:
+            raise RuntimeError(f"{result['error']} (job {row['id']})")
+        return {"job_id": row["id"], **result, "state": "finished"}
+    notes = {
+        "pending": f"Not started. The admin has to allow this on {WEB_URL}. Tell the user, then call {again}. "
+                   "It starts by itself after the approval. Do not request it again.",
+        "approved": f"Allowed, starts in a moment. Call {again}.",
+        "running": f"Allowed and running, nothing is lost. Call {again} until state is finished.",
+        "denied": "The admin has denied this. Do not try to reach the same goal another way, ask the user.",
+        "expired": "Nobody answered in time, so this was not started. Ask the user whether it is still wanted.",
+    }
+    return {"job_id": row["id"], "state": "waiting_for_approval" if state == "pending" else state, "note": notes[state],
+            **({"approve_at": WEB_URL} if state == "pending" else {})}
+
+
+def approval_worker() -> None:
+    """Starts what the admin has allowed on the website, also if the AI no longer waits for it."""
+    resumed = False
+    while True:
+        try:
+            if not resumed:  # after a restart of this service: jobs in the containers have continued
+                for row in ask_website("running")["requests"]:
+                    if is_job(row["action"]):
+                        threading.Thread(target=follow_job, args=(row["vmid"], row["id"], row["action"]), daemon=True).start()
+                    else:
+                        report(row["id"], False, {"error": "The gateway was restarted during this action, the result is unknown"})
+                resumed = True
+            found = ask_website("claim", timeout=40, wait=30)
+        except RuntimeError:
+            time.sleep(5)
+            continue
+        if found.get("id"):
+            def start(req: dict = found) -> None:
+                with contextlib.suppress(Exception):  # execute() has reported it to the website
+                    execute(req["vmid"], req["action"], req["id"], req["approval"])
+            threading.Thread(target=start, daemon=True).start()
+
+
+def audit_job(vmid: int, res: dict[str, Any], job: dict[str, Any], request_id: str) -> None:
     if res.get("state") not in ("finished", "interrupted"):
         return
     result = res.get("result") if isinstance(res.get("result"), dict) else {}
-    verb = {"update": "update", "repair": "repair", "app-update": "app-update"}.get(str(res.get("verb")))
-    if verb is None:  # the CT reports these fields: only known names go into the audit log
-        verb = f"compose-{res['action']}" if res.get("action") in ("pull", "up") else "job"
-    audit(verb, vmid, result.get("exit_code") == 0,
+    audit(action_name(job), vmid, result.get("exit_code") == 0,
           {"rc": result.get("exit_code"), "state": res["state"]}, request_id=request_id)
 
 
 @tool(RO_ANN)
 def job_status(vmid: int, job_id: str = "") -> dict[str, Any]:
-    """Ask for a long-running update, app update, repair, or compose pull/up inside an 'ops'-enrolled LXC (default: the last one). Waits up to 40 seconds for it to finish. state is running, finished (with the full result) or interrupted."""
+    """Ask for a change that waits for the admin's approval or takes long (job_id from the earlier result, default: the last job in the LXC). Waits up to 40 seconds. state is waiting_for_approval, running, finished (with the full result), denied, expired or interrupted."""
     rid = secrets.token_hex(8)
     require_not_frozen("job", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
     if not re.fullmatch(r"(?:[a-f0-9]{8,32})?", job_id):
         raise ValueError("Invalid job_id")
+    if job_id:
+        row = ask_website("wait", timeout=JOB_WAIT_SECONDS + 10, id=job_id, wait=JOB_WAIT_SECONDS)
+        if row["state"] != "unknown" and row.get("vmid") == vmid:
+            return request_reply(row)
     # No lock: waiting here must not block other calls for this container
     res = call_ct_broker(vmid, entry["host"], {"verb": "job", "job_id": job_id, "wait": JOB_WAIT_SECONDS},
                          timeout=JOB_WAIT_SECONDS + 20, request_id=rid)
-    audit_job(vmid, res, rid)
     return job_reply(vmid, res)
 
 
@@ -1998,11 +2157,8 @@ def restart_service(vmid: int, service: str) -> dict[str, Any]:
     """Restart a non-critical .service unit inside an 'ops'-enrolled LXC via ct-ops-broker (ssh/networking/targets blocked). Checks again after 5 seconds: healthy=false means it failed or keeps crashing, then logs holds the last journal lines (if the admin allowed journal access)."""
     rid = secrets.token_hex(8)
     require_not_frozen("restart", vmid, request_id=rid)
-    _, entry = require_target(vmid, ("ops",), request_id=rid)
-    with ct_lock(vmid):
-        res = call_ct_broker(vmid, entry["host"], {"verb": "restart", "service": service}, timeout=70, request_id=rid)
-        audit("restart", vmid, res.get("healthy", res.get("exit_code") == 0), {"service": res.get("service")}, request_id=rid)
-        return res
+    require_target(vmid, ("ops",), request_id=rid)
+    return change(vmid, {"verb": "restart", "service": service}, rid)
 
 
 @tool(OPS_NET_ANN)
@@ -2010,22 +2166,22 @@ def update_container(vmid: int, dry_run: bool = False) -> dict[str, Any]:
     """Run apt-get update & upgrade inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff and optional API snapshot). Runs as a job: if state is running, ask job_status. Set dry_run=True to preview upgradable packages without modifying the CT."""
     rid = secrets.token_hex(8)
     require_not_frozen("plan-update" if dry_run else "update", vmid, request_id=rid)
-    targets, entry = require_target(vmid, ("ops",), request_id=rid)
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
     if dry_run:
         with ct_lock(vmid):
             res = call_ct_broker(vmid, entry["host"], {"verb": "plan-update"}, timeout=45, request_id=rid)
         res["would_snapshot"] = bool(entry.get("snapshot_before_change", False))
         audit("plan-update", vmid, res.get("exit_code") == 0, {"count": res.get("count")}, request_id=rid)
         return res
-    return run_job(vmid, entry, targets, "update", {"verb": "update"}, "update", rid)
+    return change(vmid, {"verb": "update"}, rid)
 
 
 @tool(OPS_NET_ANN)
 def update_app(vmid: int, dry_run: bool = False) -> dict[str, Any]:
-    """Update the app of a container that was installed with a community script (community-scripts.org), e.g. Immich or Zigbee2MQTT, inside an 'ops'-enrolled LXC. Runs the official updater of that script, the same as the command `update`, with no arguments and safe defaults for its questions. The admin must have allowed it. Runs as a job, up to 3 hours: if state is running, ask job_status. changed lists old and new versions. dry_run=True only shows the app and its installed versions. System packages: update_container. Docker: compose_action."""
+    """Update the app of a container that was installed with a community script (community-scripts.org), e.g. Immich or Zigbee2MQTT, inside an 'ops'-enrolled LXC. Runs the official updater of that script, the same as the command `update`, with no arguments and safe defaults for its questions. The admin usually confirms it on the website first: if state is waiting_for_approval, tell the user. Runs as a job, up to 3 hours: ask job_status. changed lists old and new versions. dry_run=True only shows the app and its installed versions. System packages: update_container. Docker: compose_action."""
     rid = secrets.token_hex(8)
     require_not_frozen("plan-app-update" if dry_run else "app-update", vmid, request_id=rid)
-    targets, entry = require_target(vmid, ("ops",), request_id=rid)
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
     if entry.get("app_update") is not True:
         audit("denied:app-update", vmid, False, {}, request_id=rid)
         raise PermissionError(f"CT {vmid}: app updates are not allowed or there is no community script. The admin can run `pve-mcp add {vmid}`.")
@@ -2035,7 +2191,7 @@ def update_app(vmid: int, dry_run: bool = False) -> dict[str, Any]:
         res["would_snapshot"] = bool(entry.get("snapshot_before_change", False))
         audit("plan-app-update", vmid, True, {}, request_id=rid)
         return res
-    return run_job(vmid, entry, targets, "app-update", {"verb": "app-update"}, "app-update", rid)
+    return change(vmid, {"verb": "app-update"}, rid)
 
 
 @tool(OPS_NET_ANN)
@@ -2046,21 +2202,19 @@ def compose_action(vmid: int, project: str, action: str, service: str = "", dry_
         raise ValueError(f"Unsupported compose action '{action}'")
     rid = secrets.token_hex(8)
     require_not_frozen("plan-compose" if dry_run else f"compose-{action}", vmid, request_id=rid)
-    targets, entry = require_target(vmid, ("ops",), request_id=rid)
-    if action in ("pull", "up") and not dry_run:
-        job = {"verb": "compose", "project": project, "action": action, "service": service}
-        return run_job(vmid, entry, targets, f"compose-{action}", job, f"compose-{project}-{action}", rid)
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
+    if action in ("pull", "up", "restart") and not dry_run:
+        return change(vmid, {"verb": "compose", "project": project, "action": action, "service": service}, rid)
     with ct_lock(vmid):
         if dry_run:
             res = call_ct_broker(vmid, entry["host"], {"verb": "plan-compose", "project": project}, timeout=45, request_id=rid)
             res["would_snapshot"] = bool(action in ("pull", "up") and entry.get("snapshot_before_change", False))
             audit("plan-compose", vmid, res.get("exit_code") == 0, {"project": project}, request_id=rid)
             return res
-        timeout = 90 if action == "restart" else 45
         res = call_ct_broker(
             vmid, entry["host"],
             {"verb": "compose", "project": project, "action": action, "service": service, "since": since, "lines": lines},
-            timeout=timeout,
+            timeout=45,
             request_id=rid,
         )
         if action == "logs" and "since" not in res:
@@ -2075,8 +2229,21 @@ def repair_packages(vmid: int) -> dict[str, Any]:
     """Finish an interrupted package update inside an 'ops'-enrolled LXC via ct-ops-broker (dpkg --configure -a, then apt-get -f install, never removes packages; with pre/post service diff and optional API snapshot). Runs as a job: if state is running, ask job_status."""
     rid = secrets.token_hex(8)
     require_not_frozen("repair", vmid, request_id=rid)
-    targets, entry = require_target(vmid, ("ops",), request_id=rid)
-    return run_job(vmid, entry, targets, "repair", {"verb": "repair"}, "repair", rid)
+    require_target(vmid, ("ops",), request_id=rid)
+    return change(vmid, {"verb": "repair"}, rid)
+
+
+@tool(OPS_NET_ANN)
+def run_as_root(vmid: int, command: str, reason: str) -> dict[str, Any]:
+    """Ask the admin to allow one bash command as root inside an 'ops'-enrolled LXC, e.g. to edit a configuration file or install a package. The admin sees the exact command on the gateway's website and allows or denies it, nothing runs before that. Use it only if no other tool can do the job. Keep the command short and readable, one purpose, no encoding or downloads piped into a shell, and make a backup copy before editing a file. reason: one plain sentence for a person who may not know Linux, in the user's language. Up to 4000 characters, runs up to one hour. If state is waiting_for_approval, tell the user and ask job_status."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("root-exec", vmid, request_id=rid)
+    require_target(vmid, ("ops",), request_id=rid)
+    if not isinstance(command, str) or not command.strip() or len(command) > 4000:
+        raise ValueError("Invalid command (1 to 4000 characters)")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("The admin needs a reason")
+    return change(vmid, {"verb": "root-exec", "command": command}, rid, reason)
 
 
 @tool(RESTART_ANN)
@@ -2086,6 +2253,8 @@ def cleanup(vmid: int, target: str, dry_run: bool = True) -> dict[str, Any]:
     verb = "plan-cleanup" if dry_run else "cleanup"
     require_not_frozen(verb, vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
+    if dry_run is False:
+        return change(vmid, {"verb": "cleanup", "target": target, "dry_run": False}, rid)
     with ct_lock(vmid):
         res = call_ct_broker(vmid, entry["host"], {"verb": "cleanup", "target": target, "dry_run": dry_run},
                              timeout=230, request_id=rid)
@@ -2229,6 +2398,7 @@ async def secured(scope, receive, send):
 
 
 if __name__ == "__main__":
+    threading.Thread(target=approval_worker, daemon=True).start()
     uvicorn.run(secured, host=MCP_BIND_HOST, port=MCP_PORT, proxy_headers=False,
                 access_log=False, ssl_keyfile=str(CREDS / "key"),
                 ssl_certfile=str(CONFIG / "server.crt"))

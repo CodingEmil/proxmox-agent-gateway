@@ -21,9 +21,16 @@ jobs:
         with:
           persist-credentials: false
       - name: Shell scripts
-        run: shellcheck --severity=warning enroll-ct.sh install.sh proxmox-mcp-filter
+        run: shellcheck --severity=warning enroll-ct.sh install.sh proxmox-mcp-filter tests/gateway_test.sh
       - name: Offline tests
         run: python3 tests/selfcheck.py
+      - name: Website and approvals
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q 'mcp>=1,<2' uvicorn
+          /tmp/venv/bin/python tests/web_test.py
+      - name: Gateway installation and services
+        run: sudo CI=true bash tests/gateway_test.sh
 
   container:
     name: container (${{ matrix.release }})

@@ -1,0 +1,547 @@
+"""Website of the gateway: the admin sees what the AI wants to do and allows or denies it.
+
+Runs as its own user, separate from the MCP server that the AI talks to:
+- The MCP server hands in requests over a Unix socket and gets back a decision. It cannot decide anything itself.
+- Only this process can read the approval key. For app updates and root commands it signs the exact action, and the
+  broker inside the container checks that signature (see check_approval in ct-ops-broker).
+"""
+import asyncio
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+import unicodedata
+from pathlib import Path
+
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.routing import Route
+
+CONFIG = Path(os.environ.get("PVE_AGENT_CONFIG_DIR", "/etc/proxmox-mcp"))
+CREDS = Path(os.environ["CREDENTIALS_DIRECTORY"])
+STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/proxmox-mcp-web"))
+SOCKET = Path(os.environ.get("MCP_WEB_SOCKET", "/run/proxmox-mcp-web/requests.sock"))
+STATIC = Path(__file__).resolve().parent / "web"
+
+BIND_HOST = os.environ.get("MCP_BIND_HOST", "0.0.0.0")
+PORT = int(os.environ.get("MCP_WEB_PORT") or "8444")
+HOST_IP = os.environ.get("MCP_HOST_IP", "127.0.0.1").strip()
+# More names for this website, e.g. behind a reverse proxy: "gateway.lan:8444"
+HOSTS = {f"{HOST_IP}:{PORT}", f"127.0.0.1:{PORT}", f"localhost:{PORT}",
+         *(h.strip().lower() for h in os.environ.get("MCP_WEB_HOSTS", "").split(",") if h.strip())}
+LAN = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+_clients = os.environ.get("MCP_WEB_CLIENTS", "lan").strip() or "lan"
+CLIENTS = None if _clients == "*" else [ipaddress.ip_network(c) for c in (
+    "127.0.0.0/8", *(LAN if _clients == "lan" else (c.strip() for c in _clients.split(",") if c.strip())))]
+
+PENDING_SECONDS = 24 * 3600   # how long a question stays open
+APPROVED_SECONDS = 600        # how long an answer is valid
+SESSION_SECONDS = 12 * 3600   # without activity
+MAX_PENDING = 30
+KEEP_REQUESTS = 500
+KEEP_EVENTS = 2000
+MAX_LINE = 1_000_000
+MAX_BODY = 16_384
+
+# Category -> (default, allowed answers of the admin). Root commands are never automatic.
+CATEGORIES = {
+    "restart": ("auto", ("auto", "ask", "never")),
+    "system": ("auto", ("auto", "ask", "never")),
+    "app": ("ask", ("auto", "ask", "never")),
+    "root": ("ask", ("ask", "never")),
+}
+STRICTNESS = {"auto": 0, "ask": 1, "never": 2}
+ID_RE = re.compile(r"[a-f0-9]{16}")
+OPEN_STATES = ("pending", "approved", "running")
+
+
+def category_of(action: dict) -> str:
+    """The category follows from the action itself, never from what the MCP server claims."""
+    verb = action.get("verb")
+    if verb == "root-exec":
+        return "root"
+    if verb == "app-update" or verb == "compose" and action.get("action") == "up":
+        return "app"
+    if verb == "restart" or verb == "compose" and action.get("action") == "restart":
+        return "restart"
+    if verb in ("update", "repair", "cleanup") or verb == "compose" and action.get("action") == "pull":
+        return "system"
+    raise ValueError("Unknown action")
+
+
+FIELDS = {"update": set(), "repair": set(), "app-update": set(), "restart": {"service"}, "cleanup": {"target", "dry_run"},
+          "compose": {"project", "action", "service"}, "root-exec": {"command"}}
+
+
+def has_hidden_text(text: str) -> bool:
+    """Characters that make a command look different from what it does: control, direction and invisible ones."""
+    return any(unicodedata.category(c) in ("Cc", "Cf", "Co", "Cs", "Zl", "Zp") and c not in "\n\t"
+               or c in "\u115f\u1160\u3164\uffa0" for c in text)
+
+
+def validate_action(action) -> dict:
+    if not isinstance(action, dict) or action.get("verb") not in FIELDS or set(action) - {"verb"} - FIELDS[action["verb"]]:
+        raise ValueError("Unknown action")
+    for key, value in action.items():
+        if not isinstance(value, bool if key == "dry_run" else str) or isinstance(value, str) and len(value) > 4000:
+            raise ValueError(f"Invalid {key}")
+        if isinstance(value, str) and (has_hidden_text(value) or key != "command" and "\n" in value):
+            raise ValueError(f"{key} contains hidden or control characters, they are not allowed")
+    if action["verb"] == "root-exec" and not action.get("command", "").strip():
+        raise ValueError("Empty command")
+    category_of(action)
+    return action
+
+
+def container_key(master: bytes, vmid: int) -> str:
+    """Own key per container: root in one container cannot sign for another. Same in pve-mcp."""
+    return hmac.new(master, f"ct:{vmid}".encode(), hashlib.sha256).hexdigest()
+
+
+def sign(key: str, request_id: str, action: dict, expires: int) -> str:
+    """Same in ct-ops-broker."""
+    text = json.dumps({"id": request_id, "job": action, "expires": expires}, sort_keys=True, separators=(",", ":"))
+    return hmac.new(key.encode(), text.encode(), hashlib.sha256).hexdigest()
+
+
+def check_password(password: str, stored: str) -> bool:
+    """stored: scrypt$<salt>$<hash>, written by `pve-mcp web-password`."""
+    try:
+        kind, salt, want = stored.strip().split("$")
+        have = hashlib.scrypt(password.encode(), salt=base64.b64decode(salt), n=2 ** 14, r=8, p=1)
+        return kind == "scrypt" and hmac.compare_digest(have, base64.b64decode(want))
+    except (ValueError, TypeError):
+        return False
+
+
+class Store:
+    """Requests, rules and history. Only used from the event loop, so there is no locking."""
+
+    def __init__(self, path: Path, master: bytes):
+        self.master = master
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        os.chmod(path, 0o600)
+        self.db.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, vmid INTEGER, category TEXT, action TEXT, reason TEXT,
+                state TEXT, auto INTEGER, created REAL, decided REAL, finished REAL, result TEXT);
+            CREATE INDEX IF NOT EXISTS by_state ON requests (state);
+            CREATE TABLE IF NOT EXISTS events (n INTEGER PRIMARY KEY, ts REAL, verb TEXT, vmid INTEGER, ok INTEGER, detail TEXT);
+            CREATE TABLE IF NOT EXISTS rules (vmid INTEGER, category TEXT, mode TEXT, PRIMARY KEY (vmid, category));
+        """)
+        self.changed = asyncio.Event()
+
+    def notify(self) -> None:
+        self.db.commit()
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    async def wait_change(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self.changed.wait(), max(0.0, seconds))
+        except TimeoutError:
+            pass
+
+    def containers(self) -> dict[int, dict]:
+        try:
+            data = json.loads((CONFIG / "targets.json").read_text(encoding="utf-8")).get("containers", {})
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return {int(k): v for k, v in data.items() if str(k).isdigit() and isinstance(v, dict)
+                and v.get("access") in ("unprivileged", "ops")}
+
+    def mode(self, vmid: int, category: str) -> str:
+        entry = self.containers().get(vmid)
+        if not entry or entry.get("access") != "ops":
+            return "never"
+        row = self.db.execute("SELECT mode FROM rules WHERE vmid=? AND category=?", (vmid, category)).fetchone()
+        if row and row["mode"] in CATEGORIES[category][1]:
+            return row["mode"]
+        if category == "root" and entry.get("shell") is False:  # "fixed actions only" was the choice
+            return "never"
+        return CATEGORIES[category][0]
+
+    def set_mode(self, vmid: int, category: str, mode: str) -> None:
+        self.db.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?)", (vmid, category, mode))
+        self.event("rule", vmid, True, {"category": category, "mode": mode})
+
+    def event(self, verb: str, vmid: int | None, ok: bool, detail: dict) -> None:
+        self.db.execute("INSERT INTO events (ts, verb, vmid, ok, detail) VALUES (?,?,?,?,?)",
+                        (time.time(), verb[:60], vmid, int(ok), json.dumps(detail)[:2000]))
+        self.db.execute("DELETE FROM events WHERE n <= (SELECT max(n) FROM events) - ?", (KEEP_EVENTS,))
+        self.notify()
+
+    def expire(self) -> None:
+        now = time.time()
+        n = self.db.execute("UPDATE requests SET state='expired', finished=? WHERE state='pending' AND created<? "
+                            "OR state='approved' AND decided<?", (now, now - PENDING_SECONDS, now - APPROVED_SECONDS)).rowcount
+        if n:
+            self.notify()
+
+    def get(self, request_id: str) -> dict | None:
+        self.expire()
+        row = self.db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
+        return self.as_dict(row) if row else None
+
+    @staticmethod
+    def as_dict(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        d["action"] = json.loads(d["action"])
+        d["result"] = json.loads(d["result"]) if d["result"] else None
+        d["auto"] = bool(d["auto"])
+        return d
+
+    def by_state(self, *states: str, limit: int = 100) -> list[dict]:
+        self.expire()
+        marks = ",".join("?" * len(states))
+        return [self.as_dict(r) for r in self.db.execute(
+            f"SELECT * FROM requests WHERE state IN ({marks}) ORDER BY created DESC LIMIT ?", (*states, limit))]
+
+    def request(self, request_id: str, vmid: int, action: dict, reason: str) -> dict:
+        if not ID_RE.fullmatch(request_id) or type(vmid) is not int:
+            raise ValueError("Invalid request")
+        action = validate_action(action)
+        category = category_of(action)
+        text = json.dumps(action, sort_keys=True)
+        mode = self.mode(vmid, category)
+        if mode == "never":
+            return {"id": request_id, "state": "denied", "detail": "The admin does not allow this action in this container"}
+        self.expire()
+        if mode == "ask":
+            same = self.db.execute("SELECT id, state FROM requests WHERE vmid=? AND action=? AND state='pending'", (vmid, text)).fetchone()
+            if same:  # asking twice does not make two questions
+                return {"id": same["id"], "state": same["state"]}
+            if self.db.execute("SELECT count(*) FROM requests WHERE state='pending'").fetchone()[0] >= MAX_PENDING:
+                raise ValueError("Too many open requests, the admin has to answer them first")
+        now = time.time()
+        reason = "".join(" " if has_hidden_text(c) or c in "\n\t" else c for c in str(reason))[:500].strip()
+        auto = mode == "auto"
+        self.db.execute("INSERT INTO requests (id, vmid, category, action, reason, state, auto, created, decided) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (request_id, vmid, category, text, reason, "running" if auto else "pending", int(auto), now, now if auto else None))
+        self.db.execute("DELETE FROM requests WHERE state NOT IN ('pending','approved','running') AND id NOT IN "
+                        "(SELECT id FROM requests ORDER BY created DESC LIMIT ?)", (KEEP_REQUESTS,))
+        self.notify()
+        return {"id": request_id, "state": "approved", "approval": self.approval(request_id, vmid, action)} if auto \
+            else {"id": request_id, "state": "pending"}
+
+    def approval(self, request_id: str, vmid: int, action: dict) -> dict:
+        expires = int(time.time()) + APPROVED_SECONDS
+        return {"expires": expires, "mac": sign(container_key(self.master, vmid), request_id, action, expires)}
+
+    def decide(self, request_id: str, allow: bool) -> bool:
+        self.expire()
+        row = self.db.execute("SELECT * FROM requests WHERE id=? AND state='pending'", (request_id,)).fetchone()
+        if not row or allow and self.mode(row["vmid"], row["category"]) == "never":
+            return False
+        now = time.time()
+        self.db.execute("UPDATE requests SET state=?, decided=?, finished=? WHERE id=?",
+                        ("approved" if allow else "denied", now, None if allow else now, request_id))
+        self.event("allowed" if allow else "denied", row["vmid"], True, {"action": json.loads(row["action"])})
+        return True
+
+    def claim(self) -> dict | None:
+        """Next approved request. It can be claimed once: approved -> running."""
+        if frozen_by_web():
+            return None
+        self.expire()
+        row = self.db.execute("SELECT * FROM requests WHERE state='approved' ORDER BY decided LIMIT 1").fetchone()
+        if not row:
+            return None
+        self.db.execute("UPDATE requests SET state='running' WHERE id=?", (row["id"],))
+        self.notify()
+        action = json.loads(row["action"])
+        return {"id": row["id"], "vmid": row["vmid"], "action": action, "approval": self.approval(row["id"], row["vmid"], action)}
+
+    def finish(self, request_id: str, ok: bool, result: dict) -> None:
+        text = json.dumps(result)
+        if len(text) > 100_000:
+            text = json.dumps({"exit_code": result.get("exit_code"), "stdout": str(result.get("stdout", ""))[-20_000:],
+                               "error": str(result.get("error", ""))[:2000] or None})
+        self.db.execute("UPDATE requests SET state=?, finished=?, result=? WHERE id=? AND state='running'",
+                        ("done" if ok else "failed", time.time(), text, request_id))
+        self.notify()
+
+
+# ==================== Emergency stop ====================
+
+def freeze_file() -> Path:
+    return STATE / "FREEZE"
+
+
+def frozen_by_web() -> bool:
+    return freeze_file().exists()
+
+
+def frozen_by_cli() -> bool:
+    try:
+        os.stat(CONFIG / "FREEZE")
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+# ==================== Unix socket for the MCP server ====================
+
+async def socket_reply(store: Store, req: dict) -> dict:
+    op = req.get("op")
+    if op == "request":
+        return store.request(req.get("id", ""), req.get("vmid"), req.get("action"), req.get("reason", ""))
+    if op == "event":
+        store.event(str(req.get("verb")), req.get("vmid") if type(req.get("vmid")) is int else None, bool(req.get("ok")),
+                    req.get("detail") if isinstance(req.get("detail"), dict) else {})
+        return {}
+    if op == "finish":
+        store.finish(str(req.get("id")), bool(req.get("ok")), req.get("result") if isinstance(req.get("result"), dict) else {})
+        return {}
+    if op == "running":
+        return {"requests": [{k: r[k] for k in ("id", "vmid", "action")} for r in store.by_state("running")]}
+    if op in ("wait", "claim"):
+        deadline = time.monotonic() + min(60.0, max(0.0, float(req.get("wait", 0))))
+        while True:
+            if op == "claim":
+                found = store.claim()
+                if found:
+                    return found
+            else:
+                row = store.get(str(req.get("id")))
+                if row is None:
+                    return {"state": "unknown"}
+                if row["state"] not in OPEN_STATES:
+                    return {k: row[k] for k in ("id", "vmid", "action", "state", "result")}
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return {} if op == "claim" else {k: row[k] for k in ("id", "vmid", "action", "state")}
+            await store.wait_change(min(left, 10))
+    raise ValueError("Unknown operation")
+
+
+async def serve_socket(store: Store) -> asyncio.Server:
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            line = await asyncio.wait_for(reader.readline(), 10)
+            try:
+                res = await socket_reply(store, json.loads(line))
+            except (ValueError, TypeError, AttributeError, sqlite3.Error) as exc:
+                res = {"error": str(exc)[:300]}
+            writer.write(json.dumps(res).encode() + b"\n")
+            await writer.drain()
+        except (OSError, TimeoutError, ValueError):
+            pass
+        finally:
+            writer.close()
+
+    SOCKET.unlink(missing_ok=True)
+    server = await asyncio.start_unix_server(handle, SOCKET, limit=MAX_LINE)
+    # Everyone on the gateway may ask. Only this website answers.
+    os.chmod(SOCKET, 0o666)
+    return server
+
+
+# ==================== HTTP ====================
+
+class Sessions:
+    def __init__(self, stored_password: str):
+        self.stored = stored_password
+        self.active: dict[str, float] = {}
+        self.failures: dict[str, list[float]] = {}
+        self.busy = asyncio.Semaphore(2)  # scrypt needs 16 MB each
+
+    async def password_ok(self, ip: str, password) -> str | None:
+        """None if correct, otherwise the reason. Slows down guessing per address and in total."""
+        now = time.monotonic()
+        self.failures = {k: r for k, v in self.failures.items() if (r := [t for t in v if now - t < 900])}
+        if len(self.failures.get(ip, [])) >= 5 or sum(map(len, self.failures.values())) >= 50:
+            return "locked"
+        # Counted before the check, so that parallel guesses do not slip through
+        self.failures.setdefault(ip, []).append(now)
+        async with self.busy:
+            good = isinstance(password, str) and len(password) <= 200 and await asyncio.to_thread(check_password, password, self.stored)
+        if good:
+            self.failures.pop(ip, None)
+            return None
+        return "wrong"
+
+    def open(self) -> str:
+        token = secrets.token_urlsafe(32)
+        self.active[hashlib.sha256(token.encode()).hexdigest()] = time.monotonic()
+        return token
+
+    def valid(self, token: str | None) -> bool:
+        now = time.monotonic()
+        self.active = {k: t for k, t in self.active.items() if now - t < SESSION_SECONDS}
+        key = hashlib.sha256((token or "").encode()).hexdigest()
+        if key not in self.active:
+            return False
+        self.active[key] = now
+        return True
+
+    def close(self, token: str | None) -> None:
+        self.active.pop(hashlib.sha256((token or "").encode()).hexdigest(), None)
+
+
+COOKIE = "__Host-gateway"
+FILES = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css", "/icon.svg": "icon.svg"}
+HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
+                               "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+    "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+
+def create_app(store: Store, sessions: Sessions) -> Starlette:
+    def error(code: str, status: int) -> JSONResponse:
+        return JSONResponse({"error": code}, status_code=status)
+
+    async def body(request: Request) -> dict:
+        data = b""
+        async for chunk in request.stream():
+            data += chunk
+            if len(data) > MAX_BODY:
+                raise ValueError("too large")
+        parsed = json.loads(data)
+        if not isinstance(parsed, dict):
+            raise ValueError("not an object")
+        return parsed
+
+    async def confirm(request: Request, data: dict) -> JSONResponse | None:
+        """Second password check for what an agent in control of the browser must not click by itself."""
+        why = await sessions.password_ok(request.client.host, data.get("password"))
+        return error("password_" + why, 429 if why == "locked" else 403) if why else None
+
+    async def static(request: Request) -> Response:
+        return FileResponse(STATIC / FILES[request.url.path])
+
+    async def login(request: Request) -> Response:
+        if fail := await confirm(request, await body(request)):
+            store.event("login", None, False, {"ip": request.client.host})
+            return fail
+        store.event("login", None, True, {"ip": request.client.host})
+        res = JSONResponse({"ok": True})
+        res.set_cookie(COOKIE, sessions.open(), secure=True, httponly=True, samesite="strict", path="/")
+        return res
+
+    async def logout(request: Request) -> Response:
+        sessions.close(request.cookies.get(COOKIE))
+        return JSONResponse({"ok": True})
+
+    async def state(_request: Request) -> Response:
+        containers = []
+        for vmid, e in sorted(store.containers().items()):
+            containers.append({
+                "vmid": vmid, "name": str(e.get("name") or ""), "access": e["access"], "shell": e.get("shell") is not False,
+                "app_update": e.get("app_update") is True, "logs": not e.get("deny_logs"), "journal": e.get("journal") is True,
+                "protect": [str(p) for p in e.get("protect_paths") or []], "open": [str(p) for p in e.get("open_paths") or []],
+                "compose": sorted(map(str, e.get("compose") or {})), "snapshot": e.get("snapshot_before_change") is True,
+                "rules": {c: store.mode(vmid, c) for c in CATEGORIES} if e["access"] == "ops" else {},
+            })
+        events = [{**dict(r), "detail": json.loads(r["detail"]) if r["detail"][-1:] == "}" else {}} for r in
+                  store.db.execute("SELECT * FROM events ORDER BY n DESC LIMIT 200")]
+        return JSONResponse({
+            "now": time.time(), "frozen": "cli" if frozen_by_cli() else "web" if frozen_by_web() else None,
+            # Oldest first: a new request must not move the buttons under the finger
+            "pending": store.by_state("pending")[::-1], "running": store.by_state("approved", "running"),
+            "recent": store.by_state("done", "failed", "denied", "expired", limit=50),
+            "containers": containers, "events": events,
+            "choices": {c: list(v[1]) for c, v in CATEGORIES.items()},
+        })
+
+    async def decide(request: Request) -> Response:
+        data = await body(request)
+        row = store.get(request.path_params["id"])
+        if not row or data.get("decision") not in ("allow", "deny"):
+            return error("gone", 409)
+        allow = data["decision"] == "allow"
+        if allow and (frozen_by_web() or frozen_by_cli()):
+            return error("frozen", 409)
+        if allow and row["category"] == "root" and (fail := await confirm(request, data)):
+            return fail
+        return JSONResponse({"ok": True}) if store.decide(row["id"], allow) else error("gone", 409)
+
+    async def rule(request: Request) -> Response:
+        data = await body(request)
+        vmid, category, mode = data.get("vmid"), data.get("category"), data.get("mode")
+        entry = store.containers().get(vmid) if type(vmid) is int else None
+        if not entry or entry["access"] != "ops" or category not in CATEGORIES or mode not in CATEGORIES[category][1]:
+            return error("invalid", 400)
+        if STRICTNESS[mode] < STRICTNESS[store.mode(vmid, category)] and (fail := await confirm(request, data)):
+            return fail
+        store.set_mode(vmid, category, mode)
+        return JSONResponse({"ok": True})
+
+    async def freeze(request: Request) -> Response:
+        data = await body(request)
+        if data.get("on") is True:
+            freeze_file().write_text(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "reason": "Website"}))
+        else:
+            if frozen_by_cli():
+                return error("frozen_by_cli", 409)
+            if fail := await confirm(request, data):
+                return fail
+            freeze_file().unlink(missing_ok=True)
+        store.event("freeze" if data.get("on") is True else "unfreeze", None, True, {})
+        return JSONResponse({"ok": True})
+
+    app = Starlette(routes=[
+        *(Route(path, static) for path in FILES),
+        Route("/api/login", login, methods=["POST"]), Route("/api/logout", logout, methods=["POST"]),
+        Route("/api/state", state), Route("/api/requests/{id}", decide, methods=["POST"]),
+        Route("/api/rule", rule, methods=["POST"]), Route("/api/freeze", freeze, methods=["POST"]),
+    ])
+
+    async def guarded(scope, receive, send):
+        if scope["type"] == "lifespan":
+            return await app(scope, receive, send)
+        if scope["type"] != "http":
+            return None
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                message["headers"] = [*(h for h in message["headers"] if h[0].lower() != b"cache-control"),
+                                      *((k.lower().encode(), v.encode()) for k, v in HEADERS.items())]
+            await send(message)
+
+        request = Request(scope, receive)
+        host, path = request.headers.get("host", "").lower(), request.url.path
+        fail = None
+        if CLIENTS is not None and not any(ipaddress.ip_address(request.client.host) in net for net in CLIENTS):
+            fail = error("address", 403)
+        elif host not in HOSTS:  # DNS rebinding
+            fail = error("host", 421)
+        elif request.method == "POST" and (request.headers.get("origin", "").lower() != f"https://{host}"
+                                           or request.headers.get("content-type") != "application/json"):
+            fail = error("origin", 403)
+        elif path.startswith("/api/") and path != "/api/login" and not sessions.valid(request.cookies.get(COOKIE)):
+            fail = error("login", 401)
+        try:
+            await (fail or app)(scope, receive, send_with_headers)
+        except ValueError:
+            await error("invalid", 400)(scope, receive, send_with_headers)
+
+    return guarded
+
+
+async def main() -> None:
+    store = Store(STATE / "web.sqlite", (CREDS / "approval_key").read_bytes().strip())
+    sessions = Sessions((CREDS / "web_password").read_text())
+    socket_server = await serve_socket(store)
+    server = uvicorn.Server(uvicorn.Config(
+        create_app(store, sessions), host=BIND_HOST, port=PORT, proxy_headers=False, access_log=False, server_header=False,
+        ssl_keyfile=str(CREDS / "key"), ssl_certfile=str(CONFIG / "server.crt")))
+    async with socket_server:
+        await server.serve()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

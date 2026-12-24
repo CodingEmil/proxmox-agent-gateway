@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Website and approvals end to end: the real web.py over HTTPS, the real server.py tools and the real signature check
+of ct-ops-broker. Only SSH into a container and the Proxmox API are replaced.
+
+    pip install 'mcp>=1,<2' uvicorn && python3 tests/web_test.py
+    python3 tests/web_test.py --serve    # keep the website running with example data, password: test-password
+"""
+import http.client
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PASSWORD = "test-password"
+TMP = Path(tempfile.mkdtemp(prefix="web-test-"))
+(CONFIG := TMP / "config").mkdir()
+(CREDS := TMP / "creds").mkdir()
+(STATE := TMP / "state").mkdir()
+
+
+def load(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+sys.dont_write_bytecode = True
+cli, broker = load("pve_mcp", ROOT / "pve-mcp"), load("broker", ROOT / "ct-ops-broker")
+PORT = free_port()
+subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-noenc", "-days", "2",
+                "-subj", "/CN=test", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", CREDS / "key", "-out", CONFIG / "server.crt"],
+               check=True, capture_output=True)
+(CONFIG / "pve.pem").write_bytes((CONFIG / "server.crt").read_bytes())
+(CREDS / "bearer").write_text("b" * 64)
+(CREDS / "approval_key").write_text("5e" * 32 + "\n")
+(CREDS / "web_password").write_text(cli.hash_password(PASSWORD))
+CONTAINERS = {
+    "105": {"name": "immich", "host": "198.51.100.5", "access": "ops", "app_update": True,
+            "protect_paths": ["/opt/immich", "/var/lib/postgresql"], "open_paths": []},
+    "110": {"name": "web", "host": "198.51.100.10", "access": "unprivileged", "deny_logs": True, "protect_paths": ["/home/max"]},
+    "121": {"name": "nas-tools", "host": "198.51.100.21", "access": "ops", "shell": False, "compose": {"app": "/opt/app"}},
+}
+(CONFIG / "targets.json").write_text(json.dumps({"containers": CONTAINERS}))
+ENV = {**os.environ, "PVE_AGENT_CONFIG_DIR": str(CONFIG), "CREDENTIALS_DIRECTORY": str(CREDS), "STATE_DIRECTORY": str(STATE),
+       "MCP_WEB_SOCKET": str(TMP / "sock"), "MCP_WEB_PORT": str(PORT), "MCP_HOST_IP": "127.0.0.1", "MCP_BIND_HOST": "127.0.0.1",
+       "PYTHONDONTWRITEBYTECODE": "1"}
+web = subprocess.Popen([sys.executable, str(ROOT / "web.py")], env=ENV)
+os.environ.update(ENV)
+server = load("server", ROOT / "server.py")
+server.WEB_STATE, server.JOB_WAIT_SECONDS = STATE, 1
+server.get_cluster_host_ips = lambda: {"192.0.2.10"}
+
+ran: list[tuple[int, dict]] = []
+jobs: dict[str, dict] = {}
+
+
+def fake_container(vmid: int, _host: str, payload: dict, timeout: int = 0, request_id: str | None = None) -> dict:
+    """The container side: checks the approval with the real code of the broker, then pretends to do the work."""
+    del timeout
+    verb = payload["verb"]
+    if verb == "start":
+        job = payload["job"]
+        if job["verb"] in broker.SIGNED_VERBS:
+            broker.APPROVAL_KEY = TMP / f"key-{vmid}"
+            cli.CONFIG_DIR = CREDS
+            broker.APPROVAL_KEY.write_text(cli.container_key(vmid))
+            broker.check_approval(job, request_id, payload.get("approval"))
+        ran.append((vmid, job))
+        jobs[request_id] = {"verb": job["verb"], "polls": 0}
+        return {"job_id": request_id, "state": "running", "request_id": request_id}
+    if verb == "job":
+        job = jobs[payload["job_id"]]
+        job["polls"] += 1
+        done = job["polls"] > 1
+        return {"job_id": payload["job_id"], "verb": job["verb"], "request_id": request_id, "state": "finished" if done else "running",
+                **({"result": {"exit_code": 0, "stdout": "all good", "changed": {"immich": ["2.1.0", "2.2.0"]}}} if done else {})}
+    ran.append((vmid, payload))
+    return {"exit_code": 0, "healthy": True, "service": payload.get("service"), "request_id": request_id}
+
+
+server.call_ct_broker = fake_container
+
+
+class Browser:
+    def __init__(self):
+        self.cookie = ""
+
+    def call(self, path: str, body=None, method="", **headers) -> tuple[int, dict, dict]:
+        conn = http.client.HTTPSConnection("127.0.0.1", PORT, timeout=20, context=ssl.create_default_context(cafile=str(CONFIG / "server.crt")))
+        head = {"Host": f"127.0.0.1:{PORT}", "Origin": f"https://127.0.0.1:{PORT}", "Content-Type": "application/json", "Cookie": self.cookie}
+        head |= {k.replace("_", "-"): v for k, v in headers.items()}
+        conn.request(method or ("GET" if body is None else "POST"), path, None if body is None else json.dumps(body), head)
+        res = conn.getresponse()
+        raw = res.read()
+        if "set-cookie" in res.headers:
+            self.cookie = res.headers["set-cookie"].split(";")[0]
+        return res.status, json.loads(raw) if raw[:1] == b"{" else {}, dict(res.headers)
+
+    def post(self, path: str, **body) -> tuple[int, str | None]:
+        status, data, _ = self.call(path, body)
+        return status, data.get("error")
+
+
+def wait_for(probe, what: str, timeout: float = 15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            if result := probe():
+                return result
+        except OSError:
+            pass
+        time.sleep(0.1)
+    raise AssertionError(f"Timeout: {what}")
+
+
+def denied(fn, *args, **kw) -> str:
+    try:
+        res = fn(*args, **kw)
+    except (PermissionError, ValueError, RuntimeError) as exc:
+        return str(exc)
+    raise AssertionError(f"not refused: {res}")
+
+
+def test_access(b: Browser) -> None:
+    status, _, headers = b.call("/")
+    assert status == 200 and "script-src 'self'" in headers["content-security-policy"] and "unsafe" not in headers["content-security-policy"]
+    assert b.call("/api/state")[0] == 401 and b.post("/api/freeze", on=True) == (401, "login")
+    assert b.call("/", Host="evil.example")[0] == 421, "DNS rebinding"
+    assert b.call("/api/login", {"password": PASSWORD}, Origin="https://evil.example")[0] == 403
+    assert b.call("/api/login", {"password": PASSWORD}, Content_Type="text/plain")[0] == 403
+    assert b.post("/api/login", password="x") == (403, "password_wrong") and b.post("/api/login") == (403, "password_wrong")
+    assert b.call("/../web.py")[0] == 404 and b.call("/web.py")[0] == 404
+    status, _, headers = b.call("/api/login", {"password": PASSWORD})
+    cookie = headers["set-cookie"].lower()
+    assert status == 200 and all(x in cookie for x in ("httponly", "secure", "samesite=strict", "__host-")), cookie
+    assert b.call("/api/state")[0] == 200
+    assert (STATE / "web.sqlite").stat().st_mode & 0o077 == 0
+
+
+def test_automatic(b: Browser) -> None:
+    res = server.restart_service(105, "nginx")
+    assert res["healthy"] and ran[-1] == (105, {"verb": "restart", "service": "nginx"}), ran
+    res = server.update_container(105)
+    assert res["state"] == "running" and ran[-1][1] == {"verb": "update"}
+    wait_for(lambda: server.job_status(105, res["job_id"])["state"] == "finished", "job end is reported without the AI asking")
+    recent = b.call("/api/state")[1]["recent"]
+    assert [r["state"] for r in recent] == ["done", "done"] and all(r["auto"] for r in recent), recent
+
+
+def test_approval(b: Browser) -> None:
+    before = len(ran)
+    res = server.update_app(105)
+    assert res["state"] == "waiting_for_approval" and str(PORT) in res["approve_at"], res
+    assert server.update_app(105)["job_id"] == res["job_id"], "asking twice makes one request"
+    pending = b.call("/api/state")[1]["pending"]
+    assert [p["id"] for p in pending] == [res["job_id"]] and len(ran) == before, "ran without approval"
+    assert b.post(f"/api/requests/{res['job_id']}", decision="maybe")[0] == 409
+    assert b.post(f"/api/requests/{res['job_id']}", decision="allow") == (200, None)
+    assert b.post(f"/api/requests/{res['job_id']}", decision="allow") == (409, "gone"), "one answer only"
+    done = wait_for(lambda: (r := server.job_status(105, res["job_id"]))["state"] == "finished" and r, "approved action")
+    assert done["changed"] == {"immich": ["2.1.0", "2.2.0"]} and ran[-1] == (105, {"verb": "app-update"}) and len(ran) == before + 1
+    # Denied: nothing runs, and the AI is told not to work around it
+    res = server.update_app(105)
+    assert b.post(f"/api/requests/{res['job_id']}", decision="deny") == (200, None)
+    assert "another way" in server.job_status(105, res["job_id"])["note"] and len(ran) == before + 1
+
+
+def test_root(b: Browser) -> None:
+    command = "cp /etc/app.conf /etc/app.conf.bak\nsed -i 's/a/b/' /etc/app.conf"
+    res = server.run_as_root(105, command, "Setzt den Wert")
+    row = b.call("/api/state")[1]["pending"][0]
+    assert row["action"]["command"] == command and row["reason"] == "Setzt den Wert" and row["category"] == "root", row
+    path = f"/api/requests/{res['job_id']}"
+    assert b.post(path, decision="allow") == (403, "password_wrong"), "root needs the password again"
+    assert b.post(path, decision="allow", password=PASSWORD) == (200, None)
+    wait_for(lambda: ran[-1] == (105, {"verb": "root-exec", "command": command}), "root command")
+    for bad in ("echo \u202egnp.exe", "echo a\u200bb", "echo \x1b[2K", "a\rb"):
+        assert "hidden" in denied(server.run_as_root, 105, bad, "x"), repr(bad)
+    denied(server.run_as_root, 105, "id", " ")
+    denied(server.run_as_root, 110, "id", "diagnosis only")
+    assert "does not allow" in denied(server.run_as_root, 121, "id", "fixed actions only")
+    # The socket that the MCP server uses offers no way to answer a request or to change a rule
+    for op in ("decide", "allow", "rule", "approve", "set_mode"):
+        denied(server.ask_website, op, id=res["job_id"], decision="allow")
+    denied(server.ask_website, "request", id="0" * 16, vmid=105, action={"verb": "root-exec", "command": "id", "category": "restart"})
+
+
+def test_signature() -> None:
+    key, job, rid = cli.container_key(105), {"verb": "root-exec", "command": "id ü"}, "ab" * 8
+    webmod = load("web", ROOT / "web.py")
+    master = (CREDS / "approval_key").read_bytes().strip()
+    assert webmod.container_key(master, 105) == key != cli.container_key(121)
+    broker.APPROVAL_KEY = TMP / "key"
+    broker.APPROVAL_KEY.write_text(key)
+    now = int(time.time())
+    good = {"expires": now + 600, "mac": webmod.sign(key, rid, job, now + 600)}
+    broker.check_approval(job, rid, good)
+    for args in (({**job, "command": "id; x"}, rid, good), (job, "cd" * 8, good), (job, rid, {**good, "expires": now + 601}),
+                 (job, rid, None), (job, rid, {}), (job, rid, {**good, "mac": "ü" * 64}),
+                 (job, rid, {"expires": now - 1, "mac": webmod.sign(key, rid, job, now - 1)}),
+                 (job, rid, {"expires": now + 9999, "mac": webmod.sign(key, rid, job, now + 9999)}),
+                 (job, rid, {"expires": now + 600, "mac": webmod.sign(cli.container_key(121), rid, job, now + 600)})):
+        denied(broker.check_approval, *args)
+    cfg = {"ops_enabled": True, "app_update": True}
+    for verb in broker.SIGNED_VERBS:
+        denied(broker.handle_request, {"verb": verb, "command": "id"}, cfg)
+        denied(broker.handle_request, {"verb": "start", "request_id": rid, "job": {"verb": verb, "command": "id"}}, cfg)
+
+
+def test_rules(b: Browser) -> None:
+    assert b.post("/api/rule", vmid=105, category="root", mode="auto", password=PASSWORD) == (400, "invalid"), "root is never automatic"
+    assert b.post("/api/rule", vmid=105, category="restart", mode="ask") == (200, None), "stricter needs no password"
+    res = server.restart_service(105, "nginx")
+    assert res["state"] == "waiting_for_approval"
+    b.post(f"/api/requests/{res['job_id']}", decision="allow")
+    assert wait_for(lambda: (r := server.job_status(105, res["job_id"]))["state"] == "finished" and r, "restart")["healthy"]
+    assert b.post("/api/rule", vmid=105, category="restart", mode="auto") == (403, "password_wrong"), "looser needs the password"
+    assert b.post("/api/rule", vmid=105, category="restart", mode="auto", password=PASSWORD) == (200, None)
+    assert b.post("/api/rule", vmid=105, category="app", mode="never") == (200, None)
+    assert "does not allow" in denied(server.update_app, 105)
+    assert b.post("/api/rule", vmid=105, category="app", mode="ask", password=PASSWORD) == (200, None)
+    assert b.post("/api/rule", vmid=110, category="app", mode="auto", password=PASSWORD) == (400, "invalid")
+
+
+def test_freeze(b: Browser) -> None:
+    res = server.update_app(105)
+    assert b.post("/api/freeze", on=True) == (200, None)
+    assert "FROZEN" in denied(server.restart_service, 105, "nginx") and "FROZEN" in denied(server.run_in_container, 105, "id")
+    assert b.post(f"/api/requests/{res['job_id']}", decision="allow") == (409, "frozen")
+    assert b.post("/api/freeze", on=False) == (403, "password_wrong")
+    assert b.post("/api/freeze", on=False, password=PASSWORD) == (200, None)
+    (CONFIG / "FREEZE").write_text("{}")
+    assert b.post("/api/freeze", on=False, password=PASSWORD) == (409, "frozen_by_cli")
+    (CONFIG / "FREEZE").unlink()
+    b.post(f"/api/requests/{res['job_id']}", decision="deny")
+    assert server.restart_service(105, "nginx")["healthy"]
+
+
+def test_guessing(b: Browser) -> None:
+    other = Browser()
+    answers = [other.post("/api/login", password=f"guess{i}")[1] for i in range(7)]
+    assert answers[-1] == "password_locked" and "password_wrong" in answers, answers
+    assert other.post("/api/login", password=PASSWORD) == (429, "password_locked"), "locked also for the right one"
+    assert b.call("/api/state")[0] == 200, "an open session goes on"
+    b.post("/api/logout")
+    assert b.call("/api/state")[0] == 401
+
+
+def test_down() -> None:
+    web.terminate()
+    web.wait(10)
+    before = len(ran)
+    assert "proxmox-mcp-web" in denied(server.restart_service, 105, "nginx") and len(ran) == before, "no answer means no"
+
+
+def example_data() -> None:
+    server.restart_service(105, "immich-web")
+    server.audit("exec", 110, True, {"cmd_preview": "df -h /", "rc": 0})
+    server.update_app(105)
+    server.run_as_root(105, "cp /opt/app/config.yml /opt/app/config.yml.bak\nsed -i 's/^workers: .*/workers: 2/' /opt/app/config.yml\nsystemctl restart app",
+                       "Die App braucht zu viel Speicher. Ich möchte die Zahl der gleichzeitigen Prozesse von 8 auf 2 senken.")
+
+
+def main() -> int:
+    b = Browser()
+    wait_for(lambda: b.call("/")[0] == 200, "website start")
+    threading.Thread(target=server.approval_worker, daemon=True).start()
+    if "--serve" in sys.argv:
+        example_data()
+        print(f"https://127.0.0.1:{PORT}  password: {PASSWORD}", flush=True)
+        return web.wait()
+    try:
+        for name, test in list(globals().items()):
+            if name.startswith("test_"):
+                test(b) if test.__code__.co_argcount else test()
+                print(f"[PASS] web: {name[5:]}", flush=True)
+    finally:
+        web.kill()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

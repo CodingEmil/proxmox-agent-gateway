@@ -10,6 +10,8 @@ The base images are built once in /var/cache/proxmox-mcp-test (delete a folder t
 works on an overlay of them, so nothing a test does survives. Docker and the Proxmox API are not covered.
 """
 import argparse
+import hashlib
+import hmac
 import importlib.machinery
 import importlib.util
 import json
@@ -26,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = Path("/var/cache/proxmox-mcp-test")
 SUITES = {"bookworm": 12, "trixie": 13}
+APPROVAL_KEY = "5e" * 32
 PACKAGES = "systemd,systemd-sysv,dbus,libpam-systemd,openssh-server,sudo,python3,acl,procps,iproute2,nftables"
 
 
@@ -74,6 +77,7 @@ class Container:
         (self.fs / "opt/enroll").mkdir(parents=True)
         for f in ("enroll-ct.sh", "ct-ops-broker"):
             shutil.copy(ROOT / f, self.fs / "opt/enroll" / f)
+        (self.fs / "opt/enroll/approval_key").write_text(APPROVAL_KEY)
         self.log = (self.tmp / "boot.log").open("w")
         self.proc = subprocess.Popen(
             ["systemd-nspawn", "-q", "-D", str(self.fs), "-M", self.name, "-b", "--network-veth", "--private-users=no",
@@ -124,6 +128,13 @@ class Container:
         p = self.ssh("broker", "ai-broker", stdin=json.dumps(req) + "\n")
         assert p.returncode == 0, (req, p.stdout, p.stderr)
         return json.loads(p.stdout)
+
+    def approved(self, job: dict, job_id: str, expires_in: int = 300) -> dict:
+        """Start a job with the signature that the website would make."""
+        expires = int(time.time()) + expires_in
+        text = json.dumps({"id": job_id, "job": job, "expires": expires}, sort_keys=True, separators=(",", ":"))
+        mac = hmac.new(APPROVAL_KEY.encode(), text.encode(), hashlib.sha256).hexdigest()
+        return self.broker(verb="start", job=job, request_id=job_id, approval={"expires": expires, "mac": mac})
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -354,13 +365,31 @@ rm -r /srv/demo; mkdir /srv/demo
     plan = c.broker(verb="plan-app-update")
     assert plan["app"] == "demo" and plan["versions"] == {"demo": "1.0.0"}, plan
     job = "34" * 8
-    assert c.broker(verb="start", job={"verb": "app-update"}, request_id=job)["state"] == "running"
+    assert "approval" in c.broker(verb="start", job={"verb": "app-update"}, request_id=job)["detail"], "no signature"
+    assert c.approved({"verb": "app-update"}, job)["state"] == "running"
     res = c.broker(verb="job", wait=30)["result"]
     assert res["exit_code"] == 0 and res["changed"] == {"demo": ["1.0.0", "1.1.0"]} and res["stdout"].strip() == "done", res
     assert c.ai("ls /srv/demo").returncode != 0, "a replaced folder lost its lock"
     c.root("chmod 757 /usr/bin/update")
-    assert "error" in c.broker(verb="start", job={"verb": "app-update"}, request_id="56" * 8), "updater writable by others"
+    assert "error" in c.approved({"verb": "app-update"}, "56" * 8), "updater writable by others"
     c.root("rm -r /usr/bin/update /srv/demo")
+
+
+def check_root_commands(c: Container) -> None:
+    """Root needs a signature for exactly this command. It works once, and folder locks survive it."""
+    assert c.root("stat -c '%a %U' /etc/ct-ops-broker/approval_key").stdout == "600 root\n"
+    assert c.ai("cat /etc/ct-ops-broker/approval_key").returncode != 0
+    c.root("mkdir -p /srv/demo")
+    c.enroll("--ops", "--protect", "/srv/private", "--protect", "/srv/demo")
+    cmd = {"verb": "root-exec", "command": "id -u; echo 'ü $HOME'; rm -r /srv/demo; mkdir /srv/demo"}
+    for res in (c.broker(verb="start", job=cmd, request_id="a1" * 8), c.broker(**cmd), c.approved(cmd, "a1" * 8, -5)):
+        assert res["error"] == "policy_denied", res
+    assert c.approved(cmd, "a1" * 8)["state"] == "running"
+    res = c.broker(verb="job", job_id="a1" * 8, wait=20)["result"]
+    assert res["exit_code"] == 0 and res["stdout"] == "0\nü $HOME\n", res
+    assert c.ai("ls /srv/demo").returncode != 0, "a replaced folder lost its lock"
+    assert "error" in c.approved(cmd, "a1" * 8), "approval used twice"
+    c.root("rm -r /srv/demo")
 
 
 def check_network_guard(c: Container) -> None:
@@ -427,7 +456,7 @@ def check_downgrade_and_uninstall(c: Container) -> None:
 
 
 CHECKS = [check_unprivileged, check_home_locked, check_process_cleanup, check_ops, check_restart, check_disk_usage,
-          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update,
+          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands,
           check_network_guard, check_fixed_actions_only, check_deny_logs_again, check_downgrade_and_uninstall]
 
 

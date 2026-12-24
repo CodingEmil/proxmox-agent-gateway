@@ -93,6 +93,8 @@ def run_offline_tests():
     tmpdir = Path(tempfile.mkdtemp(prefix="ct-broker-test-"))
     br.AUDIT_LOG = tmpdir / "audit.jsonl"
     br.LOCK_FILE = tmpdir / "broker.lock"
+    br.APPROVAL_KEY = tmpdir / "approval_key"
+    br.APPROVAL_KEY.write_text("5e" * 32)
 
     ops_cfg = {
         "ops_enabled": True,
@@ -367,6 +369,7 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
         with mock.patch.object(br, "load_config", return_value=ops_cfg), \
              mock.patch.object(br, "handle_packages", return_value={"exit_code": 0}):
             assert br.run_job(rid) == 0
+        br._approved_job = False  # a job is a process of its own
         done = br.handle_request({"verb": "job"}, ops_cfg)
         assert done["state"] == "finished" and done["result"]["exit_code"] == 0, done
         for bad in ({"job_id": "../x"}, {"job_id": "ffffffff"}, {"wait": 46}, {"wait": True}):
@@ -378,7 +381,8 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
     # 12f. App updates: only with permission, only the updater of the community scripts, versions before and after
     updater = Path(tempfile.mkdtemp(prefix="ct-broker-app-")) / "update"
     app_cfg = {**ops_cfg, "app_update": True}
-    with mock.patch.object(br, "APP_UPDATER", updater):
+    assert rejected({"verb": "app-update"}, app_cfg, PermissionError), "runs only as an approved job"
+    with mock.patch.object(br, "APP_UPDATER", updater), mock.patch.object(br, "_approved_job", True):
         assert rejected({"verb": "app-update"}, app_cfg, ValueError), "no updater"
         uid = mock.patch.object(br.os, "lstat", return_value=mock.Mock(st_mode=0o100755, st_uid=0))
         for text, slug in (('export SCRIPT_SLUG="zigbee2mqtt"\nexport X="https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main"', "zigbee2mqtt"),
@@ -1074,7 +1078,7 @@ def run_trend_test():
 def run_installer_test():
     root = Path(__file__).resolve().parents[1]
     src = (root / "install.sh").read_text(encoding="utf-8")
-    files = re.search(r"^FILES=\((.+)\)$", src, re.M).group(1).split()
+    files = re.search(r"^FILES=\(([^)]+)\)$", src, re.M).group(1).split()
     setup = src.split("SETUP_SH='", 1)[1].split("\n'\n", 1)[0]
     assert all((root / f).is_file() and f in setup for f in files), files
     needed = set(re.findall(r"^([A-Z_]+)=", (root / "env.example").read_text(encoding="utf-8"), re.M))
@@ -1096,7 +1100,8 @@ def run_installer_test():
         assert "saddr != { 192.0.2.1, 192.0.2.2 } counter drop" in rules("127.0.0.1,192.0.2.1,192.0.2.2").stdout
         assert "dport 8443 counter drop" in rules("127.0.0.1").stdout
         allowed = rules("*")
-        assert allowed.returncode == 0 and "chain input" in allowed.stdout and "drop" not in allowed.stdout
+        assert allowed.returncode == 0 and "chain input" in allowed.stdout and "dport 8443" not in allowed.stdout
+        assert "dport 8444 ip saddr != { 10.0.0.0/8" in allowed.stdout, "website: private networks only by default"
         assert rules("127.0.0.1,*").returncode != 0 and rules("alle").returncode != 0
     print("[PASS] 29. Client filter: listed, loopback only, all and invalid")
 
@@ -1169,7 +1174,7 @@ def run_live_mcp_tests():
         "list_enrolled_containers",
         "run_in_container", "restart_service", "update_container",
         "compose_action", "check_container_policy",
-        "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app",
+        "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app", "run_as_root",
     }
     assert set(tools) == expected_tools, f"Tool mismatch: {set(tools) ^ expected_tools}"
     # Verify MCP tool annotations and read-only diagnostics.
@@ -1190,7 +1195,7 @@ def run_live_mcp_tests():
         "get_pbs_task_log",
         "run_in_container", "restart_service", "update_container",
         "compose_action", "check_container_policy",
-        "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app",
+        "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app", "run_as_root",
     }
     ro_results = {}
     for name in sorted(ro_no_args):

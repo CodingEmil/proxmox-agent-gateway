@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Runs the setup part of install.sh on this machine and checks both services under systemd.
+# Only for throwaway machines such as a CI runner: it installs to /opt/proxmox-mcp and /etc/proxmox-mcp.
+set -euo pipefail
+[[ "${CI:-}" == true && $EUID -eq 0 ]] || { echo "Only as root on a CI runner" >&2; exit 1; }
+cd "$(dirname "$0")/.."
+
+eval "$(sed -n '/^FILES=(/,/)$/p' install.sh)"
+SETUP_SH="$(sed -n "/^SETUP_SH='/,/^'\$/p" install.sh | sed "1d;\$d")"
+mkdir -p /root/proxmox-mcp-src
+tar -cz "${FILES[@]/#/./}" | tar -xz -C /root/proxmox-mcp-src
+bash -c "$SETUP_SH" bash 127.0.0.1
+cp /etc/proxmox-mcp/mcp-ca.crt /etc/proxmox-mcp/pve.pem
+(umask 077; echo 00000000-0000-0000-0000-000000000000 > /etc/proxmox-mcp/token)
+sed 's/^MCP_HOST_IP=.*/MCP_HOST_IP=127.0.0.1/; s/^PVE_HOST=.*/PVE_HOST=192.0.2.10/' env.example > /etc/proxmox-mcp/env
+out="$(pve-mcp web-password)"
+password="$(grep -oE '([a-z2-9]{4}-){3}[a-z2-9]{4}' <<<"$out")"
+systemctl enable --now proxmox-mcp.service
+trap 'journalctl -u proxmox-mcp -u proxmox-mcp-web --no-pager -n 40' ERR
+
+ca=(--silent --cacert /etc/proxmox-mcp/mcp-ca.crt --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null -w '%{http_code}')
+web=https://127.0.0.1:8444
+check() { [[ "$2" == "$3" ]] || { echo "[FAIL] gateway: $1: got '$2', want '$3'" >&2; false; }; echo "[PASS] gateway: $1"; }
+post() { curl "${ca[@]}" -b /tmp/cookies -c /tmp/cookies -H 'Content-Type: application/json' -H "Origin: $web" -d "$2" "$web$1"; }
+# Same restrictions as the MCP server
+as_mcp() { systemd-run --quiet --wait --pipe -p DynamicUser=yes -p ProtectSystem=strict -p PrivateTmp=yes -p "RestrictAddressFamilies=AF_UNIX AF_INET" "$@"; }
+
+check "MCP needs the bearer" "$(curl "${ca[@]}" -X POST https://127.0.0.1:8443/mcp)" 401
+check "website is up" "$(curl "${ca[@]}" "$web/")" 200
+check "website needs a login" "$(curl "${ca[@]}" "$web/api/state")" 401
+check "generated password works" "$(post /api/login "{\"password\":\"$password\"}")" 200
+check "session works" "$(curl "${ca[@]}" -b /tmp/cookies "$web/api/state")" 200
+check "MCP user reaches the approval service" "$(as_mcp /usr/bin/python3 -c "
+import json, socket
+s = socket.socket(socket.AF_UNIX); s.connect('/run/proxmox-mcp-web/requests.sock'); s.sendall(b'{\"op\":\"running\"}\n')
+print(json.loads(s.makefile().readline()))")" "{'requests': []}"
+check "emergency stop on the website" "$(post /api/freeze '{"on":true}')" 200
+check "MCP user sees the emergency stop" "$(as_mcp /usr/bin/stat -c %F /var/lib/proxmox-mcp-web/FREEZE)" "regular file"
+check "MCP user cannot read the database" "$(as_mcp /usr/bin/cat /var/lib/proxmox-mcp-web/web.sqlite 2>/dev/null | wc -c)" 0
+pve-mcp unfreeze >/dev/null
+check "pve-mcp unfreeze lifts it" "$(test -e /var/lib/proxmox-mcp-web/FREEZE && echo there || echo gone)" gone
+check "website user cannot read the SSH keys" "$(runuser -u proxmox-mcp-web -- cat /etc/proxmox-mcp/broker_key 2>/dev/null | wc -c)" 0
+nft list table inet proxmox_mcp | grep -q 'dport 8444 ip saddr !=' && echo "[PASS] gateway: firewall covers the website"

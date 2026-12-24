@@ -12,6 +12,8 @@ update, repair, app-update and compose pull|up can also run as a job (start, job
 import datetime
 import fcntl
 import glob
+import hashlib
+import hmac
 import itertools
 import json
 import os
@@ -26,12 +28,13 @@ from pathlib import Path
 
 BROKER_PATH = Path("/usr/local/sbin/ct-ops-broker")
 CONFIG_PATH = Path("/etc/ct-ops-broker/config.json")
+APPROVAL_KEY = Path("/etc/ct-ops-broker/approval_key")
 AUDIT_LOG = Path("/var/log/ct-ops-broker-audit.jsonl")
 LOCK_FILE = Path("/run/ct-ops-broker.lock")
 JOB_DIR = Path("/var/lib/ct-ops-broker/jobs")
 
 AI_USER = "ai-ops"
-MAX_REQUEST_BYTES = 8_192
+MAX_REQUEST_BYTES = 32_768
 MAX_CAPTURE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 32_768
 MAX_DIFF_ITEMS = 50
@@ -42,6 +45,8 @@ JOB_TIMEOUT_SECONDS = 3600  # package updates and image pulls: killing them earl
 APP_UPDATE_TIMEOUT_SECONDS = 3 * 3600  # some apps are compiled during the update
 MAX_JOB_WAIT_SECONDS = 45
 KEEP_JOBS = 20
+KEEP_JOB_SECONDS = 3600  # longer than any approval is valid, so none can be used twice
+MAX_APPROVAL_SECONDS = 900
 
 SERVICE_UNIT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9@_.:-]{0,127}$")
 COMPOSE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
@@ -81,7 +86,12 @@ APP_UPDATE_REFUSALS = {
     113: "The container has less memory or fewer CPU cores than the app needs for an update. The admin has to raise them.",
     114: "More than 80 percent of the disk is used. Free some space first, see disk_usage and cleanup.",
 }
+# A clean environment as in a root login
+LOGIN_ENV = ["env", "-i", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash", "TERM=xterm", "LANG=C.UTF-8",
+             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "DEBIAN_FRONTEND=noninteractive"]
 COMPOSE_VERBS = ("ps", "logs", "pull", "up", "restart")
+# Only with a signature from the website of the gateway, which the MCP server cannot make
+SIGNED_VERBS = ("app-update", "root-exec")
 JOB_UNIT_PREFIX = "ct-ops-job-"
 DENIED_SERVICES = {
     "ssh.service", "sshd.service",
@@ -134,6 +144,7 @@ REDACT_PATTERNS = [
 ]
 
 _current_request_id: str | None = None
+_approved_job = False
 
 
 def sanitize_text(text: str, limit: int = MAX_OUTPUT_CHARS, tail: bool = False) -> str:
@@ -552,7 +563,35 @@ def run_change(cfg: dict, verb: str, cmd: list[str], timeout: int) -> dict:
         }
         if diff_err:
             resp["service_diff_error"] = diff_err
+        # The command may have replaced whole folders. Lock them again before the AI can look.
+        lost = [p for p in (cfg.get("protect_paths", []) if has_shell(cfg) else [])
+                if os.path.isdir(p) and not os.path.islink(p) and run_cmd(["setfacl", "-m", f"u:{AI_USER}:---", p], timeout=10)[0] != 0]
+        if lost:
+            resp["lock_error"] = f"{len(lost)} folders could not be locked again, the admin should run pve-mcp add"
         return resp
+
+
+def handle_root_exec(cfg: dict, command: str) -> dict:
+    """A command that the admin has read and allowed on the website. Runs only as a signed job."""
+    if not isinstance(command, str) or not command.strip() or len(command) > 4000 or "\x00" in command:
+        raise ValueError("Invalid command")
+    return run_change(cfg, "root-exec", [*LOGIN_ENV, "bash", "-c", command], JOB_TIMEOUT_SECONDS)
+
+
+def check_approval(job: dict, request_id: str, approval) -> None:
+    """The website of the gateway has signed exactly this action for this container. Same text as sign() in web.py."""
+    try:
+        key = APPROVAL_KEY.read_text(encoding="ascii").strip()
+    except OSError:
+        raise PermissionError("No approval key in this container, the admin has to run pve-mcp add") from None
+    expires, mac = (approval.get("expires"), approval.get("mac")) if isinstance(approval, dict) else (None, None)
+    if type(expires) is not int or not isinstance(mac, str) or not mac.isascii() or len(key) != 64:
+        raise PermissionError("This action needs an approval on the website of the gateway")
+    text = json.dumps({"id": request_id, "job": job, "expires": expires}, sort_keys=True, separators=(",", ":"))
+    if not hmac.compare_digest(hmac.new(key.encode(), text.encode(), hashlib.sha256).hexdigest(), mac):
+        raise PermissionError("The approval does not belong to this action")
+    if not 0 <= expires - time.time() <= MAX_APPROVAL_SECONDS:
+        raise PermissionError("The approval has expired (or the clocks of gateway and container differ)")
 
 
 def app_slug() -> str:
@@ -592,19 +631,9 @@ def handle_app_update(cfg: dict, dry_run: bool) -> dict:
         audit("plan-app-update", True, {"app": slug})
         return {"dry_run": True, "app": slug, "versions": before, "disk_used_pct": used, "exit_code": 0,
                 "note": "The updater has no preview. It refuses to run if more than 80 percent of the disk is used."}
-    # A clean environment as in a root login. PHS_SILENT is the unattended mode of the community scripts:
+    # PHS_SILENT is the unattended mode of the community scripts:
     # questions are answered with their safe default, there is no terminal to ask.
-    res = run_change(cfg, "app-update", ["env", "-i", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash", "TERM=xterm",
-                                         "LANG=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                                         "DEBIAN_FRONTEND=noninteractive", "PHS_SILENT=1", "bash", str(APP_UPDATER)],
-                     APP_UPDATE_TIMEOUT_SECONDS)
-    # An updater may replace whole folders. Lock them again before the AI can look.
-    lost = []
-    for path in cfg.get("protect_paths", []) if has_shell(cfg) else []:
-        if os.path.isdir(path) and not os.path.islink(path) and run_cmd(["setfacl", "-m", f"u:{AI_USER}:---", path], timeout=10)[0] != 0:
-            lost.append(path)
-    if lost:
-        res["lock_error"] = f"{len(lost)} folders could not be locked again, the admin should run pve-mcp add"
+    res = run_change(cfg, "app-update", [*LOGIN_ENV, "PHS_SILENT=1", "bash", str(APP_UPDATER)], APP_UPDATE_TIMEOUT_SECONDS)
     after = app_versions()
     res.update(app=slug, versions=after, changed={k: [before.get(k), v] for k, v in after.items() if before.get(k) != v})
     if res["exit_code"] in APP_UPDATE_REFUSALS:
@@ -843,6 +872,8 @@ def handle_check(cfg: dict) -> dict:
         failures.append(f"{AI_USER} missing or has extra groups: {out_g.strip()}")
     if cfg.get("shell") is True and run_cmd(["nft", "list", "table", "inet", "ai_ops_guard"], timeout=5)[0] != 0:
         failures.append("network guard for ai-ops is not active (systemctl restart ai-ops-firewall)")
+    if cfg.get("ops_enabled") and not APPROVAL_KEY.is_file():
+        failures.append("approval key missing, run pve-mcp add for this container")
     if not has_shell(cfg) and os.path.exists(f"/home/{AI_USER}/.ssh"):
         failures.append(f"{AI_USER} has a key although shell access is off")
     for ppath in cfg.get("protect_paths", []):
@@ -886,15 +917,17 @@ def job_files() -> list[Path]:
     return sorted(JOB_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
-def handle_start(cfg: dict, job: dict, request_id: str | None) -> dict:
+def handle_start(cfg: dict, job: dict, request_id: str | None, approval=None) -> dict:
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
     if not isinstance(job, dict) or not (
-            job.get("verb") in ("update", "repair", "app-update")
+            job.get("verb") in ("update", "repair", "app-update", "root-exec")
             or job.get("verb") == "compose" and job.get("action") in ("pull", "up")):
-        raise ValueError("Only update, repair, app-update and compose pull or up can run as a job")
+        raise ValueError("Only update, repair, app-update, root-exec and compose pull or up can run as a job")
     if request_id is None:
         raise ValueError("A job needs a request_id")
+    if job["verb"] in SIGNED_VERBS:
+        check_approval(job, request_id, approval)
     if job["verb"] == "app-update":
         handle_app_update(cfg, True)  # refuse now, not after the start
     if job["verb"] == "compose":
@@ -904,7 +937,8 @@ def handle_start(cfg: dict, job: dict, request_id: str | None) -> dict:
         if (JOB_DIR / f"{request_id}.json").exists():
             raise ValueError("This job already exists")
         for old in job_files()[KEEP_JOBS - 1:]:
-            old.unlink(missing_ok=True)
+            if time.time() - old.stat().st_mtime > KEEP_JOB_SECONDS:
+                old.unlink(missing_ok=True)
         write_job({"id": request_id, "request": job, "started": int(time.time())})
     # RefuseManualStop: needrestart, called by apt, must not restart the job that is running apt
     rc, _, err = run_cmd(["systemd-run", "--quiet", "--collect", "--no-ask-password", f"--unit={job_unit(request_id)}",
@@ -950,9 +984,10 @@ def handle_job(cfg: dict, job_id: str, wait: int) -> dict:
 
 def run_job(job_id: str) -> int:
     """Entry point of the systemd unit. sudo allows ai-broker no arguments, so only root gets here."""
-    global _current_request_id
+    global _current_request_id, _approved_job
     if not REQUEST_ID_RE.fullmatch(job_id):
         return 2
+    _approved_job = True  # handle_start has checked the signature before it wrote the job
     _current_request_id = job_id
     job = read_job(job_id)
     result = respond({**job["request"], "request_id": job_id}, load_config)
@@ -975,6 +1010,8 @@ def handle_request(req: dict, cfg: dict) -> dict:
     rid = validate_request_id(req.get("request_id"))
     _current_request_id = rid
     verb = req.get("verb")
+    if verb in SIGNED_VERBS and not _approved_job:
+        raise PermissionError("This action needs an approval and runs only as a job")
     if verb == "restart":
         res = handle_restart(cfg, req.get("service", ""))
     elif verb == "update":
@@ -983,6 +1020,8 @@ def handle_request(req: dict, cfg: dict) -> dict:
         res = handle_packages(cfg, "repair", REPAIR_SH)
     elif verb in ("app-update", "plan-app-update"):
         res = handle_app_update(cfg, verb == "plan-app-update")
+    elif verb == "root-exec":
+        res = handle_root_exec(cfg, req.get("command", ""))
     elif verb == "cleanup":
         res = handle_cleanup(cfg, req.get("target", ""), req.get("dry_run") is not False)
     elif verb == "disk-usage":
@@ -999,7 +1038,7 @@ def handle_request(req: dict, cfg: dict) -> dict:
     elif verb == "check":
         res = handle_check(cfg)
     elif verb == "start":
-        res = handle_start(cfg, req.get("job"), rid)
+        res = handle_start(cfg, req.get("job"), rid, req.get("approval"))
     elif verb == "job":
         res = handle_job(cfg, req.get("job_id", ""), req.get("wait", 0))
     else:
