@@ -449,11 +449,14 @@ Set it up?')"; then guest_control || msg_warn "$(L "Nicht eingerichtet. Später 
   run "$(L "Dienst starten" "Start the service")" ct systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
   DONE=1
 
+  printf ' %s→%s %s ...' "$BL" "$CL" "$(L "Warte auf Dienste" "Waiting for services")"
   for i in {1..10}; do
-    ct pve-mcp doctor --json </dev/null >/dev/null 2>&1 && break
-    sleep 2
+    ct systemctl is-active --quiet proxmox-mcp.service proxmox-mcp-web.service </dev/null \
+      && ct ss -tln </dev/null 2>/dev/null | grep -q ":$PORT " && break
+    printf '.'
+    sleep 1
   done
-  printf '\n'
+  printf '\n\n'
   ct pve-mcp doctor </dev/null || die "$(L "Der Container $CTID steht, aber die Prüfung oben meldet Fehler. Nach der Korrektur: pct exec $CTID -- pve-mcp doctor" "Container $CTID is there, but the check above reports errors. After fixing them: pct exec $CTID -- pve-mcp doctor")"
 
   if yes "$(L "Jetzt Container verbinden? Du kannst mehrere auswählen." "Connect containers now? You can select several.")"; then link_all "$ip"; fi
