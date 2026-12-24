@@ -240,6 +240,8 @@ Then ask your AI to list the Proxmox nodes. Monitoring now works for the whole c
 
 ## The website
 
+<img src="assets/website.png" width="100%" alt="The website of the gateway: two requests of the AI, an app update and a root command with the exact text, each with Deny and Allow">
+
 Open `https://<GATEWAY_IP>:8444` on your computer or phone. The installer prints the password. The browser warns once, because the certificate comes from your own gateway. The page speaks English and German.
 
 - **Requests:** what the AI wants to do, with the exact command. You allow or deny it. An allowed action starts by itself, the AI does not have to wait for it.
@@ -534,7 +536,7 @@ Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses lo
 |---|---|
 | [install.sh](install.sh) | Creates and sets up the gateway container from the Proxmox host |
 | [server.py](server.py) · [service](proxmox-mcp.service) · [daily check](proxmox-mcp-check.timer) · [filter](proxmox-mcp-filter) | HTTPS gateway, systemd credentials and nftables |
-| [web.py](web.py) · [web/](web) · [service](proxmox-mcp-web.service) | Website: approvals, rules and history |
+| [web.py](web.py) · [web/](web) · [service](proxmox-mcp-web.service) | Website: approvals, rules and history. Look based on [T3 Code](https://github.com/pingdotgg/t3code), [licenses](web/LICENSES.txt) of font and icons |
 | [pve-mcp](pve-mcp) · [enroll-ct.sh](enroll-ct.sh) · [ct-ops-broker](ct-ops-broker) | Gateway CLI, target installer and privileged maintenance |
 | [env.example](env.example) · [targets.example.json](targets.example.json) | Gateway configuration and per-VMID policy |
 | [tests/selfcheck.py](tests/selfcheck.py) | Offline and live verification |

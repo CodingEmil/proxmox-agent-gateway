@@ -10,7 +10,7 @@ export LC_ALL=C.UTF-8
 
 TARBALL=https://github.com/CodingEmil/proxmox-agent-gateway/archive/refs/heads/master.tar.gz
 FILES=(server.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer
-  web.py web/index.html web/app.js web/style.css web/icon.svg proxmox-mcp-web.service)
+  web.py web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 proxmox-mcp-web.service)
 API_USER=ai-agent@pve
 PORT=8443
 OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
@@ -85,7 +85,7 @@ python3 -m venv /opt/proxmox-mcp
 cd /root/proxmox-mcp-src
 install -d -m 0755 /opt/proxmox-mcp/web
 install -m 0644 server.py web.py /opt/proxmox-mcp/
-install -m 0644 web/index.html web/app.js web/style.css web/icon.svg /opt/proxmox-mcp/web/
+install -m 0644 web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 /opt/proxmox-mcp/web/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
 ln -sf /usr/local/sbin/pve-mcp /usr/bin/pve-mcp   # `pct enter` has no /usr/local/sbin in PATH

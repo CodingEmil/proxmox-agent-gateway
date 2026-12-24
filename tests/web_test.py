@@ -275,7 +275,7 @@ def example_data() -> None:
     server.audit("exec", 110, True, {"cmd_preview": "df -h /", "rc": 0})
     server.update_app(105)
     server.run_as_root(105, "cp /opt/app/config.yml /opt/app/config.yml.bak\nsed -i 's/^workers: .*/workers: 2/' /opt/app/config.yml\nsystemctl restart app",
-                       "Die App braucht zu viel Speicher. Ich möchte die Zahl der gleichzeitigen Prozesse von 8 auf 2 senken.")
+                       os.environ.get("REASON", "Die App braucht zu viel Speicher. Ich möchte die Zahl der gleichzeitigen Prozesse von 8 auf 2 senken."))
 
 
 def main() -> int:
