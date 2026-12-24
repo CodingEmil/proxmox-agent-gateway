@@ -522,42 +522,14 @@ def test_guests(b: Browser) -> None:
 
 
 def test_connect(b: Browser) -> None:
-    """The blocks for macOS and Linux run for real, in an empty home with stand-ins for the programs."""
-    assert Browser().call("/api/connect?client=codex&system=linux")[0] == 401, "contains the password of the AI"
-    assert b.call("/api/connect?client=x&system=linux")[0] == 400
+    """The connect endpoint returns the AI setup prompt with URL, bearer and CA certificate."""
+    assert Browser().call("/api/connect?lang=en")[0] == 401, "contains the password of the AI"
     ca, bearer = (CONFIG / "mcp-ca.crt").read_text().strip(), "b" * 64
-    for client in connect.CLIENTS:
-        for system in connect.SYSTEMS:
-            for lang in ("de", "en"):
-                status, guide, _ = b.call(f"/api/connect?client={client}&system={system}&lang={lang}")
-                assert status == 200 and guide["secret"] == bearer and all(s["title"] for s in guide["steps"]), guide
-                links = "".join(base64.b64decode(q["config"][0]).decode() if "config" in (q := urllib.parse.parse_qs(urllib.parse.urlsplit(s.get("link", "")).query)) else "" for s in guide["steps"])
-                assert bearer in str(guide["steps"]) + links and any(ca in s.get("code", "") for s in guide["steps"]), (client, system)
-            if system == "windows" or client == "other" or client == "desktop" and not shutil.which("node"):
-                continue
-            home = Path(tempfile.mkdtemp(dir=TMP))
-            (home / "bin").mkdir()
-            for name in ("claude", "codex", "pi", "vibe", "launchctl", "security"):
-                (home / "bin" / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "$HOME/calls"\n')
-                (home / "bin" / name).chmod(0o755)
-            (home / ".bashrc").write_text("alias keep=this\n")
-            (settings := home / ".config/Claude/claude_desktop_config.json").parent.mkdir(parents=True)
-            settings.write_text('{"theme": "dark", "mcpServers": {"other": {"command": "x"}}}')
-            code = next(s["code"] for s in guide["steps"] if "code" in s)
-            for _ in range(2):  # pasting twice must not leave anything twice
-                p = subprocess.run(["bash", "-c", code], capture_output=True, text=True,
-                                   env={"HOME": str(home), "PATH": f"{home}/bin:{os.environ['PATH']}", "SHELL": "/bin/bash"})
-                assert p.returncode == 0, (client, system, p)
-            assert (home / connect.CA_FILE).read_text().strip() == ca
-            rc = (home / ".bashrc").read_text()
-            assert rc.startswith("alias keep=this\n") and rc.count("NODE_EXTRA_CA_CERTS") == (client in ("claude-code", "pi")), rc
-            if client in ("codex", "vibe"):
-                env = (home / f".{client}/.env").read_text().splitlines()
-                assert env == [f"SSL_CERT_FILE='{home}/{connect.CA_FILE}'", f"PROXMOX_MCP_BEARER={bearer}"], env
-            if client == "desktop":
-                config = json.loads(settings.read_text())
-                assert config["theme"] == "dark" and set(config["mcpServers"]) == {"other", "proxmox"}, config
-                assert config["mcpServers"]["proxmox"]["env"]["AUTH"] == f"Bearer {bearer}"
+    for lang in ("de", "en"):
+        status, guide, _ = b.call(f"/api/connect?lang={lang}")
+        assert status == 200 and guide["secret"] == bearer and len(guide["steps"]) == 1, guide
+        step = guide["steps"][0]
+        assert step["title"] and bearer in step["code"] and ca in step["code"] and connect.CA_FILE in step["code"], step
 
 
 def test_freeze(b: Browser) -> None:

@@ -40,7 +40,7 @@ const TEXT = {
     c_start: "Einschalten", c_stop: "Ausschalten und neu starten", c_resources: "RAM und CPU", d_start: "Den ganzen Container oder die VM", d_stop: "Den ganzen Container oder die VM", d_resources: "Zuteilung in Proxmox ändern",
     memory: "RAM", cores: "CPU-Kerne", unlimited: "unbegrenzt", afterRestart: "Gilt nach dem nächsten Neustart", guestProblem: "Die Liste der Container und VMs ist nicht aktuell:", others: "Weitere Gäste", power: "Status", on: "Läuft", off: "Aus",
     onlyOutside: "Nicht verbunden: Die KI kommt nicht hinein. Sie sieht nur Status und Auslastung.", connectCt: "Container verbinden", connectCtHow: "Im Gateway-Container ausführen:", noControl: "Start, Stopp, RAM und CPU sind nicht eingerichtet. Im Gateway-Container:",
-    connect: "KI verbinden", connectLead: "Kopiere den Prompt für deinen KI-Agenten oder wähle eine manuelle Anleitung.", program: "Methode", system: "System", promptProgram: "Prompt für KI", otherProgram: "Anderes",
+    connect: "KI verbinden", connectLead: "Kopiere den Prompt und füge ihn in deinen KI-Agenten ein — er richtet die Verbindung selbst ein.",
     copy: "Kopieren", copied: "Kopiert", noAi: "Noch keine KI verbunden", noAiText: "Verbinde zuerst dein KI-Programm, zum Beispiel Claude oder Cursor. Das dauert etwa eine Minute.",
     c_snapshot: "Snapshot vor Änderungen", d_snapshot: "Vor Updates und Root-Befehlen, nach 3 Tagen gelöscht", m_on: "Automatisch", m_off: "Nie", snapNew: "Snapshot {name} erstellt", snapOld: "Snapshot {name} von vor {hours} Stunden genutzt", snapNone: "Ohne Snapshot",
     notify: "Benachrichtigung", notifyLead: "Eine Nachricht aufs Handy, wenn die KI auf dich wartet.", notifyOn: "Einschalten", notifyOff: "Ausschalten",
@@ -90,7 +90,7 @@ const TEXT = {
     c_start: "Switch on", c_stop: "Switch off and restart", c_resources: "Memory and CPU", d_start: "The whole container or VM", d_stop: "The whole container or VM", d_resources: "Change what Proxmox assigns",
     memory: "Memory", cores: "CPU cores", unlimited: "unlimited", afterRestart: "Applies after the next restart", guestProblem: "The list of containers and VMs is not up to date:", others: "Other guests", power: "Status", on: "Running", off: "Off",
     onlyOutside: "Not connected: the AI cannot get in. It only sees status and load.", connectCt: "Connect container", connectCtHow: "Run in the gateway container:", noControl: "Start, stop, memory and CPU are not set up. In the gateway container:",
-    connect: "Connect AI", connectLead: "Copy the prompt for your AI agent or choose a manual guide.", program: "Method", system: "System", promptProgram: "AI prompt", otherProgram: "Other",
+    connect: "Connect AI", connectLead: "Copy the prompt and paste it into your AI agent — it sets up the connection itself.",
     copy: "Copy", copied: "Copied", noAi: "No AI connected yet", noAiText: "First connect your AI program, for example Claude or Cursor. It takes about a minute.",
     c_snapshot: "Snapshot before changes", d_snapshot: "Before updates and root commands, deleted after 3 days", m_on: "Automatic", m_off: "Never", snapNew: "Made snapshot {name}", snapOld: "Used snapshot {name} from {hours} hours ago", snapNone: "Without snapshot",
     notify: "Notifications", notifyLead: "A message to your phone when the AI is waiting for you.", notifyOn: "Turn on", notifyOff: "Turn off",
@@ -311,23 +311,17 @@ function requestsPage() {
 const heading = (title, lead) => h("div", { class: "head" }, h("h1", {}, title), h("p", { class: "muted" }, lead));
 
 // ---- Connect an AI client ----
-const guess = /mac/i.test(navigator.platform) ? "mac" : /linux/i.test(navigator.platform) && !/android/i.test(navigator.userAgent) ? "linux" : "windows";
-const chosen = { client: local.get("client") || "prompt", system: guess, guide: null };
+const connectState = { key: "", guide: null };
 async function loadGuide() {
-  const query = new URLSearchParams({ client: chosen.client, system: chosen.system, lang });
+  const query = new URLSearchParams({ lang });
   const key = query.toString();
-  chosen.key = key;
+  connectState.key = key;
   try {
     const guide = await api("/api/connect?" + query);
-    if (chosen.key !== key) return; // another choice in the meantime
-    chosen.guide = { ...guide, key };
+    if (connectState.key !== key) return;
+    connectState.guide = { ...guide, key };
   } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
   render(true);
-}
-function choice(name, label, options) {
-  return h("div", { class: "choice", role: "radiogroup", "aria-label": label }, Object.entries(options).map(([value, text]) => h("label", {},
-    h("input", { type: "radio", name, value, checked: chosen[name] === value, "data-key": name + value, onchange() { chosen[name] = value; if (name === "client") local.set("client", value); render(true); } }),
-    h("span", {}, text || t(value === "prompt" ? "promptProgram" : "otherProgram")))));
 }
 async function copy(text, event) {
   const target = event.currentTarget;
@@ -338,16 +332,15 @@ async function copy(text, event) {
   setTimeout(() => { target.lastChild.textContent = t("copy"); }, 2000);
 }
 function connectPage() {
-  const key = new URLSearchParams({ client: chosen.client, system: chosen.system, lang }).toString();
-  if (chosen.guide?.key !== key && chosen.key !== key) loadGuide();
-  const guide = chosen.guide?.key === key ? chosen.guide : null;
+  const key = new URLSearchParams({ lang }).toString();
+  if (connectState.guide?.key !== key && connectState.key !== key) loadGuide();
+  const guide = connectState.guide?.key === key ? connectState.guide : null;
   const covered = (code) => (guide.secret ? code.replaceAll(guide.secret, "\u2022".repeat(12)) : code);
+  const step = guide?.steps?.[0];
   return [heading(t("connect"), t("connectLead")),
-    section(t("program"), choice("client", t("program"), data.clients)),
-    !["prompt", "other"].includes(chosen.client) && section(t("system"), choice("system", t("system"), data.systems)),
-    guide ? h("ol", { class: "steps" }, guide.steps.map((s) => h("li", {}, h("h2", {}, s.title), s.text && h("p", { class: "muted" }, s.text),
-      s.code && h("div", { class: "copybox" }, h("pre", { tabindex: "0" }, covered(s.code)), h("button", { type: "button", class: "button primary", onclick: (e) => copy(s.code, e) }, icon("copy"), h("span", {}, t("copy")))),
-      s.link && h("p", {}, h("a", { class: "button", href: s.link, target: s.link.startsWith("https:") ? "_blank" : null, rel: "noreferrer" }, icon("external"), s.label)))))
+    step ? section(step.title, step.text && h("p", { class: "muted" }, step.text),
+      step.code && h("div", { class: "copybox" }, h("pre", { tabindex: "0" }, covered(step.code)),
+        h("button", { type: "button", class: "button primary", onclick: (e) => copy(step.code, e) }, icon("copy"), h("span", {}, t("copy")))))
       : h("div", { class: "bone" })];
 }
 

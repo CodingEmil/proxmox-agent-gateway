@@ -634,7 +634,6 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
             "containers": containers, "guests": others, "guest_control": store.guests.configured, "guest_problem": store.guests.problem,
             "events": events,
             "ai_seen": any(e["verb"] not in ("login", "rule", "freeze", "unfreeze", "allowed", "denied") for e in events),
-            "clients": connect.CLIENTS, "systems": connect.SYSTEMS,
             "choices": {**{c: list(v[1]) for c, v in CATEGORIES.items()}, "snapshot": SNAPSHOT_MODES},
             "notify": {"topic": store.setting("topic"), "server": NTFY_SERVER, "problem": store.push_problem} if store.setting("topic") else None,
         })
@@ -645,7 +644,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         bearer = (CREDS / "bearer").read_text().strip()
         url = f"https://{HOST_IP}:{os.environ.get('MCP_PORT') or '8443'}/mcp"
         ca = (CONFIG / "mcp-ca.crt").read_text()
-        return JSONResponse({**connect.guide(q.get("client", ""), q.get("system", ""), q.get("lang", "en"), url, ca, bearer), "secret": bearer})
+        return JSONResponse({**connect.guide(q.get("lang", "en"), url, ca, bearer), "secret": bearer})
 
     async def decide(request: Request) -> Response:
         data = await body(request)
