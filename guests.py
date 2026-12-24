@@ -1,7 +1,7 @@
 """Start, stop and resize containers and VMs through the Proxmox API. Part of the website process (web.py).
 
 Only the website can read this token. The MCP server hands in a request like any other change and keeps its read-only token.
-The role of the token (see `pve-mcp guest-control`) allows power, memory and CPU, nothing else.
+The role of the token (see `pve-mcp guest-control`) allows power, memory, CPU and snapshots, nothing else.
 """
 import asyncio
 import http.client
@@ -18,6 +18,7 @@ PORT = int(os.environ.get("PVE_PORT") or 8006)
 SERVER_NAME = os.environ.get("PVE_SERVER_HOSTNAME", "")
 LIST_SECONDS = 15
 TASK_SECONDS = 300
+REUSE_SECONDS = 24 * 3600     # a snapshot this recent, e.g. the nightly one, is enough
 MEMORY_MIB = (128, 4_194_304)
 CORES = (1, 1024)
 POWER = ("start", "shutdown", "reboot", "stop")
@@ -166,6 +167,43 @@ class Guests:
             rows = await self.api("GET", f"{base}/pending")
             waiting = any(r.get("key") in params and "pending" in r for r in rows)
         return {"exit_code": 0, "before": context.get("before"), "after": params, "after_restart": waiting}
+
+    async def ensure_snapshot(self, vmid: int, label: str) -> dict:
+        """A way back before a change: a snapshot from the last 24 hours, no matter who made it, or a new one.
+        name=None: this container cannot have snapshots. Any other problem is an error, then the change must not start."""
+        await self.refresh(force=True)
+        guest = self.known.get(vmid)
+        if not guest or guest["type"] != "lxc":
+            raise RuntimeError(self.problem or f"There is no container {vmid}")
+        base = f"nodes/{guest['node']}/lxc/{vmid}"
+        config = await self.config(vmid)
+        if config.get("lock"):
+            raise RuntimeError(f"Container {vmid} is locked by Proxmox ({plain(config['lock'], 40)}), for example by a running backup")
+        rows = await self.api("GET", f"{base}/snapshot")
+        now = time.time()
+        recent = [r for r in rows if r.get("name") != "current" and not r.get("snapstate")
+                  and isinstance(r.get("snaptime"), (int, float)) and -300 <= now - r["snaptime"] < REUSE_SECONDS]
+        if recent:
+            newest = max(recent, key=lambda r: r["snaptime"])
+            return {"name": plain(newest["name"], 60), "created": False, "age_hours": round(max(0.0, now - newest["snaptime"]) / 3600, 1)}
+        if not (await self.api("GET", f"{base}/feature?feature=snapshot") or {}).get("hasFeature"):
+            return {"name": None, "note": "The storage of this container cannot make snapshots"}
+        name = f"ai-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(now))}-{re.sub(r'[^a-z0-9-]', '', label)[:16] or 'change'}"
+        task = await self.api("POST", f"{base}/snapshot", {"snapname": name, "description": "Before a change by the AI"})
+        status = await self.wait_task(guest["node"], str(task))
+        if status != "OK":
+            raise RuntimeError(f"The snapshot before the change failed: {status}")
+        return {"name": name, "created": True, "age_hours": 0.0}
+
+    async def delete_snapshot(self, vmid: int, name: str) -> None:
+        """Only for snapshots that ensure_snapshot has made."""
+        if not name.startswith("ai-"):
+            return
+        await self.refresh()
+        guest = self.known.get(vmid)
+        if not guest:
+            raise RuntimeError(self.problem or f"There is no container {vmid}")
+        await self.api("DELETE", f"nodes/{guest['node']}/{guest['type']}/{vmid}/snapshot/{urllib.parse.quote(name, safe='')}")
 
     async def wait_task(self, node: str, upid: str) -> str:
         path = f"nodes/{node}/tasks/{urllib.parse.quote(upid, safe='')}/status"

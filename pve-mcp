@@ -1479,7 +1479,6 @@ def cmd_add(a) -> int:
             "access": "ops" if ops else "unprivileged",
             "deny_logs": bool(deny_logs),
             "journal": journal,
-            "snapshot_before_change": bool(old.get("snapshot_before_change", False)),
             "compose": dict(compose) if ops else {},
             "protect_paths": list(protect),
             "shell": shell,
@@ -1630,7 +1629,39 @@ def check_line(vmid: str, entry: dict, r: dict, color: bool) -> str:
     return line
 
 
+def uninstall_by_broker(vmid: int, entry: dict) -> bool:
+    """The broker removes itself with a signed job, nobody has to paste a key."""
+    info(L("Der Container räumt sich selbst auf ...", "The container cleans up after itself ..."))
+    args = ["--lang", LANG, "--uninstall"]
+    for p in entry.get("protect_paths") or []:
+        args += ["--unprotect", p]
+    try:
+        ask_broker(entry, signed_job(vmid, {"verb": "upgrade", "files": agent_payload(), "args": args}))
+    except (CliError, OSError, subprocess.SubprocessError) as exc:
+        warn(str(exc))
+        return False
+    for _ in range(30):  # finished as soon as the gateway cannot log in any more
+        time.sleep(1)
+        rc, _ = run_capped(ssh_args(CONFIG_DIR / "broker_key", "ai-broker", str(entry["host"]), CONFIG_DIR / "ct_known_hosts"), b"{}\n", 20)
+        if rc == 255:
+            return True
+    warn(L("Der Container hat sich nicht abgemeldet", "The container did not finish"))
+    return False
+
+
 def cmd_remove(a) -> int:
+    if a.all:
+        rest = [v for v, e in load_targets()["containers"].items() if isinstance(e, dict) and e.get("access") in ("unprivileged", "ops")]
+        failed = []
+        for v in sorted(rest, key=int):
+            try:
+                cmd_remove(argparse.Namespace(vmid=int(v), all=False, yes=a.yes, keep_users=a.keep_users))
+            except (CliError, OSError, subprocess.SubprocessError) as exc:
+                warn(str(exc))
+                failed.append(v)
+        return 1 if failed else 0
+    if a.vmid is None:
+        raise CliError(L("Nummer fehlt: pve-mcp remove <vmid> oder --all", "Number is missing: pve-mcp remove <vmid> or --all"))
     key = str(a.vmid)
     entry = load_targets()["containers"].get(key)
     if not isinstance(entry, dict):
@@ -1648,6 +1679,10 @@ def cmd_remove(a) -> int:
         warn(L("Der Zugriff wird nur gateway-seitig entzogen (targets.json/ct_known_hosts/status.json).",
                "Access is only taken away on the gateway (targets.json/ct_known_hosts/status.json)."))
         in_ct = paint(L("! belassen (--keep-users)", "! kept (--keep-users)"), "yellow")
+    elif entry.get("access") == "ops" and entry.get("agent") and uninstall_by_broker(a.vmid, entry):
+        in_ct = paint(L("✓ ai-ops/ai-broker deinstalliert", "✓ ai-ops/ai-broker uninstalled"), "green")
+    elif a.yes:
+        raise CliError(L(f"CT {key} braucht dich: pve-mcp remove {key}", f"CT {key} needs you: pve-mcp remove {key}"))
     elif ask(L(f"{paint('?', 'yellow', 'bold')} ai-ops/ai-broker in CT {key} ({ip}) per Einmal-Key deinstallieren? [J/n] ",
                f"{paint('?', 'yellow', 'bold')} Uninstall ai-ops/ai-broker in CT {key} ({ip}) with a one-time key? [Y/n] "),
              default_yes=True):
@@ -1837,7 +1872,7 @@ def new_password() -> str:
 
 GUEST_USER = "ai-control@pve"
 GUEST_ROLE = "AIGuestControl"
-GUEST_PRIVS = ("VM.Audit", "VM.PowerMgmt", "VM.Config.Memory", "VM.Config.CPU")
+GUEST_PRIVS = ("VM.Audit", "VM.PowerMgmt", "VM.Config.Memory", "VM.Config.CPU", "VM.Snapshot")
 
 
 def guest_token_problem(full_token: str) -> str | None:
@@ -1873,8 +1908,9 @@ def cmd_guest_control(a) -> int:
         return 0
     name = "gateway"
     print(L("Damit kann die KI anfragen, Container und VMs zu starten, herunterzufahren und ihnen mehr RAM oder CPU zu geben.\n"
+            "Außerdem macht die Website damit vor jeder größeren Änderung einen Snapshot.\n"
           "Du bestätigst das auf der Website. Der Schlüssel dafür darf nur das und liegt nur bei der Website, nicht bei der KI.\n",
-            "This lets the AI ask to start and shut down containers and VMs and to give them more memory or CPU.\nYou confirm it on the website. The key for this can do nothing else, and only the website has it, not the AI.\n"))
+            "This lets the AI ask to start and shut down containers and VMs and to give them more memory or CPU.\nThe website also uses it to make a snapshot before every larger change.\nYou confirm it on the website. The key for this can do nothing else, and only the website has it, not the AI.\n"))
     print(paint(L("1. Füge das in die Shell des Proxmox-Hosts ein. Es legt nur Benutzer und Rechte an, installiert wird nichts:",
                   "1. Paste this into the shell of the Proxmox host. It only creates a user and rights, it installs nothing:"), "bold") + "\n")
     print("\n".join([
@@ -2126,9 +2162,12 @@ def ask_broker(entry: dict, req: dict, timeout: int = 60) -> dict:
     return res
 
 
+def agent_payload() -> dict[str, str]:
+    return {f: base64.b64encode(zlib.compress((OPT_DIR / f).read_bytes(), 9)).decode() for f in AGENT_FILES}
+
+
 def upgrade_container(vmid: int, entry: dict) -> None:
-    files = {f: base64.b64encode(zlib.compress((OPT_DIR / f).read_bytes(), 9)).decode() for f in AGENT_FILES}
-    job = {"verb": "upgrade", "files": files, "args": enroll_args(entry)}
+    job = {"verb": "upgrade", "files": agent_payload(), "args": enroll_args(entry)}
     job_id = ask_broker(entry, signed_job(vmid, job))["job_id"]
     deadline = time.monotonic() + 900
     state: dict = {}
@@ -2360,7 +2399,7 @@ def cmd_doctor(a) -> int:
                 add_check("pbs_cert_expiry", "OK", L(f"pbs.pem noch {days} Tage gültig",
                     f"pbs.pem is valid for {days} more days"))
 
-    # 4. targets.json + ct_known_hosts + snap_token
+    # 4. targets.json + ct_known_hosts
     own_ip = mcp_ip()
     kh_ips: set[str] = set()
     kh_path = CONFIG_DIR / "ct_known_hosts"
@@ -2370,7 +2409,6 @@ def cmd_doctor(a) -> int:
             if len(parts) >= 3 and parts[1] == "ssh-ed25519":
                 kh_ips.add(parts[0])
     target_errs, no_journal_answer = [], []
-    need_snap_token = False
     try:
         targets = load_targets()
         for vmid, entry in (targets.get("containers") or {}).items():
@@ -2396,8 +2434,6 @@ def cmd_doctor(a) -> int:
                                      f"CT {vmid}: {host} is missing in ct_known_hosts"))
             if acc != "none" and "journal" not in entry:
                 no_journal_answer.append(printable(str(vmid)))
-            if entry.get("snapshot_before_change"):
-                need_snap_token = True
     except (OSError, ValueError) as exc:
         target_errs.append(f"targets.json: {exc}")
     add_check("targets_and_known_hosts", "FAIL" if target_errs else "OK",
@@ -2416,17 +2452,11 @@ def cmd_doctor(a) -> int:
                   "Zugriff auf Logs haben. Für jeden Container erneut ausführen: pve-mcp add <vmid>",
             f"CT {', '.join(no_journal_answer)}: connected before the wizard asked about logs, the AI may still read them. Run again for each container: pve-mcp add <vmid>"))
 
-    if need_snap_token and not (CONFIG_DIR / "snap_token").is_file():
-        add_check("snap_token", "FAIL", L("snapshot_before_change=true aktiv, aber /etc/proxmox-mcp/snap_token fehlt (plus LoadCredential Drop-in)",
-            "snapshot_before_change=true is active, but /etc/proxmox-mcp/snap_token is missing (and the LoadCredential drop-in)"))
-    elif need_snap_token:
-        add_check("snap_token", "OK", L("snap_token vorhanden", "snap_token is there"))
-
     guest_file = CONFIG_DIR / "guest_token"
     if guest_file.is_file() and (guest_token := guest_file.read_text().strip()):
         problem = guest_token_problem(guest_token)
-        add_check("guest_control", "FAIL" if problem else "OK", problem or L("Token darf nur Start, Stopp, RAM und CPU",
-            "the token can only start, stop and set memory and CPU"))
+        add_check("guest_control", "FAIL" if problem else "OK", problem or L("Token darf nur Start, Stopp, RAM, CPU und Snapshots",
+            "the token can only start, stop, set memory and CPU, and make snapshots"))
     else:
         add_check("guest_control", "OK", L("nicht eingerichtet (optional: pve-mcp guest-control)",
             "not set up (optional: pve-mcp guest-control)"))
@@ -2735,11 +2765,7 @@ def _pbs_token_help_lines() -> list[str]:
     ]
 
 
-def render_token_help(targets: dict) -> str:
-    snap_vmids = sorted(
-        int(v) for v, e in (targets.get("containers") or {}).items()
-        if str(v).isdigit() and isinstance(e, dict) and e.get("snapshot_before_change")
-    )
+def render_token_help() -> str:
     lines = [
         L("# Auf dem Proxmox-Host ausführen (nicht auf dem Gateway-LXC!):",
           "# Run on the Proxmox host (not in the gateway LXC!):"),
@@ -2748,32 +2774,21 @@ def render_token_help(targets: dict) -> str:
         "pveum acl modify / --users ai-agent@pve --roles PVEAuditor",
         "pveum user token add ai-agent@pve monitoring --privsep 1",
         "pveum acl modify / --tokens 'ai-agent@pve!monitoring' --roles PVEAuditor",
-        "",
-        L("# 2. Optional: separater Snapshot-Token (nur wenn snapshot_before_change=true):",
-          "# 2. Optional: separate snapshot token (only if snapshot_before_change=true):"),
-        L('pveum role add AISnapshot --privs "VM.Snapshot,VM.Audit"   # bewusst KEIN VM.Snapshot.Rollback',
-          "pveum role add AISnapshot --privs \"VM.Snapshot,VM.Audit\"   # NO VM.Snapshot.Rollback on purpose"),
-        "pveum user add ai-snap@pve && pveum user token add ai-snap@pve snap --privsep 1",
     ]
-    for vmid in (snap_vmids or [121]):
-        note = "" if snap_vmids else L("  # Beispiel-VMID", "  # example VMID")
-        lines.append(f"pveum acl modify /vms/{vmid} --users ai-snap@pve --roles AISnapshot{note}")
-        lines.append(f"pveum acl modify /vms/{vmid} --tokens 'ai-snap@pve!snap' --roles AISnapshot{note}")
     lines += [
         "",
-        L("# 3. Rechte prüfen (Selbsttest auf dem PVE-Host):", "# 3. Check the rights (on the PVE host):"),
+        L("# 2. Rechte prüfen (Selbsttest auf dem PVE-Host):", "# 2. Check the rights (on the PVE host):"),
         "pveum user token permissions ai-agent@pve monitoring --path /",
-        "pveum user token permissions ai-snap@pve snap",
         "",
-        L("# 4. Optional: Proxmox Backup Server (PBS) — auf dem PBS als root ausführen:",
-          "# 4. Optional: Proxmox Backup Server (PBS), run on the PBS as root:"),
+        L("# 3. Optional: Proxmox Backup Server (PBS) — auf dem PBS als root ausführen:",
+          "# 3. Optional: Proxmox Backup Server (PBS), run on the PBS as root:"),
         *_pbs_token_help_lines(),
     ]
     return "\n".join(lines)
 
 
 def cmd_token_help(_a) -> int:
-    print(render_token_help(load_targets()))
+    print(render_token_help())
     return 0
 
 
@@ -2962,8 +2977,8 @@ def selftest() -> int:
 
         # 11. token-help
         (CONFIG_DIR / "bearer").write_text("deadbeef" * 8 + "\n", encoding="utf-8")
-        th = render_token_help({"containers": {"140": {"snapshot_before_change": True}}})
-        assert "PVEAuditor" in th and "/vms/140" in th and "VM.Snapshot.Rollback" in th
+        th = render_token_help()
+        assert "PVEAuditor" in th and "monitoring" in th
         print("[PASS] 11. token-help")
 
         # 12. non_audit_privs (catches propagate=False/0 on subpaths, fail-closed on empty/non-dict)
@@ -3150,8 +3165,8 @@ COMMANDS = {
         "client-config": ("", L("Ein KI-Programm verbinden", "Connect an AI client")),
         "web-password": ("", L("Website zum Freigeben einrichten oder ihr ein neues Passwort geben",
                                "Set up the website for approvals or give it a new password")),
-        "guest-control": ("", L("Start, Stopp, RAM und CPU von Containern und VMs über die Website erlauben",
-                                "Allow start, stop, memory and CPU of containers and VMs through the website")),
+        "guest-control": ("", L("Start, Stopp, RAM, CPU und Snapshots über die Website erlauben",
+                                "Allow start, stop, memory, CPU and snapshots through the website")),
         "language": ("en|de", L("Sprache der Befehlszeile ändern", "Change the language of the command line")),
         "token-help": ("", L("Befehle für einen Proxmox-API-Token mit minimalen Rechten anzeigen",
                              "Show commands for a Proxmox API token with minimal rights")),
@@ -3224,7 +3239,9 @@ def main(argv=None) -> int:
     s.add_argument("--all", action="store_true", help=L("Alle verbundenen Container prüfen",
         "Check all connected containers"))
     s = cmds["remove"]
-    s.add_argument("vmid", type=int, metavar="VMID", help=vmid_help)
+    s.add_argument("vmid", type=int, nargs="?", metavar="VMID", help=vmid_help)
+    s.add_argument("--all", action="store_true", help=L("Alle Container trennen", "Disconnect all containers"))
+    s.add_argument("--yes", action="store_true", help=L("Ohne Rückfragen, Container mit Diagnose bleiben dann übrig", "Without questions, containers with diagnosis are left then"))
     s.add_argument("--keep-users", action="store_true", help=L("Nur auf dem Gateway entfernen, Benutzer im Container behalten",
         "Remove it only on the gateway, keep the users in the container"))
     s = cmds["freeze"]

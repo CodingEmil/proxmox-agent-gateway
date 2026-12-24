@@ -437,6 +437,21 @@ def check_upgrade(c: Container) -> None:
     assert not c.root("ls -d /var/lib/ct-ops-broker/ct-ops-upgrade-* 2>/dev/null", check=False).stdout, "temporary files left"
 
 
+def check_remote_uninstall(c: Container) -> None:
+    """`pve-mcp remove` without a pasted key: the broker removes itself and lifts the locks."""
+    c.enroll("--ops", "--protect", "/srv/private", "--deny-logs")
+    files = {f: base64.b64encode(zlib.compress((ROOT / f).read_bytes())).decode() for f in ("enroll-ct.sh", "ct-ops-broker")}
+    job = {"verb": "upgrade", "files": files, "args": ["--uninstall", "--unprotect", "/srv/private"]}
+    assert "error" in c.broker(verb="start", job=job, request_id="d1" * 8), "uninstall without signature"
+    assert c.approved(job, "d1" * 8).get("state") == "running"
+    wait_for(lambda: c.ssh("broker", "ai-broker", stdin="{}\n").returncode == 255, "the broker removes itself")
+    wait_for(lambda: c.root("getent passwd ai-ops ai-broker; ls -d /etc/ct-ops-broker /usr/local/sbin/ct-ops-broker 2>/dev/null",
+                            check=False).stdout == "", "nothing left")
+    wait_for(lambda: c.root("systemctl list-units --no-legend 'ct-ops-job-*'").stdout == "", "job ended")
+    assert "49150" not in c.root("getfacl -pn /srv/private /var/log/journal/.. 2>/dev/null").stdout, "lock left behind"
+    assert not c.root("ls -d /var/lib/ct-ops-broker 2>/dev/null", check=False).stdout, "files left behind"
+
+
 def check_network_guard(c: Container) -> None:
     listen = "import socket,time; s=[socket.create_server(('127.0.0.1',p)) for p in (5432,8099)]; time.sleep(60)"
     c.root(f'setsid python3 -c "{listen}" >/dev/null 2>&1 </dev/null & sleep 1; '
@@ -502,7 +517,7 @@ def check_downgrade_and_uninstall(c: Container) -> None:
 
 
 CHECKS = [check_unprivileged, check_home_locked, check_process_cleanup, check_ops, check_restart, check_disk_usage,
-          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands, check_upgrade,
+          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands, check_upgrade, check_remote_uninstall,
           check_network_guard, check_fixed_actions_only, check_deny_logs_again, check_downgrade_and_uninstall]
 
 

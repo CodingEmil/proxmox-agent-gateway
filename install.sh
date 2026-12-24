@@ -3,6 +3,8 @@
 #
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-agent-gateway/master/install.sh)"
 #
+# Wieder entfernen: hinter die letzte Klammer und das Anführungszeichen noch   bash uninstall   schreiben.
+#
 # Auf dem Host entstehen nur der Container, sein Debian-Template und ein lesender API-Token.
 # Aus einem Checkout gestartet (bash install.sh) werden dessen Dateien statt der von GitHub verwendet.
 set -euo pipefail
@@ -184,15 +186,15 @@ link_all() {
 # Called in a condition, where set -e is off, so every step checks itself.
 guest_control() {
   local secret
-  pveum role add "$CONTROL_ROLE" --privs "VM.Audit VM.PowerMgmt VM.Config.Memory VM.Config.CPU" >/dev/null 2>&1 \
-    || pveum role modify "$CONTROL_ROLE" --privs "VM.Audit VM.PowerMgmt VM.Config.Memory VM.Config.CPU" || return 1
+  pveum role add "$CONTROL_ROLE" --privs "VM.Audit VM.PowerMgmt VM.Config.Memory VM.Config.CPU VM.Snapshot" >/dev/null 2>&1 \
+    || pveum role modify "$CONTROL_ROLE" --privs "VM.Audit VM.PowerMgmt VM.Config.Memory VM.Config.CPU VM.Snapshot" || return 1
   pveum user add "$CONTROL_USER" --comment "Website des MCP-Gateways" >/dev/null 2>&1 || true   # may exist already
   pveum user token remove "$CONTROL_USER" "gw$CTID" >/dev/null 2>&1 || true
   secret="$(pveum user token add "$CONTROL_USER" "gw$CTID" --privsep 1 --output-format json)" || return 1
   secret="$(grep -oE '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' <<<"$secret")" || return 1
   pveum acl modify /vms --users "$CONTROL_USER" --tokens "$CONTROL_USER!gw$CTID" --roles "$CONTROL_ROLE" || return 1
   put 077 /etc/proxmox-mcp/guest_token <<<"$CONTROL_USER!gw$CTID=$secret" || return 1
-  msg_ok "$(L "Start, Stopp, RAM und CPU eingerichtet" "Start, stop, memory and CPU are set up")"
+  msg_ok "$(L "Start, Stopp, RAM, CPU und Snapshots eingerichtet" "Start, stop, memory, CPU and snapshots are set up")"
 }
 
 CTID="" TOKEN="" CREATED=0 DONE=0
@@ -208,6 +210,37 @@ cleanup() {
   fi
 }
 
+# uninstall [NUMBER]: disconnects all containers and removes the gateway, its users and its role from this host
+uninstall() {
+  local user left id="${1:-}"
+  [[ -n "$id" ]] || id="$(grep -lsE '^#.*proxmox-agent-gateway' /etc/pve/lxc/*.conf | head -n1 | grep -oE '[0-9]+' | tail -n1)" || true
+  ask "$(L "Nummer des Gateway-Containers" "Number of the gateway container")" "$id" '[1-9][0-9]{2,8}'
+  CTID="$REPLY"
+  # Never delete some other container because of a typing error
+  pct config "$CTID" 2>/dev/null | grep -E '^description:.*proxmox-agent-gateway' >/dev/null \
+    || die "$(L "Container $CTID ist kein Gateway aus diesem Installer." "Container $CTID is not a gateway from this installer.")"
+  yes "$(L "Gateway $CTID wirklich löschen? Die KI verliert jeden Zugang." "Really delete gateway $CTID? The AI loses all access.")" \
+    || die "$(L "Abgebrochen. Es wurde nichts verändert." "Cancelled. Nothing was changed.")"
+  if [[ "$(pct status "$CTID")" == *running* ]]; then
+    ct pve-mcp remove --all --yes </dev/null || {
+      msg_warn "$(L "In den oben genannten Containern bleiben die Benutzer ai-ops und ai-broker zurück. Ohne das Gateway kann sie niemand mehr benutzen." "The users ai-ops and ai-broker stay in the containers named above. Without the gateway nobody can use them.")"
+      yes "$(L "Trotzdem weitermachen?" "Continue anyway?")" || die "$(L "Abgebrochen. Das Gateway läuft noch." "Cancelled. The gateway is still running.")"
+    }
+    run "$(L "Gateway anhalten" "Stop the gateway")" pct stop "$CTID"
+  fi
+  run "$(L "Gateway löschen" "Delete the gateway")" pct destroy "$CTID" --purge
+  for user in "$API_USER" "$CONTROL_USER"; do
+    pveum user token remove "$user" "gw$CTID" >/dev/null 2>&1 || continue
+    left="$(pveum user token list "$user" --output-format json)" || continue
+    # Another gateway may use the same user
+    if [[ "$left" == "[]" ]]; then
+      pveum user delete "$user"
+      [[ "$user" != "$CONTROL_USER" ]] || pveum role delete "$CONTROL_ROLE"
+    fi
+  done
+  msg_ok "$(L "Das Gateway ist weg. Auf deinem PC bleibt nur der Eintrag proxmox in deinem KI-Programm." "The gateway is gone. On your computer only the entry proxmox in your AI program is left.")"
+}
+
 # Wrapped in main() so that an incomplete download never runs half a script
 main() {
   local host_ip cert sni storage tmpl_storage template bridge vlan ip gw="" net secret i web
@@ -220,6 +253,7 @@ main() {
   # shellcheck disable=SC2046  # the default comes first
   choose "Sprache / Language" $(L "de en" "en de")
   UI="$REPLY"
+  if [[ "${1:-}" == uninstall ]]; then uninstall "${2:-}"; return; fi
 
   host_ip="$(getent ahostsv4 "$(hostname)" | awk '$1 !~ /^127\./ {print $1; exit}')" || true
   [[ -n "$host_ip" ]] || host_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | cut -d' ' -f2)" \
@@ -321,9 +355,11 @@ MCP_WEB_CLIENTS=lan
 MCP_LANG=$UI
 EOF
   printf '\n%s\n' "$(L '   Soll die KI anfragen dürfen, Container und VMs zu starten, zu stoppen und RAM oder CPU zu ändern?
-   Du bestätigst jede Aktion auf der Website. Der Schlüssel dafür darf nur das und liegt nicht bei der KI.' \
+   Du bestätigst jede Aktion auf der Website. Vor Updates macht sie damit auch Snapshots.
+   Der Schlüssel dafür darf nur das und liegt nicht bei der KI.' \
 '   May the AI ask to start and stop containers and VMs and to change memory or CPU?
-   You confirm every action on the website. The key for this can do nothing else, and the AI does not have it.')"
+   You confirm every action on the website. It also uses this to make snapshots before updates.
+   The key for this can do nothing else, and the AI does not have it.')"
   if yes "$(L "Einrichten?" "Set it up?")"; then guest_control || msg_warn "$(L "Nicht eingerichtet. Später im Gateway: pve-mcp guest-control" "Not set up. Later in the gateway: pve-mcp guest-control")"; fi
   web="$(ct pve-mcp web-password </dev/null)" || die "$(L "Die Website konnte nicht eingerichtet werden: $web" "Cannot set up the website: $web")"
   run "$(L "Dienst starten" "Start the service")" ct systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer

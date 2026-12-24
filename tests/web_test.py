@@ -5,6 +5,7 @@ of ct-ops-broker. Only SSH into a container is replaced, and Proxmox by a small 
     pip install 'mcp>=1,<2' uvicorn && python3 tests/web_test.py
     python3 tests/web_test.py --serve    # keep the website running with example data, password: test-password
 """
+import asyncio
 import base64
 import http.client
 import http.server
@@ -22,6 +23,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 PASSWORD = "test-password"
@@ -53,6 +55,7 @@ import guests  # noqa: E402
 cli, broker = load("pve_mcp", ROOT / "pve-mcp"), load("broker", ROOT / "ct-ops-broker")
 PORT = free_port()
 cli.CONFIG_DIR = CREDS  # container keys
+guests.HOST = guests.SERVER_NAME = "127.0.0.1"
 subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-noenc", "-days", "2",
                 "-subj", "/CN=test", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", CREDS / "key", "-out", CONFIG / "server.crt"],
                check=True, capture_output=True)
@@ -75,11 +78,13 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
     token = "ai-control@pve!gw=" + "0" * 8 + "-0000-0000-0000-" + "0" * 12
     guests = {105: {"type": "lxc", "name": "immich", "status": "running", "config": {"memory": 4096, "cores": 2, "digest": "d1"}},
               110: {"type": "lxc", "name": "web", "status": "running", "config": {"memory": 512, "digest": "d1"}},
+              121: {"type": "lxc", "name": "nas-tools", "status": "running", "config": {"memory": 512}, "no_snapshots": True},
               199: {"type": "lxc", "name": "proxmox-mcp", "status": "running", "config": {}},
               300: {"type": "qemu", "name": "homeassistant", "status": "stopped", "config": {"memory": "2048", "cores": 1, "digest": "d1"}},
               101: {"type": "qemu", "name": "on-another-node", "status": "unknown", "node": "offline", "config": {}},
               900: {"type": "qemu", "name": "template", "status": "stopped", "template": 1, "config": {}}}
     writes: list[tuple] = []
+    snapshots: dict[int, list] = {105: [], 121: []}
     fail_task = ""
 
     def answer(self, data, status: int = 200, reason: str = "") -> None:
@@ -97,12 +102,24 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
         if "/offline/" in path:
             return self.answer({"data": None}, 595, "No route to host")
         if path == "cluster/resources?type=vm":
-            return self.answer({"data": [{"vmid": v, "node": g.get("node", "pve"), **{k: x for k, x in g.items() if k not in ("config", "node")}} for v, g in self.guests.items()]})
+            return self.answer({"data": [{"vmid": v, "node": g.get("node", "pve"), **{k: x for k, x in g.items() if k not in ("config", "node", "no_snapshots")}} for v, g in self.guests.items()]})
         parts = path.split("/")
         if parts[2] == "tasks":
             return self.answer({"data": {"status": "stopped", "exitstatus": self.fail_task or "OK"}})
         guest = self.guests[int(parts[3])]
         assert parts[2] == guest["type"], path
+        if self.command == "GET" and parts[4].startswith("feature"):
+            return self.answer({"data": {"hasFeature": 0 if guest.get("no_snapshots") else 1}})
+        if parts[4] == "snapshot":
+            snaps = self.snapshots.setdefault(int(parts[3]), [])
+            if self.command == "GET":
+                return self.answer({"data": [*snaps, {"name": "current"}]})
+            FakeProxmox.writes.append((self.command, path, params))
+            if self.command == "DELETE":
+                snaps[:] = [s for s in snaps if s["name"] != parts[5]]
+            elif not self.fail_task:
+                snaps.append({"name": params["snapname"], "snaptime": time.time()})
+            return self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
         if self.command == "GET":
             return self.answer({"data": guest["config"] if parts[4] == "config" else [{"key": "memory", "value": 2048, "pending": 4096}]})
         FakeProxmox.writes.append((self.command, path, params))
@@ -115,7 +132,7 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
             guest["status"] = "running" if parts[5] in ("start", "reboot") else "stopped"
         self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
 
-    do_GET = do_POST = do_PUT = handle_request
+    do_GET = do_POST = do_PUT = do_DELETE = handle_request
 
     def log_message(self, *_args) -> None:
         pass
@@ -125,12 +142,28 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
 MACS = sorted(guests.own_macs())
 if MACS:
     FakeProxmox.guests[199]["config"]["net0"] = f"name=eth0,hwaddr={MACS[0].upper()},bridge=vmbr0"
+PUSHED: list[dict] = []
+
+
+class FakeNtfy(http.server.BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        PUSHED.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *_args) -> None:
+        pass
+
+
+ntfy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeNtfy)
+threading.Thread(target=ntfy.serve_forever, daemon=True).start()
 proxmox = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeProxmox)
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain(CONFIG / "server.crt", CREDS / "key")
 proxmox.socket = tls.wrap_socket(proxmox.socket, server_side=True)
 threading.Thread(target=proxmox.serve_forever, daemon=True).start()
-ENV = {**os.environ, "PVE_HOST": "127.0.0.1", "PVE_PORT": str(proxmox.server_port), "PVE_SERVER_HOSTNAME": "127.0.0.1", "PVE_AGENT_CONFIG_DIR": str(CONFIG), "CREDENTIALS_DIRECTORY": str(CREDS), "STATE_DIRECTORY": str(STATE),
+guests.PORT = proxmox.server_port
+ENV = {**os.environ, "MCP_NTFY_SERVER": f"http://127.0.0.1:{ntfy.server_port}", "PVE_HOST": "127.0.0.1", "PVE_PORT": str(proxmox.server_port), "PVE_SERVER_HOSTNAME": "127.0.0.1", "PVE_AGENT_CONFIG_DIR": str(CONFIG), "CREDENTIALS_DIRECTORY": str(CREDS), "STATE_DIRECTORY": str(STATE),
        "MCP_WEB_SOCKET": str(TMP / "sock"), "MCP_WEB_PORT": str(PORT), "MCP_HOST_IP": "127.0.0.1", "MCP_BIND_HOST": "127.0.0.1",
        "PYTHONDONTWRITEBYTECODE": "1"}
 web = subprocess.Popen([sys.executable, str(ROOT / "web.py")], env=ENV)
@@ -321,6 +354,89 @@ def test_rules(b: Browser) -> None:
     assert "does not allow" in denied(server.update_app, 105)
     assert b.post("/api/rule", vmid=105, category="app", mode="ask", password=PASSWORD) == (200, None)
     assert b.post("/api/rule", vmid=110, category="app", mode="auto", password=PASSWORD) == (400, "invalid")
+
+
+def test_snapshots(b: Browser) -> None:
+    """Before larger changes: reuse a recent one, otherwise make one. No snapshot, no change."""
+    snaps, writes = FakeProxmox.snapshots, FakeProxmox.writes
+    snaps[105].clear()
+    before = len(ran)
+    res = server.update_container(105)
+    assert res["snapshot"]["created"] and snaps[105][0]["name"] == res["snapshot"]["name"] and res["snapshot"]["name"].startswith("ai-"), res
+    state = b.call("/api/state")[1]
+    assert (state["running"] + state["recent"])[0]["context"]["snapshot"]["name"] == res["snapshot"]["name"]
+    wait_for(lambda: server.job_status(105, res["job_id"])["state"] == "finished", "update")
+    res = server.update_container(105)
+    assert not res["snapshot"]["created"] and len(snaps[105]) == 1, "one from today is enough"
+    snaps[105][:] = [{"name": "old", "snaptime": time.time() - 25 * 3600}, {"name": "nightly", "snaptime": time.time() - 9 * 3600},
+                     {"name": "broken", "snaptime": time.time() - 60, "snapstate": "delete"}]
+    res = server.update_container(105)
+    assert res["snapshot"] == {"name": "nightly", "created": False, "age_hours": 9.0}, "a snapshot by the user counts"
+    # The storage cannot do it: the change runs and says so
+    res = server.update_container(121)
+    assert res["snapshot"]["name"] is None and "storage" in res["snapshot"]["note"], res
+    # Proxmox reports an error or a lock: the change does not start
+    snaps[105].clear()
+    count = len(ran)
+    FakeProxmox.fail_task = "disk full"
+    assert "disk full" in denied(server.update_container, 105)
+    FakeProxmox.fail_task = ""
+    FakeProxmox.guests[105]["config"]["lock"] = "backup"
+    assert "locked" in denied(server.update_container, 105) and len(ran) == count, "started without a way back"
+    del FakeProxmox.guests[105]["config"]["lock"]
+    # Restarts need none, and the socket offers snapshots only for a change that is about to start
+    server.restart_service(105, "nginx")
+    assert not snaps[105]
+    denied(server.ask_website, "snapshot", id=res["job_id"][::-1])
+    assert b.post("/api/rule", vmid=105, category="snapshot", mode="off") == (403, "password_wrong")
+    assert b.post("/api/rule", vmid=105, category="snapshot", mode="off", password=PASSWORD) == (200, None)
+    assert "turned snapshots off" in server.update_container(105)["snapshot"]["note"]
+    assert b.post("/api/rule", vmid=105, category="snapshot", mode="on") == (200, None)
+    assert b.post("/api/rule", vmid=105, category="snapshot", mode="never", password=PASSWORD) == (400, "invalid")
+    assert len(ran) > before and all(w[0] == "POST" for w in writes)
+    writes.clear()
+
+
+def test_old_snapshots() -> None:
+    """Deletes only what the website has made itself, after three days."""
+    web_module = load("web_cleanup", ROOT / "web.py")
+    snaps = FakeProxmox.snapshots[105]
+    old, now = time.time() - 4 * 86400, time.time()
+    snaps[:] = [{"name": n, "snaptime": old} for n in ("ai-old", "ai-by-somebody-else", "nightly")] + [{"name": "ai-new", "snaptime": now}]
+
+    async def run() -> None:
+        store = web_module.Store(TMP / "cleanup.sqlite", b"x", guests.Guests(FakeProxmox.token, CONFIG / "pve.pem"))
+        store.db.executemany("INSERT INTO snapshots VALUES (105,?,?)", [("ai-old", old), ("ai-new", now), ("nightly", old)])
+        with mock.patch.object(guests, "PORT", 1):  # Proxmox is not reachable: nothing is forgotten
+            await store.delete_old_snapshots()
+        assert store.db.execute("SELECT count(*) FROM snapshots WHERE name='ai-old'").fetchone()[0] == 1
+        store.guests.fetched = -1000
+        await store.delete_old_snapshots()
+        assert [r["name"] for r in store.db.execute("SELECT name FROM snapshots")] == ["ai-new"]
+    asyncio.run(run())
+    assert [s["name"] for s in snaps] == ["ai-by-somebody-else", "nightly", "ai-new"], snaps
+    snaps.clear()
+    FakeProxmox.writes.clear()
+
+
+def test_notify(b: Browser) -> None:
+    received: list[dict] = PUSHED
+    assert b.call("/api/state")[1]["notify"] is None
+    server.update_app(105)
+    assert b.post("/api/notify", on=True, lang="de") == (200, None)
+    topic = b.call("/api/state")[1]["notify"]["topic"]
+    assert len(topic) > 30 and b.post("/api/notify", test=True) == (200, None)
+    assert received[-1]["topic"] == topic and "wartet" in received[-1]["message"]
+    received.clear()
+    b.post(f"/api/requests/{b.call('/api/state')[1]['pending'][0]['id']}", decision="deny")
+    first, second = server.update_app(105), server.run_as_root(105, "secret-command", "secret-reason")
+    wait_for(lambda: received, "push")
+    time.sleep(0.5)
+    assert len(received) == 1, "two requests in a row are one message"
+    assert "secret" not in str(received) and "immich" not in str(received) and received[0]["click"].endswith("/#/requests")
+    for r in (first, second):
+        b.post(f"/api/requests/{r['job_id']}", decision="deny")
+    assert b.post("/api/notify", on=False) == (200, None) and b.call("/api/state")[1]["notify"] is None
 
 
 def test_guests(b: Browser) -> None:

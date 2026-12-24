@@ -116,6 +116,9 @@ remove_firewall() {
 }
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
+  for ppath in "${UNPROTECT_PATHS[@]}" /var/log/*/; do
+    if [[ -d "$ppath" && ! -L "${ppath%/}" ]]; then setfacl -x u:ai-ops "$ppath" 2>/dev/null || true; fi
+  done
   banner "$(L "Container-Deinstallation" "Uninstall in the container")"
   msg_info "$(L "Entferne Zugänge ai-ops / ai-broker ..." "Removing the users ai-ops / ai-broker ...")"
   remove_user ai-ops

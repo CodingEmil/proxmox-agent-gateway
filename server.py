@@ -39,7 +39,6 @@ WEB_URL = f"https://{os.environ.get('MCP_HOST_IP', '127.0.0.1').strip()}:{os.env
 PVE_HOST = os.environ.get("PVE_HOST", "192.0.2.10")
 PVE_PORT = int((os.environ.get("PVE_PORT") or "8006").strip() or "8006")
 PVE_TOKEN_ID = os.environ.get("PVE_TOKEN_ID", "ai-agent@pve!monitoring")
-PVE_SNAP_TOKEN_ID = os.environ.get("PVE_SNAP_TOKEN_ID", "ai-snap@pve!snap")
 PVE_SERVER_HOSTNAME = os.environ.get("PVE_SERVER_HOSTNAME", "pve.example.lan")
 
 PBS_HOST = os.environ.get("PBS_HOST", "").strip()
@@ -63,8 +62,6 @@ MCP_ALLOWED_CLIENTS = None if _raw_clients == "*" else [ipaddress.ip_network(c) 
 
 MAX_CAPTURE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 32_768
-MIN_SNAPSHOT_AGE_SECONDS = 24 * 3600
-SNAPSHOT_REUSE_SECONDS = 24 * 3600  # a snapshot this recent, e.g. the nightly one, is enough
 JOB_WAIT_SECONDS = 40  # below the 60 s after which some MCP clients give up
 CLUSTER_IP_TTL_SECONDS = 300
 
@@ -83,7 +80,6 @@ PBS_UPID_RE = re.compile(
 )
 PBS_MAX_UPID_LEN = 512
 PBS_SNAPSHOT_READ_CAP = 8 * 1024 * 1024
-AI_SNAP_RE = re.compile(r"^ai-([0-9]{8}-[0-9]{6})-[a-z0-9_-]+$")
 GUEST_CONFIG_KEYS = (
     "hostname", "name", "ostype", "arch", "cores", "sockets", "memory", "swap",
     "onboot", "startup", "unprivileged", "features", "protection", "tags",
@@ -394,21 +390,18 @@ def pbs_get(path: str, max_bytes: int = 4_000_000, timeout: float = 8.0, with_to
         conn.close()
 
 
-def pve_request(method: str, path: str, token_file: str = "token", token_id: str = PVE_TOKEN_ID,
-                form_data: dict[str, str] | None = None, *, with_total: bool = False):
-    cred = CREDS / token_file
+def pve_get(path: str, *, with_total: bool = False):
+    """Read-only: the only way from here to the Proxmox API."""
+    cred = CREDS / "token"
     if not cred.is_file():
-        raise RuntimeError(f"Proxmox credential '{token_file}' is not configured")
+        raise RuntimeError("Proxmox credential 'token' is not configured")
     token = cred.read_text().strip()
     if not token:
-        raise ValueError(f"Proxmox credential '{token_file}' is empty")
-    body = urllib.parse.urlencode(form_data).encode("utf-8") if form_data else None
-    req_headers = {"Authorization": f"PVEAPIToken={token_id}={token}"}
-    if body is not None:
-        req_headers["Content-Type"] = "application/x-www-form-urlencoded"
+        raise ValueError("Proxmox credential 'token' is empty")
+    req_headers = {"Authorization": f"PVEAPIToken={PVE_TOKEN_ID}={token}"}
     conn = Proxmox(PVE_HOST, PVE_PORT, timeout=15, context=tls)
     try:
-        conn.request(method, "/api2/json/" + path, body=body, headers=req_headers)
+        conn.request("GET", "/api2/json/" + path, headers=req_headers)
         response = conn.getresponse()
         raw = response.read(4_000_000)
         if response.status != 200:
@@ -420,7 +413,7 @@ def pve_request(method: str, path: str, token_file: str = "token", token_id: str
 
 
 def fetch(path: str):
-    return pve_request("GET", path)
+    return pve_get(path)
 
 
 def _api_error(exc: Exception) -> str:
@@ -435,7 +428,7 @@ def validate_vmid(vmid: int) -> None:
 def load_targets() -> dict:
     path = CONFIG / "targets.json"
     if not path.is_file():
-        return {"version": 1, "keep_snapshots": 5, "containers": {}}
+        return {"version": 1, "containers": {}}
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -551,92 +544,6 @@ def ssh_base_args(key_cred: str, user: str, host: str) -> list[str]:
         "--",
         f"{user}@{host}",
     ]
-
-
-def resolve_lxc_node(vmid: int) -> str:
-    match = next((g for g in fetch("cluster/resources?type=vm") if g.get("vmid") == vmid), None)
-    if not match or match.get("type") != "lxc":
-        raise ValueError(f"Guest {vmid} is not an LXC")
-    node = match.get("node", "")
-    if not NODE_RE.fullmatch(node):
-        raise ValueError("Invalid node name")
-    return node
-
-
-def recent_snapshot(rows: list[dict], now: float) -> dict[str, Any] | None:
-    """Newest complete snapshot of any origin that is young enough to count as the way back."""
-    done = [r for r in rows if r.get("name") != "current" and not r.get("snapstate")
-            and isinstance(r.get("snaptime"), (int, float)) and -300 <= now - r["snaptime"] < SNAPSHOT_REUSE_SECONDS]
-    if not done:
-        return None
-    newest = max(done, key=lambda r: r["snaptime"])
-    return {"name": sanitize_text(str(newest.get("name")), 64), "created": False,
-            "age_hours": round(max(0.0, now - newest["snaptime"]) / 3600, 1)}
-
-
-def ensure_snapshot(vmid: int, label: str, keep: int) -> dict[str, Any]:
-    """Make sure a snapshot from the last 24 hours exists. Creates one through the Proxmox API only if there is
-    none yet, no matter who made it (requires dedicated snap_token scoped to /vms/<vmid>)."""
-    node = resolve_lxc_node(vmid)
-    # Check guest lock & protection before mutating snapshots (requires VM.Audit on snap_token)
-    cfg = pve_request("GET", f"nodes/{node}/lxc/{vmid}/config",
-                      token_file="snap_token", token_id=PVE_SNAP_TOKEN_ID)
-    if isinstance(cfg, dict) and cfg.get("lock"):
-        raise RuntimeError(f"CT {vmid} is currently locked ({cfg.get('lock')}) – aborting fail-closed")
-    is_protected = bool(isinstance(cfg, dict) and cfg.get("protection"))
-
-    now = datetime.datetime.now(datetime.timezone.utc)
-    existing = pve_request("GET", f"nodes/{node}/lxc/{vmid}/snapshot",
-                           token_file="snap_token", token_id=PVE_SNAP_TOKEN_ID)
-    recent = recent_snapshot(existing, now.timestamp())
-    if recent:
-        return recent
-    ai_snaps = []
-    for s in existing:
-        name = s.get("name", "")
-        m = AI_SNAP_RE.fullmatch(name)
-        if m:
-            try:
-                ts = datetime.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S").replace(tzinfo=datetime.timezone.utc)
-                ai_snaps.append((name, ts))
-            except ValueError:
-                pass
-    safe_label = re.sub(r"[^a-z0-9_-]", "", label.lower())[:20] or "op"
-    snap_name = f"ai-{now.strftime('%Y%m%d-%H%M%S')}-{safe_label}"
-    upid = pve_request(
-        "POST",
-        f"nodes/{node}/lxc/{vmid}/snapshot",
-        token_file="snap_token",
-        token_id=PVE_SNAP_TOKEN_ID,
-        form_data={"snapname": snap_name, "description": f"Auto pre-change snapshot ({safe_label})"},
-    )
-    # Poll UPID until stopped & OK (fail-closed)
-    deadline = time.monotonic() + 60
-    encoded_upid = urllib.parse.quote(str(upid), safe="")
-    while time.monotonic() < deadline:
-        st = pve_request("GET", f"nodes/{node}/tasks/{encoded_upid}/status",
-                         token_file="snap_token", token_id=PVE_SNAP_TOKEN_ID)
-        if st.get("status") == "stopped":
-            if st.get("exitstatus") != "OK":
-                raise RuntimeError(f"Pre-change snapshot failed (fail-closed): {st.get('exitstatus')}")
-            break
-        time.sleep(1)
-    else:
-        raise RuntimeError("Pre-change snapshot timed out (fail-closed)")
-
-    # Age-safe pruning (>24h AND >keep), skipped when guest has protection=1
-    if not is_protected:
-        ai_snaps.append((snap_name, now))
-        ai_snaps.sort(key=lambda pair: pair[0])
-        if len(ai_snaps) > keep:
-            for old_name, old_ts in ai_snaps[:-keep]:
-                if (now - old_ts).total_seconds() >= MIN_SNAPSHOT_AGE_SECONDS:
-                    try:
-                        pve_request("DELETE", f"nodes/{node}/lxc/{vmid}/snapshot/{old_name}",
-                                    token_file="snap_token", token_id=PVE_SNAP_TOKEN_ID)
-                    except RuntimeError:
-                        pass
-    return {"name": snap_name, "created": True, "age_hours": 0.0}
 
 
 def call_ct_broker(vmid: int, host: str, payload: dict[str, Any], timeout: int = 90,
@@ -977,7 +884,7 @@ def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80) -
 
     def page(start: int):
         params = urllib.parse.urlencode({**query, "start": start, "limit": 500})
-        return pve_request("GET", f"nodes/{node}/syslog?{params}", with_total=True)
+        return pve_get(f"nodes/{node}/syslog?{params}", with_total=True)
 
     try:
         rows, total = page(0)
@@ -1161,7 +1068,7 @@ def get_failed_task_log(node: str, upid: str, max_lines: int = 100) -> dict[str,
         raise PermissionError("Task is not a failed/warning stopped task (only non-OK stopped tasks may be read)")
 
     log_path = f"nodes/{node}/tasks/{encoded}/log"
-    raw_log, total = pve_request("GET", f"{log_path}?start=0&limit={limit}", with_total=True)
+    raw_log, total = pve_get(f"{log_path}?start=0&limit={limit}", with_total=True)
     if type(total) is not int or total < len(raw_log):
         raise ValueError("Missing or invalid PVE task log length")
     truncated = total > limit
@@ -1281,7 +1188,7 @@ def list_enrolled_containers() -> list[dict]:
         key=lambda kv: int(kv[0]),
     ):
         row = {"vmid": int(vmid), "frozen": frozen}
-        row.update(pick(entry, ("name", "host", "access", "deny_logs", "snapshot_before_change", "protect_paths")))
+        row.update(pick(entry, ("name", "host", "access", "deny_logs", "protect_paths")))
         row["shell"] = entry.get("access") in ("unprivileged", "ops") and entry.get("shell") is not False
         row["app_update"] = entry.get("access") == "ops" and entry.get("app_update") is True
         row["compose_projects"] = compose_projects(entry)
@@ -1981,6 +1888,7 @@ def job_reply(vmid: int, res: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
+SNAPSHOT_FOR = ("update", "repair", "app-update", "compose-up", "root-exec")
 JOB_VERBS = ("update", "repair", "app-update", "root-exec")
 
 
@@ -1994,16 +1902,15 @@ def action_name(action: dict[str, Any]) -> str:
     return f"compose-{action['action']}" if action["verb"] == "compose" else action["verb"]
 
 
-def run_job(vmid: int, entry: dict, targets: dict, job: dict[str, Any], request_id: str,
+def run_job(vmid: int, entry: dict, job: dict[str, Any], request_id: str,
             approval: dict[str, Any]) -> dict[str, Any]:
-    """Start a long change as a job inside the CT and wait a moment for it. Snapshot first, if the admin wants one."""
+    """Start a long change as a job inside the CT and wait a moment for it. Snapshot first."""
     name = action_name(job)
     with ct_lock(vmid):
-        snap = None
-        if entry.get("snapshot_before_change", False):
-            snap = ensure_snapshot(vmid, name, int(targets.get("keep_snapshots", 5)))
+        # The website makes the snapshot with its own token. If that fails, the change does not start.
+        snap = ask_website("snapshot", timeout=360, id=request_id).get("snapshot") if name in SNAPSHOT_FOR else None
         res = call_ct_broker(vmid, entry["host"], {"verb": "start", "job": job, "approval": approval}, timeout=45, request_id=request_id)
-    audit(f"{name}-start", vmid, True, {"project": job.get("project"), "snapshot": snap and snap["name"]}, request_id=request_id)
+    audit(f"{name}-start", vmid, True, {"project": job.get("project"), "snapshot": snap and snap.get("name")}, request_id=request_id)
     try:
         res = call_ct_broker(vmid, entry["host"], {"verb": "job", "job_id": request_id, "wait": JOB_WAIT_SECONDS},
                              timeout=JOB_WAIT_SECONDS + 20, request_id=request_id)
@@ -2056,9 +1963,9 @@ def execute(vmid: int, action: dict[str, Any], request_id: str, approval: dict[s
     name = action_name(action)
     try:
         require_not_frozen(name, vmid, request_id=request_id)
-        targets, entry = require_target(vmid, ("ops",), request_id=request_id)
+        _, entry = require_target(vmid, ("ops",), request_id=request_id)
         if is_job(action):
-            res = run_job(vmid, entry, targets, action, request_id, approval)
+            res = run_job(vmid, entry, action, request_id, approval)
             if res.get("state") == "running":
                 return res  # follow_job reports the end
             done = res.get("state") == "finished" and res.get("exit_code") == 0
@@ -2171,14 +2078,13 @@ def restart_service(vmid: int, service: str) -> dict[str, Any]:
 
 @tool(OPS_NET_ANN)
 def update_container(vmid: int, dry_run: bool = False) -> dict[str, Any]:
-    """Run apt-get update & upgrade inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff and optional API snapshot). Runs as a job: if state is running, ask job_status. Set dry_run=True to preview upgradable packages without modifying the CT."""
+    """Run apt-get update & upgrade inside an 'ops'-enrolled LXC via ct-ops-broker (with pre/post service diff and a snapshot first where the storage can do it). Runs as a job: if state is running, ask job_status. Set dry_run=True to preview upgradable packages without modifying the CT."""
     rid = secrets.token_hex(8)
     require_not_frozen("plan-update" if dry_run else "update", vmid, request_id=rid)
     _, entry = require_target(vmid, ("ops",), request_id=rid)
     if dry_run:
         with ct_lock(vmid):
             res = call_ct_broker(vmid, entry["host"], {"verb": "plan-update"}, timeout=45, request_id=rid)
-        res["would_snapshot"] = bool(entry.get("snapshot_before_change", False))
         audit("plan-update", vmid, res.get("exit_code") == 0, {"count": res.get("count")}, request_id=rid)
         return res
     return change(vmid, {"verb": "update"}, rid)
@@ -2196,7 +2102,6 @@ def update_app(vmid: int, dry_run: bool = False) -> dict[str, Any]:
     if dry_run:
         with ct_lock(vmid):
             res = call_ct_broker(vmid, entry["host"], {"verb": "plan-app-update"}, timeout=30, request_id=rid)
-        res["would_snapshot"] = bool(entry.get("snapshot_before_change", False))
         audit("plan-app-update", vmid, True, {}, request_id=rid)
         return res
     return change(vmid, {"verb": "app-update"}, rid)
@@ -2216,7 +2121,6 @@ def compose_action(vmid: int, project: str, action: str, service: str = "", dry_
     with ct_lock(vmid):
         if dry_run:
             res = call_ct_broker(vmid, entry["host"], {"verb": "plan-compose", "project": project}, timeout=45, request_id=rid)
-            res["would_snapshot"] = bool(action in ("pull", "up") and entry.get("snapshot_before_change", False))
             audit("plan-compose", vmid, res.get("exit_code") == 0, {"project": project}, request_id=rid)
             return res
         res = call_ct_broker(
@@ -2234,7 +2138,7 @@ def compose_action(vmid: int, project: str, action: str, service: str = "", dry_
 
 @tool(OPS_NET_ANN)
 def repair_packages(vmid: int) -> dict[str, Any]:
-    """Finish an interrupted package update inside an 'ops'-enrolled LXC via ct-ops-broker (dpkg --configure -a, then apt-get -f install, never removes packages; with pre/post service diff and optional API snapshot). Runs as a job: if state is running, ask job_status."""
+    """Finish an interrupted package update inside an 'ops'-enrolled LXC via ct-ops-broker (dpkg --configure -a, then apt-get -f install, never removes packages; with pre/post service diff and a snapshot first where the storage can do it). Runs as a job: if state is running, ask job_status."""
     rid = secrets.token_hex(8)
     require_not_frozen("repair", vmid, request_id=rid)
     require_target(vmid, ("ops",), request_id=rid)
@@ -2392,12 +2296,11 @@ def targets_policy() -> str:
         ((k, v) for k, v in (targets.get("containers") or {}).items() if str(k).isdigit() and isinstance(v, dict)),
         key=lambda kv: int(kv[0]),
     ):
-        item = pick(entry, ("name", "host", "access", "deny_logs", "shell", "app_update", "snapshot_before_change", "protect_paths"))
+        item = pick(entry, ("name", "host", "access", "deny_logs", "shell", "app_update", "protect_paths"))
         item["compose_projects"] = compose_projects(entry)
         containers[str(vmid)] = item
     return json.dumps({
         "freeze": freeze_state(),
-        "keep_snapshots": int(targets.get("keep_snapshots", 5)),
         "pbs": {
             "configured": pbs_state() is None,
             "host": PBS_HOST if pbs_state() is None else None,
@@ -2406,7 +2309,6 @@ def targets_policy() -> str:
         "limits": {
             "max_capture_bytes": MAX_CAPTURE_BYTES,
             "max_output_chars": MAX_OUTPUT_CHARS,
-            "snapshot_reuse_hours": SNAPSHOT_REUSE_SECONDS // 3600,
         },
         "containers": containers,
     }, ensure_ascii=False)

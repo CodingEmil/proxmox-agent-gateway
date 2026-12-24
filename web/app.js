@@ -42,6 +42,11 @@ const TEXT = {
     onlyOutside: "Nicht verbunden: Die KI kommt nicht hinein. Sie sieht nur Status und Auslastung.", noControl: "Start, Stopp, RAM und CPU sind nicht eingerichtet. Im Gateway-Container:",
     connect: "KI verbinden", connectLead: "Wähle dein Programm und das System, auf dem es läuft.", program: "Programm", system: "System", otherProgram: "Anderes",
     copy: "Kopieren", copied: "Kopiert", noAi: "Noch keine KI verbunden", noAiText: "Verbinde zuerst dein KI-Programm, zum Beispiel Claude oder Cursor. Das dauert etwa eine Minute.",
+    c_snapshot: "Snapshot vor Änderungen", d_snapshot: "Vor Updates und Root-Befehlen, nach 3 Tagen gelöscht", m_on: "Ein", m_off: "Aus", snapNew: "Snapshot {name} erstellt", snapOld: "Snapshot {name} von vor {hours} Stunden genutzt", snapNone: "Ohne Snapshot",
+    notify: "Benachrichtigung", notifyLead: "Eine Nachricht aufs Handy, wenn die KI auf dich wartet.", notifyOn: "Einschalten", notifyOff: "Ausschalten",
+    notifyHow: "Das läuft über die kostenlose App ntfy, ohne Konto. Die Nachricht sagt nur, dass etwas wartet, nie was oder wo.", ntfyApp: "App ntfy installieren", ntfyAppText: "Es gibt sie im App Store, bei Google Play und bei F-Droid.",
+    ntfyTopic: "Thema abonnieren", ntfyTopicText: "Tippe in der App auf Plus und gib diesen Namen ein. Behalte ihn für dich: Wer ihn kennt, bekommt die Nachrichten auch.", ntfyTest: "Testen", ntfyTestText: "Schick dir eine Nachricht. Zum Freigeben muss das Handy in deinem Heimnetz sein.", ntfySend: "Nachricht senden", sent: "Gesendet",
+    err_push: "Die Nachricht ging nicht raus. Hat das Gateway Internet?", pushProblem: "Die letzte Benachrichtigung ging nicht raus:",
   },
   en: {
     title: "Proxmox Gateway", requests: "Requests", containers: "Containers", menu: "Menu", close: "Close", language: "Deutsch", history: "History", logout: "Sign out",
@@ -83,11 +88,17 @@ const TEXT = {
     onlyOutside: "Not connected: the AI cannot get in. It only sees status and load.", noControl: "Start, stop, memory and CPU are not set up. In the gateway container:",
     connect: "Connect AI", connectLead: "Choose your program and the system it runs on.", program: "Program", system: "System", otherProgram: "Other",
     copy: "Copy", copied: "Copied", noAi: "No AI connected yet", noAiText: "First connect your AI program, for example Claude or Cursor. It takes about a minute.",
+    c_snapshot: "Snapshot before changes", d_snapshot: "Before updates and root commands, deleted after 3 days", m_on: "On", m_off: "Off", snapNew: "Made snapshot {name}", snapOld: "Used snapshot {name} from {hours} hours ago", snapNone: "Without snapshot",
+    notify: "Notifications", notifyLead: "A message to your phone when the AI is waiting for you.", notifyOn: "Turn on", notifyOff: "Turn off",
+    notifyHow: "This uses the free app ntfy, without an account. The message only says that something is waiting, never what or where.", ntfyApp: "Install the app ntfy", ntfyAppText: "You find it in the App Store, on Google Play and on F-Droid.",
+    ntfyTopic: "Subscribe to the topic", ntfyTopicText: "Tap the plus in the app and enter this name. Keep it to yourself: whoever knows it gets the messages too.", ntfyTest: "Test it", ntfyTestText: "Send yourself a message. To approve something, your phone has to be in your home network.", ntfySend: "Send a message", sent: "Sent",
+    err_push: "The message could not be sent. Does the gateway have internet?", pushProblem: "The last notification could not be sent:",
   },
 };
 
 // lucide.dev, ISC license
 const ICONS = {
+  bell: [["path", {"d": "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"}], ["path", {"d": "M10.3 21a1.94 1.94 0 0 0 3.4 0"}]],
   plug: [["path", {"d": "M12 22v-5"}], ["path", {"d": "M9 8V2"}], ["path", {"d": "M15 8V2"}], ["path", {"d": "M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"}]],
   copy: [["rect", {"width": "14", "height": "14", "x": "8", "y": "8", "rx": "2", "ry": "2"}], ["path", {"d": "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"}]],
   external: [["path", {"d": "M15 3h6v6"}], ["path", {"d": "M10 14 21 3"}], ["path", {"d": "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"}]],
@@ -245,7 +256,8 @@ function requestEntry(r, here) {
   const [kind, symbol] = STATES[r.state], res = r.result || {};
   const changed = Object.entries(res.changed || {}).map(([k, [a, b]]) => `${k} ${a || "?"} → ${b}`).join(", ");
   const out = [res.reason, res.error, res.exit_code ? res.task : "", res.stdout, res.stderr].filter((x) => typeof x === "string" && x.trim()).join("\n");
-  const below = [changed && h("p", {}, changed), r.category === "resources" && h("p", {}, changes(r).map((x) => x.join(": ")).join(", ")), res.after_restart && h("p", {}, t("afterRestart")), r.auto && h("p", {}, t("auto")), r.action.command && fold(r.id + "c", t("cmd"), r.action.command), out && fold(r.id + "o", t("output"), out)].filter(Boolean);
+  const snap = r.context.snapshot;
+  const below = [snap && h("p", {}, snap.name ? t(snap.created ? "snapNew" : "snapOld", { name: snap.name, hours: snap.age_hours }) : `${t("snapNone")}: ${snap.note}`), changed && h("p", {}, changed), r.category === "resources" && h("p", {}, changes(r).map((x) => x.join(": ")).join(", ")), res.after_restart && h("p", {}, t("afterRestart")), r.auto && h("p", {}, t("auto")), r.action.command && fold(r.id + "c", t("cmd"), r.action.command), out && fold(r.id + "o", t("output"), out)].filter(Boolean);
   return h("li", { class: "entry" }, time(r.finished || r.created),
     h("div", { class: "what" }, actionTitle(r.action), !here && [" ", h("span", { class: "where" }, place(r.action.verb, r.vmid))]),
     h("span", { class: "state " + kind }, icon(symbol), t("st_" + r.state)), below.length > 0 && h("div", { class: "below" }, below));
@@ -300,8 +312,27 @@ function connectPage() {
       : h("div", { class: "bone" })];
 }
 
+// ---- Notifications ----
+function notifyPage() {
+  const set = (body) => (e) => attempt(e, () => api("/api/notify", { ...body, lang }));
+  if (!data.notify) return [heading(t("notify"), t("notifyLead")), h("div", { class: "group empty" }, icon("bell"), h("p", {}, t("notifyHow")), button(t("notifyOn"), set({ on: true }), "primary"))];
+  const step = (title, text, ...more) => h("li", {}, h("h2", {}, t(title)), h("p", { class: "muted" }, t(text)), more);
+  return [heading(t("notify"), t("notifyLead")),
+    data.notify.problem && h("div", { class: "notice", role: "status" }, icon("alert"), h("p", {}, t("pushProblem"), " ", data.notify.problem)),
+    h("ol", { class: "steps" },
+      step("ntfyApp", "ntfyAppText", h("p", {}, h("a", { class: "button", href: "https://ntfy.sh", target: "_blank", rel: "noreferrer" }, icon("external"), "ntfy.sh"))),
+      step("ntfyTopic", "ntfyTopicText", h("div", { class: "copybox" }, h("pre", {}, data.notify.topic + (data.notify.server === "https://ntfy.sh" ? "" : `\n${data.notify.server}`)),
+        h("button", { type: "button", class: "button", onclick: (e) => copy(data.notify.topic, e) }, icon("copy"), h("span", {}, t("copy"))))),
+      step("ntfyTest", "ntfyTestText", h("p", {}, button(t("ntfySend"), async (e) => {
+        const target = e.currentTarget;
+        await attempt(e, () => api("/api/notify", { test: true }));
+        if (!problem) target.textContent = t("sent");
+      }, "primary", { "data-key": "push" })))),
+    h("p", {}, button(t("notifyOff"), set({ on: false })))];
+}
+
 // ---- One container ----
-const STRICT = { auto: 0, ask: 1, never: 2 };
+const STRICT = { auto: 0, ask: 1, never: 2, off: 0, on: 1 };
 function rule(c, category) {
   const now = c.rules[category], group = `rule-${c.vmid}-${category}`;
   const choose = async (mode) => {
@@ -368,6 +399,7 @@ function route() {
   const c = page === "ct" && [...data.containers, ...data.guests].find((x) => String(x.vmid) === id);
   return c ? { key: "ct" + c.vmid, title: nameOf(c.vmid), page: () => containerPage(c) }
     : page === "connect" ? { key: "connect", title: t("connect"), page: connectPage }
+    : page === "notify" ? { key: "notify", title: t("notify"), page: notifyPage }
     : page === "history" ? { key: "history", title: t("history"), page: historyPage } : { key: "requests", title: t("requests"), page: requestsPage };
 }
 const count = (n) => n > 0 && h("span", { class: "count" }, String(n));
@@ -377,7 +409,7 @@ function sidebar(current) {
   const guest = (c) => link("ct" + c.vmid, `#/ct/${c.vmid}`, c.type === "qemu" ? "vm" : "box", nameOf(c.vmid), count(waiting(c.vmid)) || h("span", { class: "number" }, String(c.vmid)));
   return h("aside", { class: "sidebar" },
     h("div", { class: "brand" }, h("img", { src: "/icon.svg", alt: "", width: "20", height: "20" }), t("title")),
-    h("nav", { "aria-label": t("menu") }, link("requests", "#/requests", "inbox", t("requests"), count(data.pending.length)), link("history", "#/history", "history", t("history")), link("connect", "#/connect", "plug", t("connect")),
+    h("nav", { "aria-label": t("menu") }, link("requests", "#/requests", "inbox", t("requests"), count(data.pending.length)), link("history", "#/history", "history", t("history")), link("connect", "#/connect", "plug", t("connect")), link("notify", "#/notify", "bell", t("notify")),
       h("h2", {}, t("containers")),
       data.containers.length ? data.containers.map(guest) : h("p", { class: "row muted small" }, t("noContainersText")),
       data.guests.length > 0 && [h("h2", {}, t("others")), data.guests.map(guest)]),

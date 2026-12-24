@@ -677,7 +677,7 @@ def run_upid_regex_test():
     ns = load_server_subset({
         "get_failed_task_log", "UPID_RE", "NODE_RE", "sanitize_text", "MAX_OUTPUT_CHARS",
         "_STRIP_RE", "REDACT_PATTERNS",
-    }, fetch=fetch, pve_request=request)
+    }, fetch=fetch, pve_get=request)
     log = ns["get_failed_task_log"]("proxmox", good, 2)
     assert log["lines"] == ["end", "token=[REDACTED]"] and log["truncated"]
     assert fetch.call_args.args[0].endswith("start=7000&limit=2")
@@ -1052,15 +1052,8 @@ def run_gateway_ssh_tests():
     print("[PASS] 26a. ssh '--' before the destination, broker reply sanitizing, malformed compose entries")
 
 
-def run_job_and_snapshot_tests():
-    ns = load_server_subset({"recent_snapshot", "SNAPSHOT_REUSE_SECONDS", "job_reply"}, sanitize_text=lambda t, *_: t)
-    now = 1_800_000_000
-    snap = ns["recent_snapshot"]
-    rows = [{"name": "current"}, {"name": "old", "snaptime": now - 25 * 3600}, {"name": "nightly", "snaptime": now - 9 * 3600}]
-    assert snap(rows, now) == {"name": "nightly", "created": False, "age_hours": 9.0}, "a snapshot by the user counts"
-    assert snap(rows[:2], now) is None and snap([], now) is None
-    assert snap([{"name": "x", "snaptime": now - 60, "snapstate": "delete"}], now) is None, "incomplete snapshot"
-    assert snap([{"name": "x", "snaptime": now + 9999}], now) is None, "clock far in the future"
+def run_job_reply_tests():
+    ns = load_server_subset({"job_reply"}, sanitize_text=lambda t, *_: t)
     reply = ns["job_reply"]
     assert reply(110, {"state": "finished", "job_id": "a", "result": {"exit_code": 0}}) == \
         {"state": "finished", "job_id": "a", "exit_code": 0}
@@ -1072,8 +1065,9 @@ def run_job_and_snapshot_tests():
     except RuntimeError:
         pass
     src = (ROOT / "server.py").read_text(encoding="utf-8")
+    assert not re.search(r"\"(POST|PUT|DELETE)\"", src), "the MCP server only reads from Proxmox"
     assert src.count("mcp.tool(") == 1, "tools must be registered with @tool, otherwise they block the event loop"
-    print("[PASS] 26b. A snapshot from the last 24 hours is reused, job replies, tools run in threads")
+    print("[PASS] 26b. Job replies, tools run in threads, no write access to Proxmox")
 
 
 def run_host_tests():
@@ -1115,7 +1109,7 @@ def run_host_tests():
         "online_nodes", "_require_online_node", "_host_timing", "get_host_diagnostics", "get_disk_smart",
         "get_host_journal", "get_guest_details", "get_disk_health", "_api_error", "pick", "sanitize_text", "MAX_OUTPUT_CHARS",
         "_STRIP_RE", "REDACT_PATTERNS",
-    }, fetch=fetch, pve_request=request, http=http, datetime=datetime, ZoneInfo=ZoneInfo)
+    }, fetch=fetch, pve_get=request, http=http, datetime=datetime, ZoneInfo=ZoneInfo)
     journal, smart = ns["get_host_journal"], ns["get_disk_smart"]
     for fn, args in [(journal, ("../pve",)), (journal, ("pve", "recent&service=ssh")),
                      (journal, ("pve", "recent", 101)), (smart, ("pve", "/dev/../etc/passwd"))]:
@@ -1158,8 +1152,8 @@ def run_host_tests():
     assert log["available"] and log["truncated"] and log["untrusted"] and "hidden" not in str(log)
     assert log["lines"] == [prefix + "smartd[22]: disk warning", prefix + "kernel: disk failure"]
     assert log["until"] == "2023-11-14 23:11:19" and log["since"] == "2023-11-14 22:11:19"
-    method, path = request.call_args.args
-    assert method == "GET" and path.startswith(base + "syslog?") and "start=225&limit=500" in path
+    path, = request.call_args.args
+    assert path.startswith(base + "syslog?") and "start=225&limit=500" in path
     print("[PASS] 27. Host journal permission denial, time bounds, paging, filtering and redaction")
 
 
@@ -1252,6 +1246,31 @@ drop_key
             assert calls.count("exec 121 -- sed -i /pve-mcp-enroll/d") == 1, calls
             assert "exec 199 -- rm -rf /run/pve-mcp/enroll-121" in calls, calls
             assert (f"pve-mcp add 121 --host-fingerprint {fp}" in calls) is (len(args) < 3), calls
+    # Uninstall: only a gateway of this installer, and users only if no other gateway needs them
+    fakes = """pct() {
+  echo "pct $*" >> "$LOG"
+  case "$1 $2" in "config 200") echo "description: proxmox-agent-gateway%3A MCP-Gateway" ;; "config "*) echo "hostname: other" ;; "status 200") echo "status: running" ;; esac
+  [[ "$*" != *"remove --all"* ]] || return "$RC"
+}
+pveum() { echo "pveum $*" >> "$LOG"; [[ "$*" != *"token list"* ]] || echo "$TOKENS"; }
+uninstall "$ID"
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        script, log = Path(tmp) / "t.sh", Path(tmp) / "log"
+        script.write_text(src.replace('\nmain "$@"\n', "\n" + fakes), encoding="utf-8")
+
+        def run_uninstall(answers, number="200", tokens="[]", rc=0):
+            log.write_text("")
+            out = subprocess.run(["bash", str(script)], capture_output=True, text=True, input=answers,
+                                 env={"PATH": "/usr/bin:/bin", "LOG": str(log), "ID": number, "TOKENS": tokens, "RC": str(rc)})
+            return out, log.read_text()
+        out, calls = run_uninstall("\ny\n")
+        assert out.returncode == 0 and "pct destroy 200 --purge" in calls and calls.index("remove --all") < calls.index("destroy"), (out, calls)
+        assert "pveum user delete ai-agent@pve" in calls and "pveum role delete AIGuestControl" in calls, calls
+        assert "user delete" not in run_uninstall("\ny\n", tokens='[{"tokenid":"gw201"}]')[1]
+        for answers, number, rc in (("\n", "121", 0), ("\nn\n", "200", 0), ("\ny\nn\n", "200", 1)):
+            out, calls = run_uninstall(answers, number, rc=rc)
+            assert out.returncode != 0 and "destroy" not in calls and "stop" not in calls, (out, calls)
     print("[PASS] 30. Host enrollment rejects malformed keys and always removes the temporary key")
 
 
@@ -1391,7 +1410,7 @@ if __name__ == "__main__":
     run_pbs_offline_tests()
     run_backup_tests()
     run_gateway_ssh_tests()
-    run_job_and_snapshot_tests()
+    run_job_reply_tests()
     run_host_tests()
     run_trend_test()
     run_installer_test()

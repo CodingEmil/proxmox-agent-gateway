@@ -17,6 +17,7 @@ import secrets
 import sqlite3
 import time
 import unicodedata
+import urllib.request
 from pathlib import Path
 
 import connect
@@ -65,7 +66,12 @@ CATEGORIES = {
     "resources": ("ask", ("ask", "never")),
 }
 GUEST_CATEGORIES = ("start", "stop", "resources")
-STRICTNESS = {"auto": 0, "ask": 1, "never": 2}
+STRICTNESS = {"auto": 0, "ask": 1, "never": 2, "off": 0, "on": 1}
+SNAPSHOT_MODES = ("on", "off")
+SNAPSHOT_SECONDS = 3 * 86400  # then a snapshot made by this website is deleted, it would grow with every change
+NTFY_SERVER = (os.environ.get("MCP_NTFY_SERVER") or "https://ntfy.sh").rstrip("/")
+NOTIFY_TEXT = {"de": "Deine KI wartet auf eine Freigabe.", "en": "Your AI is waiting for an approval."}
+NOTIFY_PAUSE = 30
 ID_RE = re.compile(r"[a-f0-9]{16}")
 OPEN_STATES = ("pending", "approved", "running")
 
@@ -144,6 +150,8 @@ class Store:
         self.master = master
         self.guests = guests
         self.tasks: set[asyncio.Task] = set()
+        self.pushed = -1000.0
+        self.push_problem = ""
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         os.chmod(path, 0o600)
@@ -153,6 +161,8 @@ class Store:
                 state TEXT, auto INTEGER, created REAL, decided REAL, finished REAL, result TEXT);
             CREATE INDEX IF NOT EXISTS by_state ON requests (state);
             CREATE TABLE IF NOT EXISTS events (n INTEGER PRIMARY KEY, ts REAL, verb TEXT, vmid INTEGER, ok INTEGER, detail TEXT);
+            CREATE TABLE IF NOT EXISTS snapshots (vmid INTEGER, name TEXT, created REAL, PRIMARY KEY (vmid, name));
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE IF NOT EXISTS rules (vmid INTEGER, category TEXT, mode TEXT, PRIMARY KEY (vmid, category));
         """)
         if "context" not in [r["name"] for r in self.db.execute("PRAGMA table_info(requests)")]:
@@ -200,8 +210,75 @@ class Store:
     def rules(self, vmid: int) -> dict[str, str]:
         """The rules that make sense for this guest."""
         entry = self.containers().get(vmid)
-        return {c: self.mode(vmid, c) for c in CATEGORIES
-                if (vmid in self.guests.known if c in GUEST_CATEGORIES else entry and entry["access"] == "ops")}
+        ops = bool(entry and entry["access"] == "ops")
+        rules = {c: self.mode(vmid, c) for c in CATEGORIES if (vmid in self.guests.known if c in GUEST_CATEGORIES else ops)}
+        return rules | ({"snapshot": self.snapshot_mode(vmid)} if ops and vmid in self.guests.known else {})
+
+    def snapshot_mode(self, vmid: int) -> str:
+        row = self.db.execute("SELECT mode FROM rules WHERE vmid=? AND category='snapshot'", (vmid,)).fetchone()
+        return row["mode"] if row else "on"
+
+    async def snapshot(self, request_id: str) -> dict:
+        """Asked by the MCP server right before it starts an allowed change."""
+        row = self.get(request_id)
+        if not row or row["state"] != "running" or row["category"] in GUEST_CATEGORIES:
+            raise ValueError("Snapshots belong to an allowed change that is about to start")
+        if not self.guests.configured:
+            return {"snapshot": {"name": None, "note": "Snapshots are not set up (pve-mcp guest-control)"}}
+        if self.snapshot_mode(row["vmid"]) == "off":
+            return {"snapshot": {"name": None, "note": "The admin has turned snapshots off for this container"}}
+        snap = await self.guests.ensure_snapshot(row["vmid"], row["action"]["verb"])
+        if snap.get("created"):
+            self.db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?)", (row["vmid"], snap["name"], time.time()))
+        self.db.execute("UPDATE requests SET context=? WHERE id=?", (json.dumps({**row["context"], "snapshot": snap}), request_id))
+        self.notify()
+        return {"snapshot": snap}
+
+    async def delete_old_snapshots(self) -> None:
+        for row in self.db.execute("SELECT * FROM snapshots WHERE created<?", (time.time() - SNAPSHOT_SECONDS,)).fetchall():
+            try:
+                await self.guests.delete_snapshot(row["vmid"], row["name"])
+            except RuntimeError as exc:
+                if time.time() - row["created"] < 10 * SNAPSHOT_SECONDS and "not exist" not in str(exc):
+                    continue  # locked or offline: next time
+            self.db.execute("DELETE FROM snapshots WHERE vmid=? AND name=?", (row["vmid"], row["name"]))
+            self.db.commit()
+
+    def setting(self, key: str, value: str | None = None) -> str:
+        if value is not None:
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, value))
+            self.db.commit()
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else ""
+
+    async def push(self) -> None:
+        """Message to the phone through ntfy. Says only that something waits, never what or where."""
+        data = {"topic": self.setting("topic"), "title": "Proxmox Gateway", "message": NOTIFY_TEXT[self.setting("lang") or "en"],
+                "click": f"https://{HOST_IP}:{PORT}/#/requests", "tags": ["shield"]}
+
+        def send() -> None:
+            req = urllib.request.Request(NTFY_SERVER, json.dumps(data).encode(), {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=15) as res:
+                res.read(10_000)
+        await asyncio.to_thread(send)
+
+    def push_soon(self) -> None:
+        if not self.setting("topic") or time.monotonic() - self.pushed < NOTIFY_PAUSE:
+            return
+        self.pushed = time.monotonic()
+
+        async def run() -> None:
+            try:
+                await self.push()
+                self.push_problem = ""
+            except (OSError, ValueError) as exc:
+                self.push_problem = pve.plain(exc)
+        self.in_background(run())
+
+    def in_background(self, work) -> None:
+        task = asyncio.get_running_loop().create_task(work)
+        self.tasks.add(task)  # the event loop keeps only a weak reference
+        task.add_done_callback(self.tasks.discard)
 
     def set_mode(self, vmid: int, category: str, mode: str) -> None:
         self.db.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?)", (vmid, category, mode))
@@ -265,6 +342,8 @@ class Store:
         self.db.execute("DELETE FROM requests WHERE state NOT IN ('pending','approved','running') AND id NOT IN "
                         "(SELECT id FROM requests ORDER BY created DESC LIMIT ?)", (KEEP_REQUESTS,))
         self.notify()
+        if not auto:
+            self.push_soon()
         if auto and category in GUEST_CATEGORIES:
             self.start_guest_action(request_id)
             return {"id": request_id, "state": "running"}
@@ -301,9 +380,7 @@ class Store:
             good = result.get("exit_code") == 0
             self.finish(request_id, good, result)
             self.event(row["action"]["verb"], row["vmid"], good, {"action": row["action"], "name": row["context"].get("name")})
-        task = asyncio.get_running_loop().create_task(run())
-        self.tasks.add(task)  # the event loop keeps only a weak reference
-        task.add_done_callback(self.tasks.discard)
+        self.in_background(run())
 
     def claim(self) -> dict | None:
         """Next approved request. It can be claimed once: approved -> running."""
@@ -364,6 +441,8 @@ async def socket_reply(store: Store, req: dict) -> dict:
     if op == "finish":
         store.finish(str(req.get("id")), bool(req.get("ok")), req.get("result") if isinstance(req.get("result"), dict) else {})
         return {}
+    if op == "snapshot":
+        return await store.snapshot(str(req.get("id")))
     if op == "running":
         return {"requests": [{k: r[k] for k in ("id", "vmid", "action")} for r in store.by_state("running")
                              if r["category"] not in GUEST_CATEGORIES]}
@@ -508,7 +587,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
                 "vmid": vmid, "name": str(e.get("name") or ""), "access": e["access"], "shell": e.get("shell") is not False,
                 "app_update": e.get("app_update") is True, "logs": not e.get("deny_logs"), "journal": e.get("journal") is True,
                 "protect": [str(p) for p in e.get("protect_paths") or []], "open": [str(p) for p in e.get("open_paths") or []],
-                "compose": sorted(map(str, e.get("compose") or {})), "snapshot": e.get("snapshot_before_change") is True,
+                "compose": sorted(map(str, e.get("compose") or {})),
                 "rules": store.rules(vmid), "type": "lxc", "status": store.guests.known.get(vmid, {}).get("status"),
             })
         others = [{"vmid": vmid, **{k: g[k] for k in ("name", "type", "status")}, "rules": store.rules(vmid)}
@@ -524,7 +603,8 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
             "events": events,
             "ai_seen": any(e["verb"] not in ("login", "rule", "freeze", "unfreeze", "allowed", "denied") for e in events),
             "clients": connect.CLIENTS, "systems": connect.SYSTEMS,
-            "choices": {c: list(v[1]) for c, v in CATEGORIES.items()},
+            "choices": {**{c: list(v[1]) for c, v in CATEGORIES.items()}, "snapshot": SNAPSHOT_MODES},
+            "notify": {"topic": store.setting("topic"), "server": NTFY_SERVER, "problem": store.push_problem} if store.setting("topic") else None,
         })
 
     async def connect_guide(request: Request) -> Response:
@@ -550,11 +630,31 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
     async def rule(request: Request) -> Response:
         data = await body(request)
         vmid, category, mode = data.get("vmid"), data.get("category"), data.get("mode")
-        if type(vmid) is not int or not isinstance(category, str) or category not in store.rules(vmid) or mode not in CATEGORIES[category][1]:
+        if type(vmid) is not int or not isinstance(category, str) or category not in store.rules(vmid) \
+                or mode not in (SNAPSHOT_MODES if category == "snapshot" else CATEGORIES[category][1]):
             return error("invalid", 400)
-        if STRICTNESS[mode] < STRICTNESS[store.mode(vmid, category)] and (fail := await confirm(request, data)):
+        if STRICTNESS[mode] < STRICTNESS[store.rules(vmid)[category]] and (fail := await confirm(request, data)):
             return fail
         store.set_mode(vmid, category, mode)
+        return JSONResponse({"ok": True})
+
+    async def notify(request: Request) -> Response:
+        data = await body(request)
+        if data.get("test") is True and store.setting("topic"):
+            try:
+                await store.push()
+            except (OSError, ValueError) as exc:
+                store.push_problem = pve.plain(exc)
+                return error("push", 502)
+            store.push_problem = ""
+        elif data.get("on") is True:
+            # Whoever knows the topic can read the messages, so it is long and random
+            store.setting("topic", store.setting("topic") or "proxmox-gateway-" + secrets.token_hex(10))
+            store.setting("lang", "de" if data.get("lang") == "de" else "en")
+        elif data.get("on") is False:
+            store.setting("topic", "")
+        else:
+            return error("invalid", 400)
         return JSONResponse({"ok": True})
 
     async def freeze(request: Request) -> Response:
@@ -575,6 +675,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         Route("/api/login", login, methods=["POST"]), Route("/api/logout", logout, methods=["POST"]),
         Route("/api/state", state), Route("/api/connect", connect_guide), Route("/api/requests/{id}", decide, methods=["POST"]),
         Route("/api/rule", rule, methods=["POST"]), Route("/api/freeze", freeze, methods=["POST"]),
+        Route("/api/notify", notify, methods=["POST"]),
     ], exception_handlers={ValueError: invalid})
 
     async def guarded(scope, receive, send):
@@ -606,6 +707,12 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
     return guarded
 
 
+async def housekeeping(store: Store) -> None:
+    while True:
+        await asyncio.sleep(1800)
+        await store.delete_old_snapshots()
+
+
 async def main() -> None:
     guests = pve.Guests((CREDS / "guest_token").read_text(), CONFIG / "pve.pem")
     store = Store(STATE / "web.sqlite", (CREDS / "approval_key").read_bytes().strip(), guests)
@@ -615,6 +722,7 @@ async def main() -> None:
     server = uvicorn.Server(uvicorn.Config(
         create_app(store, sessions), host=BIND_HOST, port=PORT, proxy_headers=False, access_log=False, server_header=False,
         ssl_keyfile=str(CREDS / "key"), ssl_certfile=str(CONFIG / "server.crt")))
+    store.in_background(housekeeping(store))
     async with socket_server:
         await server.serve()
 
