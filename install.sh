@@ -120,6 +120,33 @@ yes() {
   read -rp " ${YW}?${CL} $1 [$(L J Y)/n] " && [[ "$REPLY" =~ ^([jJyY].*)?$ ]]
 }
 
+# ask_password TEXT: optional root password (empty = skip), confirmed once, result in $REPLY
+ask_password() {
+  local text="$1" pw1 pw2 err=""
+  while :; do
+    if has_tui; then
+      pw1="$(whiptail --title "$TITLE" --backtitle "$TITLE" \
+        --passwordbox "${err:+$err\n\n}$text" 12 68 3>&1 1>&2 2>&3)" \
+        || die "$(L "Abgebrochen." "Cancelled.")"
+    else
+      read -rsp " ${YW}?${CL} $text: " pw1 || die "$(L "Abgebrochen." "Cancelled.")"
+      printf '\n'
+    fi
+    if [[ -z "$pw1" ]]; then REPLY=""; return 0; fi
+    if has_tui; then
+      pw2="$(whiptail --title "$TITLE" --backtitle "$TITLE" \
+        --passwordbox "$(L "Passwort noch einmal eingeben:" "Enter the password again:")" 11 68 3>&1 1>&2 2>&3)" \
+        || die "$(L "Abgebrochen." "Cancelled.")"
+    else
+      read -rsp " ${YW}?${CL} $(L "Passwort noch einmal eingeben" "Enter the password again"): " pw2 || die "$(L "Abgebrochen." "Cancelled.")"
+      printf '\n'
+    fi
+    if [[ "$pw1" == "$pw2" ]]; then REPLY="$pw1"; return 0; fi
+    err="$(L "Die Passwörter stimmen nicht überein." "Passwords do not match.")"
+    has_tui || msg_warn "$err"
+  done
+}
+
 storages() { pvesm status --content "$1" | awk 'NR > 1 && $3 == "active" {print $1}'; }
 
 ct() { pct exec "$CTID" -- "$@"; }
@@ -298,7 +325,7 @@ uninstall() {
 
 # Wrapped in main() so that an incomplete download never runs half a script
 main() {
-  local host_ip cert sni mode storage tmpl_storage arch template bridge vlan="" ip="dhcp" gw="" net secret i web summary
+  local host_ip cert sni mode storage tmpl_storage arch template bridge vlan="" ip="dhcp" gw="" root_pw="" net secret i web summary
 
   printf '\n%s╭%s╮%s\n   %sProxmox MCP%s  •  %s\n%s╰%s╯%s\n\n' \
     "$BL" "$RULE" "$CL" "$BD" "$CL" "$(L "Gateway einrichten" "Set up the gateway")" "$BL" "$RULE" "$CL"
@@ -369,6 +396,8 @@ main() {
   if [[ "$ip" == dhcp ]]; then
     msg_warn "$(L "Reserviere die IP danach im Router. Zertifikat und Schlüssel gelten nur für diese Adresse." "Reserve this IP in your router afterwards. Certificate and keys are only valid for this address.")"
   fi
+  ask_password "$(L "Root-Passwort für die Container-Konsole (optional, leer = keins)" "Root password for the container console (optional, empty = none)")"
+  root_pw="$REPLY"
   # shellcheck disable=SC2059  # both formats take the same values
   summary="$(printf "$(L 'Container %s auf %s\nNetz: %s%s, IP: %s%s\nZugriff: nur aus deinem Heimnetz\nProxmox: lesender API-Token für %s\n\nJetzt einrichten?' \
     'Container %s on %s\nNetwork: %s%s, IP: %s%s\nAccess: home network only\nProxmox: read-only API token for %s\n\nSet it up now?')" \
@@ -399,6 +428,10 @@ main() {
   msg_ok "$(L "Container läuft mit IP $ip" "The container runs with IP $ip")"
 
   ct mkdir -p /root/proxmox-mcp-src </dev/null
+  if [[ -n "$root_pw" ]]; then
+    ct chpasswd <<<"root:$root_pw" || die "$(L "Das Root-Passwort konnte nicht gesetzt werden." "Could not set the root password.")"
+    root_pw=""
+  fi
   sources | ct tar -xz --strip-components=1 --no-same-owner -C /root/proxmox-mcp-src \
     || die "$(L "Die Programmdateien konnten nicht geladen werden." "Cannot download the program files.")"
   run "$(L "Gateway installieren (dauert 1 bis 2 Minuten)" "Install the gateway (takes 1 to 2 minutes)")" ct bash -c "$SETUP_SH" bash "$ip"
