@@ -23,12 +23,12 @@ This is a private project without guaranteed response times and without a bug bo
 ## What counts as a vulnerability
 
 - access to the gateway without the bearer, or past the firewall rule
-- a change to Proxmox or its backup server through a monitoring tool, or access to the Proxmox host
+- a change to Proxmox or its backup server without an approval, more than power, memory and CPU with one, or access to the Proxmox host
 - root rights, or commands outside the allowed ones, through `ct-ops-broker`
 - a way for `ai-ops` around folder locks, `deny_logs`, missing journal consent or the forced command
 - a compromised container that gains control over the gateway or other containers
 - a secret of the gateway in tool output, logs or audit entries
-- an app update, a root command or a looser rule without the password holder, or an approval that works for another action, container or a second time
+- an app update, a root command, a change to a guest as a whole or a looser rule without the password holder, or an approval that works for another action, container or a second time
 - access to the website without its password
 - an AI action that works although `FREEZE` is active, except for one that was already running
 

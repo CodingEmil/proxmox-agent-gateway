@@ -19,6 +19,7 @@ import time
 import unicodedata
 from pathlib import Path
 
+import guests as pve
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -57,7 +58,12 @@ CATEGORIES = {
     "system": ("auto", ("auto", "ask", "never")),
     "app": ("ask", ("auto", "ask", "never")),
     "root": ("ask", ("ask", "never")),
+    # Containers and VMs from the outside, also those that are not connected
+    "start": ("ask", ("auto", "ask", "never")),
+    "stop": ("ask", ("ask", "never")),
+    "resources": ("ask", ("ask", "never")),
 }
+GUEST_CATEGORIES = ("start", "stop", "resources")
 STRICTNESS = {"auto": 0, "ask": 1, "never": 2}
 ID_RE = re.compile(r"[a-f0-9]{16}")
 OPEN_STATES = ("pending", "approved", "running")
@@ -74,11 +80,16 @@ def category_of(action: dict) -> str:
         return "restart"
     if verb in ("update", "repair", "cleanup") or verb == "compose" and action.get("action") == "pull":
         return "system"
+    if verb == "guest-power":
+        return "start" if action.get("action") == "start" else "stop"
+    if verb == "guest-resources":
+        return "resources"
     raise ValueError("Unknown action")
 
 
 FIELDS = {"update": set(), "repair": set(), "app-update": set(), "restart": {"service"}, "cleanup": {"target", "dry_run"},
-          "compose": {"project", "action", "service"}, "root-exec": {"command"}}
+          "compose": {"project", "action", "service"}, "root-exec": {"command"},
+          "guest-power": {"action"}, "guest-resources": {"memory", "cores"}}
 
 
 def has_hidden_text(text: str) -> bool:
@@ -90,6 +101,9 @@ def has_hidden_text(text: str) -> bool:
 def validate_action(action) -> dict:
     if not isinstance(action, dict) or action.get("verb") not in FIELDS or set(action) - {"verb"} - FIELDS[action["verb"]]:
         raise ValueError("Unknown action")
+    if action["verb"].startswith("guest-"):
+        pve.validate(action)
+        return action
     for key, value in action.items():
         if not isinstance(value, bool if key == "dry_run" else str) or isinstance(value, str) and len(value) > 4000:
             raise ValueError(f"Invalid {key}")
@@ -125,8 +139,10 @@ def check_password(password: str, stored: str) -> bool:
 class Store:
     """Requests, rules and history. Only used from the event loop, so there is no locking."""
 
-    def __init__(self, path: Path, master: bytes):
+    def __init__(self, path: Path, master: bytes, guests: pve.Guests):
         self.master = master
+        self.guests = guests
+        self.tasks: set[asyncio.Task] = set()
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         os.chmod(path, 0o600)
@@ -138,6 +154,13 @@ class Store:
             CREATE TABLE IF NOT EXISTS events (n INTEGER PRIMARY KEY, ts REAL, verb TEXT, vmid INTEGER, ok INTEGER, detail TEXT);
             CREATE TABLE IF NOT EXISTS rules (vmid INTEGER, category TEXT, mode TEXT, PRIMARY KEY (vmid, category));
         """)
+        if "context" not in [r["name"] for r in self.db.execute("PRAGMA table_info(requests)")]:
+            self.db.execute("ALTER TABLE requests ADD COLUMN context TEXT")
+        # Guest actions run in this process, so a restart has cut them off
+        marks = ",".join("?" * len(GUEST_CATEGORIES))
+        self.db.execute(f"UPDATE requests SET state='failed', finished=?, result=? WHERE state='running' AND category IN ({marks})",
+                        (time.time(), json.dumps({"error": "The website was restarted during this action, look at the guest in Proxmox"}), *GUEST_CATEGORIES))
+        self.db.commit()
         self.changed = asyncio.Event()
 
     def notify(self) -> None:
@@ -161,14 +184,23 @@ class Store:
 
     def mode(self, vmid: int, category: str) -> str:
         entry = self.containers().get(vmid)
-        if not entry or entry.get("access") != "ops":
+        if category in GUEST_CATEGORIES:
+            if vmid not in self.guests.known:
+                return "never"
+        elif not entry or entry.get("access") != "ops":
             return "never"
         row = self.db.execute("SELECT mode FROM rules WHERE vmid=? AND category=?", (vmid, category)).fetchone()
         if row and row["mode"] in CATEGORIES[category][1]:
             return row["mode"]
-        if category == "root" and entry.get("shell") is False:  # "fixed actions only" was the choice
+        if category == "root" and entry and entry.get("shell") is False:  # "fixed actions only" was the choice
             return "never"
         return CATEGORIES[category][0]
+
+    def rules(self, vmid: int) -> dict[str, str]:
+        """The rules that make sense for this guest."""
+        entry = self.containers().get(vmid)
+        return {c: self.mode(vmid, c) for c in CATEGORIES
+                if (vmid in self.guests.known if c in GUEST_CATEGORIES else entry and entry["access"] == "ops")}
 
     def set_mode(self, vmid: int, category: str, mode: str) -> None:
         self.db.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?)", (vmid, category, mode))
@@ -197,6 +229,7 @@ class Store:
         d = dict(row)
         d["action"] = json.loads(d["action"])
         d["result"] = json.loads(d["result"]) if d["result"] else None
+        d["context"] = json.loads(d["context"]) if d["context"] else {}
         d["auto"] = bool(d["auto"])
         return d
 
@@ -206,7 +239,7 @@ class Store:
         return [self.as_dict(r) for r in self.db.execute(
             f"SELECT * FROM requests WHERE state IN ({marks}) ORDER BY created DESC LIMIT ?", (*states, limit))]
 
-    def request(self, request_id: str, vmid: int, action: dict, reason: str) -> dict:
+    def request(self, request_id: str, vmid: int, action: dict, reason: str, context: dict | None = None) -> dict:
         if not ID_RE.fullmatch(request_id) or type(vmid) is not int:
             raise ValueError("Invalid request")
         action = validate_action(action)
@@ -225,11 +258,15 @@ class Store:
         now = time.time()
         reason = "".join(" " if has_hidden_text(c) or c in "\n\t" else c for c in str(reason))[:500].strip()
         auto = mode == "auto"
-        self.db.execute("INSERT INTO requests (id, vmid, category, action, reason, state, auto, created, decided) VALUES (?,?,?,?,?,?,?,?,?)",
-                        (request_id, vmid, category, text, reason, "running" if auto else "pending", int(auto), now, now if auto else None))
+        self.db.execute("INSERT INTO requests (id, vmid, category, action, reason, state, auto, created, decided, context) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (request_id, vmid, category, text, reason, "running" if auto else "pending", int(auto), now, now if auto else None,
+                         json.dumps(context or {})))
         self.db.execute("DELETE FROM requests WHERE state NOT IN ('pending','approved','running') AND id NOT IN "
                         "(SELECT id FROM requests ORDER BY created DESC LIMIT ?)", (KEEP_REQUESTS,))
         self.notify()
+        if auto and category in GUEST_CATEGORIES:
+            self.start_guest_action(request_id)
+            return {"id": request_id, "state": "running"}
         return {"id": request_id, "state": "approved", "approval": self.approval(request_id, vmid, action)} if auto \
             else {"id": request_id, "state": "pending"}
 
@@ -243,10 +280,29 @@ class Store:
         if not row or allow and self.mode(row["vmid"], row["category"]) == "never":
             return False
         now = time.time()
+        here = row["category"] in GUEST_CATEGORIES
         self.db.execute("UPDATE requests SET state=?, decided=?, finished=? WHERE id=?",
-                        ("approved" if allow else "denied", now, None if allow else now, request_id))
+                        (("running" if here else "approved") if allow else "denied", now, None if allow else now, request_id))
         self.event("allowed" if allow else "denied", row["vmid"], True, {"action": json.loads(row["action"])})
+        if allow and here:
+            self.start_guest_action(request_id)
         return True
+
+    def start_guest_action(self, request_id: str) -> None:
+        async def run() -> None:
+            row = self.get(request_id)
+            try:
+                if frozen_by_web() or frozen_by_cli():
+                    raise RuntimeError("The emergency stop is active")
+                result = await self.guests.run(row["vmid"], row["action"], row["context"])
+            except Exception as exc:  # whatever happens, the request must not stay open
+                result = {"error": pve.plain(exc)}
+            good = result.get("exit_code") == 0
+            self.finish(request_id, good, result)
+            self.event(row["action"]["verb"], row["vmid"], good, {"action": row["action"], "name": row["context"].get("name")})
+        task = asyncio.get_running_loop().create_task(run())
+        self.tasks.add(task)  # the event loop keeps only a weak reference
+        task.add_done_callback(self.tasks.discard)
 
     def claim(self) -> dict | None:
         """Next approved request. It can be claimed once: approved -> running."""
@@ -296,7 +352,10 @@ def frozen_by_cli() -> bool:
 async def socket_reply(store: Store, req: dict) -> dict:
     op = req.get("op")
     if op == "request":
-        return store.request(req.get("id", ""), req.get("vmid"), req.get("action"), req.get("reason", ""))
+        action, context = validate_action(req.get("action")), None
+        if category_of(action) in GUEST_CATEGORIES:
+            context = await store.guests.prepare(req.get("vmid"), action)
+        return store.request(req.get("id", ""), req.get("vmid"), action, req.get("reason", ""), context)
     if op == "event":
         store.event(str(req.get("verb")), req.get("vmid") if type(req.get("vmid")) is int else None, bool(req.get("ok")),
                     req.get("detail") if isinstance(req.get("detail"), dict) else {})
@@ -305,7 +364,8 @@ async def socket_reply(store: Store, req: dict) -> dict:
         store.finish(str(req.get("id")), bool(req.get("ok")), req.get("result") if isinstance(req.get("result"), dict) else {})
         return {}
     if op == "running":
-        return {"requests": [{k: r[k] for k in ("id", "vmid", "action")} for r in store.by_state("running")]}
+        return {"requests": [{k: r[k] for k in ("id", "vmid", "action")} for r in store.by_state("running")
+                             if r["category"] not in GUEST_CATEGORIES]}
     if op in ("wait", "claim"):
         deadline = time.monotonic() + min(60.0, max(0.0, float(req.get("wait", 0))))
         while True:
@@ -332,7 +392,7 @@ async def serve_socket(store: Store) -> asyncio.Server:
             line = await asyncio.wait_for(reader.readline(), 10)
             try:
                 res = await socket_reply(store, json.loads(line))
-            except (ValueError, TypeError, AttributeError, sqlite3.Error) as exc:
+            except (ValueError, TypeError, AttributeError, RuntimeError, sqlite3.Error) as exc:
                 res = {"error": str(exc)[:300]}
             writer.write(json.dumps(res).encode() + b"\n")
             await writer.drain()
@@ -437,15 +497,18 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         return JSONResponse({"ok": True})
 
     async def state(_request: Request) -> Response:
-        containers = []
-        for vmid, e in sorted(store.containers().items()):
+        await store.guests.refresh()
+        connected, containers = store.containers(), []
+        for vmid, e in sorted(connected.items()):
             containers.append({
                 "vmid": vmid, "name": str(e.get("name") or ""), "access": e["access"], "shell": e.get("shell") is not False,
                 "app_update": e.get("app_update") is True, "logs": not e.get("deny_logs"), "journal": e.get("journal") is True,
                 "protect": [str(p) for p in e.get("protect_paths") or []], "open": [str(p) for p in e.get("open_paths") or []],
                 "compose": sorted(map(str, e.get("compose") or {})), "snapshot": e.get("snapshot_before_change") is True,
-                "rules": {c: store.mode(vmid, c) for c in CATEGORIES} if e["access"] == "ops" else {},
+                "rules": store.rules(vmid), "type": "lxc", "status": store.guests.known.get(vmid, {}).get("status"),
             })
+        others = [{"vmid": vmid, **{k: g[k] for k in ("name", "type", "status")}, "rules": store.rules(vmid)}
+                  for vmid, g in sorted(store.guests.known.items()) if vmid not in connected]
         events = [{**dict(r), "detail": json.loads(r["detail"]) if r["detail"][-1:] == "}" else {}} for r in
                   store.db.execute("SELECT * FROM events ORDER BY n DESC LIMIT 200")]
         return JSONResponse({
@@ -453,7 +516,8 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
             # Oldest first: a new request must not move the buttons under the finger
             "pending": store.by_state("pending")[::-1], "running": store.by_state("approved", "running"),
             "recent": store.by_state("done", "failed", "denied", "expired", limit=50),
-            "containers": containers, "events": events,
+            "containers": containers, "guests": others, "guest_control": store.guests.configured, "guest_problem": store.guests.problem,
+            "events": events,
             "choices": {c: list(v[1]) for c, v in CATEGORIES.items()},
         })
 
@@ -472,8 +536,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
     async def rule(request: Request) -> Response:
         data = await body(request)
         vmid, category, mode = data.get("vmid"), data.get("category"), data.get("mode")
-        entry = store.containers().get(vmid) if type(vmid) is int else None
-        if not entry or entry["access"] != "ops" or category not in CATEGORIES or mode not in CATEGORIES[category][1]:
+        if type(vmid) is not int or not isinstance(category, str) or category not in store.rules(vmid) or mode not in CATEGORIES[category][1]:
             return error("invalid", 400)
         if STRICTNESS[mode] < STRICTNESS[store.mode(vmid, category)] and (fail := await confirm(request, data)):
             return fail
@@ -533,7 +596,9 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
 
 
 async def main() -> None:
-    store = Store(STATE / "web.sqlite", (CREDS / "approval_key").read_bytes().strip())
+    guests = pve.Guests((CREDS / "guest_token").read_text(), CONFIG / "pve.pem")
+    store = Store(STATE / "web.sqlite", (CREDS / "approval_key").read_bytes().strip(), guests)
+    await guests.refresh()
     sessions = Sessions((CREDS / "web_password").read_text())
     socket_server = await serve_socket(store)
     server = uvicorn.Server(uvicorn.Config(

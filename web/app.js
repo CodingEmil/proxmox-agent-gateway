@@ -35,6 +35,11 @@ const TEXT = {
     e_allowed: "Von dir erlaubt", e_denied: "Von dir abgelehnt", e_ask: "Freigabe angefragt", e_start: "Gestartet", e_refused: "Verweigert",
     e_plan: "Vorschau", "e_disk-usage": "Speicherplatz angesehen", "e_docker-status": "Docker-Status angesehen", e_check: "Einstellungen geprüft",
     "e_compose-ps": "Docker-App angesehen", "e_compose-logs": "Logs der Docker-App gelesen",
+    "a_guest-power_start": "Starten", "a_guest-power_shutdown": "Herunterfahren", "a_guest-power_reboot": "Neu starten", "a_guest-power_stop": "Sofort ausschalten", "a_guest-resources": "RAM und CPU ändern",
+    n_start: "Schaltet den Container oder die VM ein.", n_stop: "Danach ist alles darin nicht erreichbar, bis er wieder läuft.", n_pull: "Wie Stecker ziehen: Ungespeicherte Daten können verloren gehen.", n_resources: "Der Container übernimmt das sofort.", n_resources_vm: "Die VM übernimmt das meist erst nach einem Neustart.",
+    c_start: "Einschalten", c_stop: "Ausschalten und neu starten", c_resources: "RAM und CPU", d_start: "Den ganzen Container oder die VM", d_stop: "Den ganzen Container oder die VM", d_resources: "Zuteilung in Proxmox ändern",
+    memory: "RAM", cores: "CPU-Kerne", unlimited: "unbegrenzt", afterRestart: "Gilt nach dem nächsten Neustart", others: "Weitere Gäste", power: "Status", on: "Läuft", off: "Aus",
+    onlyOutside: "Nicht verbunden: Die KI kommt nicht hinein. Sie sieht nur Status und Auslastung.", noControl: "Start, Stopp, RAM und CPU sind nicht eingerichtet. Im Gateway-Container:",
   },
   en: {
     title: "Proxmox Gateway", requests: "Requests", containers: "Containers", menu: "Menu", close: "Close", language: "Deutsch", history: "History", logout: "Sign out",
@@ -69,11 +74,19 @@ const TEXT = {
     e_allowed: "Allowed by you", e_denied: "Denied by you", e_ask: "Approval requested", e_start: "Started", e_refused: "Refused",
     e_plan: "Preview", "e_disk-usage": "Looked at disk space", "e_docker-status": "Looked at Docker status", e_check: "Checked settings",
     "e_compose-ps": "Looked at a Docker app", "e_compose-logs": "Read logs of a Docker app",
+    "a_guest-power_start": "Start", "a_guest-power_shutdown": "Shut down", "a_guest-power_reboot": "Restart", "a_guest-power_stop": "Switch off at once", "a_guest-resources": "Change memory and CPU",
+    n_start: "Switches the container or VM on.", n_stop: "Everything in it is unavailable until it runs again.", n_pull: "Like pulling the plug: unsaved data can be lost.", n_resources: "The container takes this at once.", n_resources_vm: "The VM usually takes this after a restart.",
+    c_start: "Switch on", c_stop: "Switch off and restart", c_resources: "Memory and CPU", d_start: "The whole container or VM", d_stop: "The whole container or VM", d_resources: "Change what Proxmox assigns",
+    memory: "Memory", cores: "CPU cores", unlimited: "unlimited", afterRestart: "Applies after the next restart", others: "Other guests", power: "Status", on: "Running", off: "Off",
+    onlyOutside: "Not connected: the AI cannot get in. It only sees status and load.", noControl: "Start, stop, memory and CPU are not set up. In the gateway container:",
   },
 };
 
 // lucide.dev, ISC license
 const ICONS = {
+  power: [["path", {"d": "M12 2v10"}], ["path", {"d": "M18.4 6.6a9 9 0 1 1-12.77.04"}]],
+  gauge: [["path", {"d": "m12 14 4-4"}], ["path", {"d": "M3.34 19a10 10 0 1 1 17.32 0"}]],
+  vm: [["rect", {"width": "20", "height": "14", "x": "2", "y": "3", "rx": "2"}], ["line", {"x1": "8", "x2": "16", "y1": "21", "y2": "21"}], ["line", {"x1": "12", "x2": "12", "y1": "17", "y2": "21"}]],
   inbox: [["polyline", {"points": "22 12 16 12 14 15 10 15 8 12 2 12"}], ["path", {"d": "M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"}]],
   history: [["path", {"d": "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"}], ["path", {"d": "M3 3v5h5"}], ["path", {"d": "M12 7v5l4 2"}]],
   box: [["path", {"d": "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"}], ["path", {"d": "m3.3 7 8.7 5 8.7-5"}], ["path", {"d": "M12 22V12"}]],
@@ -159,8 +172,15 @@ function ask({ title, text, label, danger, password, run }) {
 }
 
 // ---- Words for actions and events ----
-const actionTitle = (a) => t("a_" + (a.verb === "compose" ? "compose_" + a.action : a.verb), a);
-const nameOf = (vmid) => data.containers.find((c) => c.vmid === vmid)?.name || `CT ${vmid}`;
+const actionTitle = (a) => t("a_" + (["compose", "guest-power"].includes(a.verb) ? `${a.verb}_${a.action}` : a.verb), a);
+const guestOf = (vmid) => data.containers.find((c) => c.vmid === vmid) || data.guests.find((g) => g.vmid === vmid);
+const kindOf = (vmid) => (guestOf(vmid)?.type === "qemu" ? "VM" : "CT") + ` ${vmid}`;
+const nameOf = (vmid) => guestOf(vmid)?.name || kindOf(vmid);
+/** "in immich" for something inside the guest, only the name for the guest as a whole. */
+const place = (verb, vmid) => (verb.startsWith("guest-") ? nameOf(vmid) : t("inContainer", { name: nameOf(vmid) }));
+const amount = (key, v) => (v === null || v === undefined ? t("unlimited") : key === "memory" ? `${(v / 1024).toLocaleString(lang, { maximumFractionDigits: 2 })} GB` : String(v));
+/** Old and new values of a resource change, as rows of a list. */
+const changes = (r) => ["memory", "cores"].filter((k) => k in r.action).map((k) => [t(k), `${amount(k, r.context.before?.[k])} → ${amount(k, r.action[k])}`]);
 const time = (ts) => h("time", { datetime: new Date(ts * 1000).toISOString() }, new Date(ts * 1000).toLocaleTimeString(lang, { timeStyle: "short" }));
 function dayOf(ts) {
   const day = new Date(ts * 1000).toDateString();
@@ -182,7 +202,7 @@ function fold(key, label, text) {
 const empty = (name, title, text) => h("div", { class: "group empty" }, icon(name), h("h2", {}, title), text && h("p", {}, text));
 
 // ---- Requests ----
-const KIND_ICON = { root: "terminal", app: "app", system: "system", restart: "restart" };
+const KIND_ICON = { root: "terminal", app: "app", system: "system", restart: "restart", start: "power", stop: "power", resources: "gauge" };
 function decide(r, decision, password) {
   return api("/api/requests/" + r.id, { decision, ...(password === undefined ? {} : { password }) });
 }
@@ -196,10 +216,11 @@ function approval(r, here) {
   const root = r.category === "root";
   return h("article", { class: "approval" + (root ? " root" : ""), "aria-labelledby": "r" + r.id },
     h("header", {}, icon(KIND_ICON[r.category]),
-      h("div", {}, h("h2", { id: "r" + r.id }, actionTitle(r.action)), !here && h("p", { class: "muted" }, t("inContainer", { name: nameOf(r.vmid) }))), time(r.created)),
+      h("div", {}, h("h2", { id: "r" + r.id }, actionTitle(r.action)), !here && h("p", { class: "muted" }, place(r.action.verb, r.vmid))), time(r.created)),
     root && h("pre", { tabindex: "0", "aria-label": t("exact") }, r.action.command),
     r.reason && h("div", { class: "reason" }, h("p", { class: "muted small" }, t("reason")), h("p", {}, r.reason)),
-    root ? h("p", { class: "risk" }, icon("alert"), h("span", {}, t("n_root"))) : h("p", { class: "muted" }, t("n_" + r.category)),
+    r.category === "resources" && h("dl", { class: "values" }, changes(r).map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
+    root || r.action.action === "stop" ? h("p", { class: "risk" }, icon("alert"), h("span", {}, t(root ? "n_root" : "n_pull"))) : h("p", { class: "muted" }, t("n_" + r.category + (r.category === "resources" && r.context.type === "qemu" ? "_vm" : ""))),
     unlocking === r.id
       ? passwordForm({ label: t("allow"), kind: "primary", password: true, cancel: () => { unlocking = ""; render(true); }, run: async (pw) => { await decide(r, "allow", pw); unlocking = ""; await refresh(true); } })
       : h("div", { class: "actions" },
@@ -216,10 +237,10 @@ const STATES = { done: ["good", "check"], failed: ["bad", "x"], denied: ["", "x"
 function requestEntry(r, here) {
   const [kind, symbol] = STATES[r.state], res = r.result || {};
   const changed = Object.entries(res.changed || {}).map(([k, [a, b]]) => `${k} ${a || "?"} → ${b}`).join(", ");
-  const out = [res.reason, res.error, res.stdout, res.stderr].filter((x) => typeof x === "string" && x.trim()).join("\n");
-  const below = [changed && h("p", {}, changed), r.auto && h("p", {}, t("auto")), r.action.command && fold(r.id + "c", t("cmd"), r.action.command), out && fold(r.id + "o", t("output"), out)].filter(Boolean);
+  const out = [res.reason, res.error, res.exit_code ? res.task : "", res.stdout, res.stderr].filter((x) => typeof x === "string" && x.trim()).join("\n");
+  const below = [changed && h("p", {}, changed), r.category === "resources" && h("p", {}, changes(r).map((x) => x.join(": ")).join(", ")), res.after_restart && h("p", {}, t("afterRestart")), r.auto && h("p", {}, t("auto")), r.action.command && fold(r.id + "c", t("cmd"), r.action.command), out && fold(r.id + "o", t("output"), out)].filter(Boolean);
   return h("li", { class: "entry" }, time(r.finished || r.created),
-    h("div", { class: "what" }, actionTitle(r.action), !here && [" ", h("span", { class: "where" }, t("inContainer", { name: nameOf(r.vmid) }))]),
+    h("div", { class: "what" }, actionTitle(r.action), !here && [" ", h("span", { class: "where" }, place(r.action.verb, r.vmid))]),
     h("span", { class: "state " + kind }, icon(symbol), t("st_" + r.state)), below.length > 0 && h("div", { class: "below" }, below));
 }
 function requestsPage() {
@@ -253,25 +274,31 @@ function containerPage(c) {
   const waiting = data.pending.filter((r) => r.vmid === c.vmid);
   const mine = [...data.running, ...data.recent].filter((r) => r.vmid === c.vmid).slice(0, 8);
   const folders = (list) => h("ul", { class: "group paths" }, list.map((p) => h("li", {}, icon("lock"), p)));
-  return [heading(c.name || `CT ${c.vmid}`, `CT ${c.vmid}`),
+  const connected = "access" in c;
+  const setup = !data.guest_control && h("p", { class: "muted small" }, t("noControl"), " ", h("code", {}, "pve-mcp guest-control"));
+  const power = c.status && [h("dt", {}, t("power")), h("dd", {}, c.status === "running" ? t("on") : t("off"))];
+  return [heading(nameOf(c.vmid), kindOf(c.vmid)),
     waiting.length > 0 && h("div", { class: "section" }, waiting.map((r) => approval(r, true))),
-    section(t("rules"), c.access === "ops" ? h("div", { class: "group" }, Object.keys(data.choices).map((cat) => rule(c, cat))) : h("p", { class: "group row" }, t("readOnly"))),
-    section(t("access"), h("dl", { class: "group facts" },
+    section(t("rules"), connected && c.access !== "ops" && h("p", { class: "group row" }, t("readOnly")),
+      Object.keys(c.rules).length > 0 && h("div", { class: "group" }, Object.keys(c.rules).map((cat) => rule(c, cat))), setup),
+    !connected && section(t("access"), h("dl", { class: "group facts" }, power, h("dt", {}, t("own")), h("dd", {}, t("onlyOutside")))),
+    connected && section(t("access"), h("dl", { class: "group facts" }, power,
       h("dt", {}, t("own")), h("dd", {}, c.shell ? t("shell") : t("noShell")),
       h("dt", {}, t("logs")), h("dd", {}, c.logs ? t("logsYes") : t("logsNo")),
       c.compose.length > 0 && [h("dt", {}, t("composeApps")), h("dd", {}, c.compose.join(", "))],
       c.open.length > 0 && [h("dt", {}, t("open")), h("dd", {}, c.open.map((p) => h("div", {}, h("code", {}, p))))],
       h("dt", {}, t("change")), h("dd", {}, t("changeHow"), " ", h("code", {}, `pve-mcp add ${c.vmid}`)))),
-    section(t("locked"), c.protect.length ? folders(c.protect) : h("p", { class: "muted" }, t("nothingLocked"))),
+    connected && section(t("locked"), c.protect.length ? folders(c.protect) : h("p", { class: "muted" }, t("nothingLocked"))),
     mine.length > 0 && section(t("recent"), h("ul", { class: "group" }, mine.map((r) => requestEntry(r, true))))];
 }
 
 // ---- History ----
 function eventTitle(e) {
   const v = e.verb, d = e.detail;
+  if (v.startsWith("guest-") && d.action) return actionTitle(d.action);
   if (["allowed", "denied"].includes(v)) return `${t("e_" + v)}: ${actionTitle(d.action || {})}`;
   if (v === "rule") return `${t("c_" + d.category)}: ${t("m_" + d.mode)}`;
-  const plain = (x) => { const [verb, action] = x.startsWith("compose-") ? ["compose", x.slice(8)] : [x]; return TEXT[lang]["e_" + x] || (TEXT[lang]["a_" + verb + (action ? "_" + action : "")] ? actionTitle({ verb, action, ...d }).replace(/: $/, "") : x); };
+  const plain = (x) => { const [verb, action] = x.startsWith("compose-") ? ["compose", x.slice(8)] : x.startsWith("guest-") && x !== "guest-resources" ? ["guest-power", x.slice(6)] : [x]; return TEXT[lang]["e_" + x] || (TEXT[lang]["a_" + verb + (action ? "_" + action : "")] ? actionTitle({ verb, action, ...d }).replace(/: $/, "") : x); };
   if (v.startsWith("denied:")) return `${t("e_refused")}: ${plain(v.slice(7))}`;
   if (v.startsWith("ask:")) return `${t("e_ask")}: ${plain(v.slice(4))}`;
   if (v.startsWith("plan-")) return `${t("e_plan")}: ${plain(v.slice(5))}`;
@@ -280,7 +307,7 @@ function eventTitle(e) {
 }
 function eventEntry(e) {
   return h("li", { class: "entry" }, time(e.ts),
-    h("div", { class: "what" }, eventTitle(e), e.vmid && [" ", h("span", { class: "where" }, t("inContainer", { name: nameOf(e.vmid) }))]),
+    h("div", { class: "what" }, eventTitle(e), e.vmid && [" ", h("span", { class: "where" }, place((e.detail.action?.verb || e.verb).replace("ask:", "").replace("denied:", ""), e.vmid))]),
     !e.ok && h("span", { class: "state bad" }, icon("x"), t("st_failed")),
     e.detail.cmd_preview && h("div", { class: "below" }, h("code", {}, e.detail.cmd_preview)));
 }
@@ -289,20 +316,21 @@ const historyPage = () => [heading(t("history"), t("historyLead")), data.events.
 // ---- Shell ----
 function route() {
   const [, page, id] = location.hash.split("/");
-  const c = page === "ct" && data.containers.find((x) => String(x.vmid) === id);
-  return c ? { key: "ct" + c.vmid, title: c.name || `CT ${c.vmid}`, page: () => containerPage(c) }
+  const c = page === "ct" && [...data.containers, ...data.guests].find((x) => String(x.vmid) === id);
+  return c ? { key: "ct" + c.vmid, title: nameOf(c.vmid), page: () => containerPage(c) }
     : page === "history" ? { key: "history", title: t("history"), page: historyPage } : { key: "requests", title: t("requests"), page: requestsPage };
 }
 const count = (n) => n > 0 && h("span", { class: "count" }, String(n));
 function sidebar(current) {
   const link = (key, href, symbol, label, extra) => h("a", { class: "nav-row", href, "aria-current": current === key ? "page" : null, "data-key": "nav" + key }, icon(symbol), h("span", {}, label), extra);
   const waiting = (vmid) => data.pending.filter((r) => r.vmid === vmid).length;
+  const guest = (c) => link("ct" + c.vmid, `#/ct/${c.vmid}`, c.type === "qemu" ? "vm" : "box", nameOf(c.vmid), count(waiting(c.vmid)) || h("span", { class: "number" }, String(c.vmid)));
   return h("aside", { class: "sidebar" },
     h("div", { class: "brand" }, h("img", { src: "/icon.svg", alt: "", width: "20", height: "20" }), t("title")),
     h("nav", { "aria-label": t("menu") }, link("requests", "#/requests", "inbox", t("requests"), count(data.pending.length)), link("history", "#/history", "history", t("history")),
       h("h2", {}, t("containers")),
-      data.containers.length ? data.containers.map((c) => link("ct" + c.vmid, `#/ct/${c.vmid}`, "box", c.name || `CT ${c.vmid}`, count(waiting(c.vmid)) || h("span", { class: "number" }, String(c.vmid))))
-        : h("p", { class: "row muted small" }, t("noContainersText"))),
+      data.containers.length ? data.containers.map(guest) : h("p", { class: "row muted small" }, t("noContainersText")),
+      data.guests.length > 0 && [h("h2", {}, t("others")), data.guests.map(guest)]),
     h("footer", {},
       !data.frozen && h("button", { type: "button", class: "nav-row stop", onclick: () => ask({ title: t("stopTitle"), text: t("stopText"), label: t("stopDo"), danger: true, run: () => api("/api/freeze", { on: true }) }) }, icon("stop"), h("span", {}, t("stop"))),
       h("button", { type: "button", class: "nav-row", lang: lang === "de" ? "en" : "de", onclick: switchLanguage }, icon("globe"), h("span", {}, t("language"))),

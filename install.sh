@@ -10,8 +10,10 @@ export LC_ALL=C.UTF-8
 
 TARBALL=https://github.com/CodingEmil/proxmox-agent-gateway/archive/refs/heads/master.tar.gz
 FILES=(server.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer
-  web.py web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 proxmox-mcp-web.service)
+  web.py guests.py web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 proxmox-mcp-web.service)
 API_USER=ai-agent@pve
+CONTROL_USER=ai-control@pve
+CONTROL_ROLE=AIGuestControl
 PORT=8443
 OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 IPV4="$OCTET(\.$OCTET){3}"
@@ -84,7 +86,7 @@ python3 -m venv /opt/proxmox-mcp
 /opt/proxmox-mcp/bin/pip install -q "mcp>=1,<2" uvicorn
 cd /root/proxmox-mcp-src
 install -d -m 0755 /opt/proxmox-mcp/web
-install -m 0644 server.py web.py /opt/proxmox-mcp/
+install -m 0644 server.py web.py guests.py /opt/proxmox-mcp/
 install -m 0644 web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 /opt/proxmox-mcp/web/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
@@ -175,11 +177,27 @@ link_all() {
   [[ -z "$bad" ]] || msg_warn "Nicht verbunden:$bad. Später erneut versuchen: pct exec $CTID -- pve-mcp add"
 }
 
+# guest_control: token that can only start, stop and resize guests. Only the website of the gateway can read it.
+# Called in a condition, where set -e is off, so every step checks itself.
+guest_control() {
+  local secret
+  pveum role add "$CONTROL_ROLE" --privs "VM.Audit VM.PowerMgmt VM.Config.Memory VM.Config.CPU" >/dev/null 2>&1 \
+    || pveum role modify "$CONTROL_ROLE" --privs "VM.Audit VM.PowerMgmt VM.Config.Memory VM.Config.CPU" || return 1
+  pveum user add "$CONTROL_USER" --comment "Website des MCP-Gateways" >/dev/null 2>&1 || true   # may exist already
+  pveum user token remove "$CONTROL_USER" "gw$CTID" >/dev/null 2>&1 || true
+  secret="$(pveum user token add "$CONTROL_USER" "gw$CTID" --privsep 1 --output-format json)" || return 1
+  secret="$(grep -oE '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' <<<"$secret")" || return 1
+  pveum acl modify /vms --users "$CONTROL_USER" --tokens "$CONTROL_USER!gw$CTID" --roles "$CONTROL_ROLE" || return 1
+  put 077 /etc/proxmox-mcp/guest_token <<<"$CONTROL_USER!gw$CTID=$secret" || return 1
+  msg_ok "Start, Stopp, RAM und CPU eingerichtet"
+}
+
 CTID="" TOKEN="" CREATED=0 DONE=0
 cleanup() {
   drop_key
   [[ "$DONE" -eq 0 ]] || return 0
   [[ -z "$TOKEN" ]] || pveum user token remove "$API_USER" "$TOKEN" >/dev/null 2>&1 || true
+  [[ -z "$TOKEN" ]] || pveum user token remove "$CONTROL_USER" "$TOKEN" >/dev/null 2>&1 || true
   [[ "$CREATED" -eq 1 ]] || return 0
   if yes "Den unfertigen Container $CTID wieder löschen?"; then
     pct stop "$CTID" >/dev/null 2>&1 || true
@@ -296,6 +314,8 @@ MCP_ALLOWED_CLIENTS=$clients
 MCP_WEB_PORT=8444
 MCP_WEB_CLIENTS=lan
 EOF
+  printf '\n   Soll die KI anfragen dürfen, Container und VMs zu starten, zu stoppen und RAM oder CPU zu ändern?\n   Du bestätigst jede Aktion auf der Website. Der Schlüssel dafür darf nur das und liegt nicht bei der KI.\n'
+  if yes "Einrichten?"; then guest_control || msg_warn "Nicht eingerichtet. Später im Gateway: pve-mcp guest-control"; fi
   web="$(ct pve-mcp web-password </dev/null)" || die "Die Website konnte nicht eingerichtet werden: $web"
   run "Dienst starten" ct systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
   DONE=1

@@ -123,6 +123,9 @@ pre { margin: 0; padding: .625rem .75rem; border-radius: var(--radius-control); 
 .approval .reason { overflow-wrap: anywhere; }
 .approval .risk { display: flex; gap: .5rem; padding: .5rem .75rem; border-radius: var(--radius-control); background: var(--warning-surface); font-size: var(--text-sm); }
 .approval .risk svg { color: var(--warning); margin-top: .125rem; }
+.values { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .25rem 1.5rem; padding: .625rem .75rem; border-radius: var(--radius-control); background: var(--code); font-variant-numeric: tabular-nums; }
+.values dt { color: var(--muted); }
+.values dd { font-weight: 500; }
 .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; }
 .approval form { display: grid; gap: .5rem; border-top: 1px solid var(--border); padding-top: .75rem; }
 

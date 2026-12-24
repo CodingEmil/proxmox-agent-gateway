@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Website and approvals end to end: the real web.py over HTTPS, the real server.py tools and the real signature check
-of ct-ops-broker. Only SSH into a container and the Proxmox API are replaced.
+of ct-ops-broker. Only SSH into a container is replaced, and Proxmox by a small HTTPS server with the same paths.
 
     pip install 'mcp>=1,<2' uvicorn && python3 tests/web_test.py
     python3 tests/web_test.py --serve    # keep the website running with example data, password: test-password
 """
 import http.client
+import http.server
 import importlib.machinery
 import importlib.util
 import json
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -43,6 +45,9 @@ def free_port() -> int:
 
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT))
+import guests  # noqa: E402  (needs the path above)
+
 cli, broker = load("pve_mcp", ROOT / "pve-mcp"), load("broker", ROOT / "ct-ops-broker")
 PORT = free_port()
 subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-noenc", "-days", "2",
@@ -59,7 +64,66 @@ CONTAINERS = {
     "121": {"name": "nas-tools", "host": "198.51.100.21", "access": "ops", "shell": False, "compose": {"app": "/opt/app"}},
 }
 (CONFIG / "targets.json").write_text(json.dumps({"containers": CONTAINERS}))
-ENV = {**os.environ, "PVE_AGENT_CONFIG_DIR": str(CONFIG), "CREDENTIALS_DIRECTORY": str(CREDS), "STATE_DIRECTORY": str(STATE),
+
+
+class FakeProxmox(http.server.BaseHTTPRequestHandler):
+    """Containers and VMs with a state that the website can change."""
+    token = "ai-control@pve!gw=" + "0" * 8 + "-0000-0000-0000-" + "0" * 12
+    guests = {105: {"type": "lxc", "name": "immich", "status": "running", "config": {"memory": 4096, "cores": 2, "digest": "d1"}},
+              110: {"type": "lxc", "name": "web", "status": "running", "config": {"memory": 512, "digest": "d1"}},
+              199: {"type": "lxc", "name": "proxmox-mcp", "status": "running", "config": {}},
+              300: {"type": "qemu", "name": "homeassistant", "status": "stopped", "config": {"memory": "2048", "cores": 1, "digest": "d1"}},
+              900: {"type": "qemu", "name": "template", "status": "stopped", "template": 1, "config": {}}}
+    writes: list[tuple] = []
+    fail_task = ""
+
+    def answer(self, data, status: int = 200, reason: str = "") -> None:
+        raw = json.dumps(data).encode()
+        self.send_response(status, reason or None)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def handle_request(self) -> None:
+        body = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())
+        params, path = {k: v[0] for k, v in body.items()}, urllib.parse.unquote(self.path.removeprefix("/api2/json/"))
+        if self.headers["Authorization"] != f"PVEAPIToken={self.token}":
+            return self.answer({"data": None}, 401)
+        if path == "cluster/resources?type=vm":
+            return self.answer({"data": [{"vmid": v, "node": "pve", **{k: x for k, x in g.items() if k != "config"}} for v, g in self.guests.items()]})
+        parts = path.split("/")
+        if parts[2] == "tasks":
+            return self.answer({"data": {"status": "stopped", "exitstatus": self.fail_task or "OK"}})
+        guest = self.guests[int(parts[3])]
+        assert parts[2] == guest["type"], path
+        if self.command == "GET":
+            return self.answer({"data": guest["config"] if parts[4] == "config" else [{"key": "memory", "value": 2048, "pending": 4096}]})
+        FakeProxmox.writes.append((self.command, path, params))
+        if parts[4] == "config":
+            if params.pop("digest") != guest["config"]["digest"]:
+                return self.answer({"data": None}, 500, "detected modified configuration - file changed by other user? Try again.")
+            guest["config"].update(params)
+            return self.answer({"data": None})
+        if not self.fail_task:
+            guest["status"] = "running" if parts[5] in ("start", "reboot") else "stopped"
+        self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
+
+    do_GET = do_POST = do_PUT = handle_request
+
+    def log_message(self, *_args) -> None:
+        pass
+
+
+(CREDS / "guest_token").write_text(FakeProxmox.token + "\n")
+MACS = sorted(guests.own_macs())
+if MACS:
+    FakeProxmox.guests[199]["config"]["net0"] = f"name=eth0,hwaddr={MACS[0].upper()},bridge=vmbr0"
+proxmox = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeProxmox)
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain(CONFIG / "server.crt", CREDS / "key")
+proxmox.socket = tls.wrap_socket(proxmox.socket, server_side=True)
+threading.Thread(target=proxmox.serve_forever, daemon=True).start()
+ENV = {**os.environ, "PVE_HOST": "127.0.0.1", "PVE_PORT": str(proxmox.server_port), "PVE_SERVER_HOSTNAME": "127.0.0.1", "PVE_AGENT_CONFIG_DIR": str(CONFIG), "CREDENTIALS_DIRECTORY": str(CREDS), "STATE_DIRECTORY": str(STATE),
        "MCP_WEB_SOCKET": str(TMP / "sock"), "MCP_WEB_PORT": str(PORT), "MCP_HOST_IP": "127.0.0.1", "MCP_BIND_HOST": "127.0.0.1",
        "PYTHONDONTWRITEBYTECODE": "1"}
 web = subprocess.Popen([sys.executable, str(ROOT / "web.py")], env=ENV)
@@ -244,6 +308,60 @@ def test_rules(b: Browser) -> None:
     assert b.post("/api/rule", vmid=110, category="app", mode="auto", password=PASSWORD) == (400, "invalid")
 
 
+def test_guests(b: Browser) -> None:
+    writes = FakeProxmox.writes
+    state = b.call("/api/state")[1]
+    assert state["guest_control"] and {g["vmid"] for g in state["guests"]} >= {300} and 900 not in {g["vmid"] for g in state["guests"]}, state["guests"]
+    if MACS:
+        assert 199 not in {g["vmid"] for g in state["guests"]}, "the gateway must not switch itself off"
+        assert "gateway itself" in denied(server.guest_power, 199, "stop", "x")
+    assert {g["vmid"]: g["rules"] for g in state["guests"]}[300] == {"start": "ask", "stop": "ask", "resources": "ask"}
+    # Start a VM that is not connected
+    res = server.guest_power(300, "start", "Wird gebraucht")
+    row = b.call("/api/state")[1]["pending"][0]
+    assert res["state"] == "waiting_for_approval" and row["context"]["name"] == "homeassistant" and not writes, (res, row)
+    assert b.post(f"/api/requests/{res['job_id']}", decision="allow") == (200, None)
+    done = wait_for(lambda: (r := server.job_status(300, res["job_id"]))["state"] == "finished" and r, "start")
+    assert done["status"] == "running" and writes == [("POST", "nodes/pve/qemu/300/status/start", {})], (done, writes)
+    assert "already running" in denied(server.guest_power, 300, "start", "x")
+    # Resources: the admin sees both values, a VM reports the pending restart
+    res = server.set_guest_resources(300, "Mehr Platz", memory_mib=4096)
+    row = b.call("/api/state")[1]["pending"][0]
+    assert row["context"]["before"] == {"memory": 2048, "cores": 1} and row["action"] == {"verb": "guest-resources", "memory": 4096}, row
+    b.post(f"/api/requests/{res['job_id']}", decision="allow")
+    done = wait_for(lambda: (r := server.job_status(300, res["job_id"]))["state"] == "finished" and r, "resources")
+    assert done["after_restart"] is True and writes[-1][2] == {"memory": "4096"}, (done, writes[-1])
+    # Somebody else changes the guest while the question is open
+    res = server.set_guest_resources(105, "Mehr Kerne", cores=4)
+    FakeProxmox.guests[105]["config"]["digest"] = "d2"
+    b.post(f"/api/requests/{res['job_id']}", decision="allow")
+    wait_for(lambda: b.call("/api/state")[1]["recent"][0]["state"] == "failed", "changed configuration")
+    assert "modified configuration" in denied(server.job_status, 105, res["job_id"]) and FakeProxmox.guests[105]["config"]["cores"] == 2
+    # A failed task is a failure
+    FakeProxmox.fail_task = "got timeout"
+    res = server.guest_power(110, "shutdown", "x")
+    b.post(f"/api/requests/{res['job_id']}", decision="allow")
+    done = wait_for(lambda: (r := server.job_status(110, res["job_id"]))["state"] == "finished" and r, "failed shutdown")
+    assert done["exit_code"] == 1 and done["task"] == "got timeout", done
+    FakeProxmox.fail_task = ""
+    before = len(writes)
+    for args in ((300, "destroy", "x"), (300, "../config", "x"), (300, "stop", ""), (999, "start", "x"), (900, "start", "x")):
+        denied(server.guest_power, *args)
+    for kw in ({}, {"memory_mib": 64}, {"cores": -1}, {"memory_mib": "4096"}, {"cores": True}, {"cores": 1}):
+        denied(server.set_guest_resources, 300, "x", **kw)
+    denied(server.ask_website, "request", id="2" * 16, vmid=300, action={"verb": "guest-resources", "memory": 4096, "delete": "net0"})
+    # Only switching on can be automatic
+    for category in ("stop", "resources"):
+        assert b.post("/api/rule", vmid=300, category=category, mode="auto", password=PASSWORD) == (400, "invalid")
+    assert b.post("/api/rule", vmid=300, category="root", mode="ask", password=PASSWORD) == (400, "invalid"), "not connected"
+    FakeProxmox.guests[300]["status"] = "stopped"
+    assert b.post("/api/rule", vmid=300, category="start", mode="auto", password=PASSWORD) == (200, None)
+    res = server.guest_power(300, "start", "x")
+    wait_for(lambda: FakeProxmox.guests[300]["status"] == "running", "automatic start")
+    assert b.post("/api/rule", vmid=300, category="stop", mode="never") == (200, None)
+    assert "does not allow" in denied(server.guest_power, 300, "stop", "x") and len(writes) == before + 1, writes[before:]
+
+
 def test_freeze(b: Browser) -> None:
     res = server.update_app(105)
     assert b.post("/api/freeze", on=True) == (200, None)
@@ -279,6 +397,7 @@ def example_data() -> None:
     server.restart_service(105, "immich-web")
     server.audit("exec", 110, True, {"cmd_preview": "df -h /", "rc": 0})
     server.update_app(105)
+    server.set_guest_resources(300, os.environ.get("REASON2", "Home Assistant nutzt seit Tagen fast den ganzen Speicher."), memory_mib=4096)
     server.run_as_root(105, "cp /opt/app/config.yml /opt/app/config.yml.bak\nsed -i 's/^workers: .*/workers: 2/' /opt/app/config.yml\nsystemctl restart app",
                        os.environ.get("REASON", "Die App braucht zu viel Speicher. Ich möchte die Zahl der gleichzeitigen Prozesse von 8 auf 2 senken."))
 

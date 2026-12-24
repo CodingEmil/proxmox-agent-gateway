@@ -371,8 +371,9 @@ def last_audit_by_vmid(max_bytes: int = 2_000_000) -> dict[str, dict]:
 
 # ==================== Proxmox API (read-only token) ====================
 
-def pve_get(path: str):
-    token = (CONFIG_DIR / "token").read_text().strip()
+def pve_get(path: str, full_token: str = ""):
+    """full_token: user@realm!name=secret instead of the read-only token."""
+    token = full_token or f"{PVE_TOKEN_ID}={(CONFIG_DIR / 'token').read_text().strip()}"
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.load_verify_locations(cafile=str(CONFIG_DIR / "pve.pem"))
     tls.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
@@ -380,7 +381,7 @@ def pve_get(path: str):
     conn.connect()
     conn.sock = tls.wrap_socket(conn.sock, server_hostname=PVE_SERVER_HOSTNAME)
     try:
-        conn.request("GET", "/api2/json/" + path, headers={"Authorization": f"PVEAPIToken={PVE_TOKEN_ID}={token}"})
+        conn.request("GET", "/api2/json/" + path, headers={"Authorization": f"PVEAPIToken={token}"})
         resp = conn.getresponse()
         raw = resp.read(4_000_000)
         if resp.status != 200:
@@ -1724,6 +1725,63 @@ def new_password() -> str:
     return "-".join("".join(secrets.choice("abcdefghijkmnpqrstuvwxyz23456789") for _ in range(4)) for _ in range(4))
 
 
+GUEST_USER = "ai-control@pve"
+GUEST_ROLE = "AIGuestControl"
+GUEST_PRIVS = ("VM.Audit", "VM.PowerMgmt", "VM.Config.Memory", "VM.Config.CPU")
+
+
+def guest_token_problem(full_token: str) -> str | None:
+    """None if the token can do exactly what the website needs and nothing else."""
+    try:
+        perms = pve_get("access/permissions", full_token)
+    except (CliError, OSError) as exc:
+        return f"Der Token funktioniert nicht: {exc}"
+    have = {p for privs in perms.values() if isinstance(privs, dict) for p in privs} if isinstance(perms, dict) else set()
+    if extra := sorted(have - set(GUEST_PRIVS)):
+        return "Der Token darf zu viel: " + ", ".join(extra[:8])
+    if missing := sorted(set(GUEST_PRIVS) - have):
+        return "Dem Token fehlen Rechte: " + ", ".join(missing)
+    return None
+
+
+def ensure_guest_token_file() -> None:
+    """The website service needs the file, empty means not set up."""
+    if not (CONFIG_DIR / "guest_token").exists():
+        atomic_write(CONFIG_DIR / "guest_token", "", 0o600)
+
+
+def cmd_guest_control(a) -> int:
+    path = CONFIG_DIR / "guest_token"
+    ensure_guest_token_file()
+    if a.remove:
+        atomic_write(path, "", 0o600)
+        run_quiet("systemctl", "restart", "proxmox-mcp-web.service")
+        ok("Das Gateway kann Container und VMs nicht mehr starten, stoppen oder ändern")
+        info(f"Auf dem Proxmox-Host aufräumen: pveum user delete {GUEST_USER} && pveum role delete {GUEST_ROLE}")
+        return 0
+    name = "gateway"
+    print("Damit kann die KI anfragen, Container und VMs zu starten, herunterzufahren und ihnen mehr RAM oder CPU zu geben.\n"
+          "Du bestätigst das auf der Website. Der Schlüssel dafür darf nur das und liegt nur bei der Website, nicht bei der KI.\n")
+    print(paint("1. Füge das in die Shell des Proxmox-Hosts ein. Es legt nur Benutzer und Rechte an, installiert wird nichts:", "bold") + "\n")
+    print("\n".join([
+        f'pveum role add {GUEST_ROLE} --privs "{" ".join(GUEST_PRIVS)}"',
+        f'pveum user add {GUEST_USER} --comment "Website des MCP-Gateways"',
+        f"pveum acl modify /vms --users {GUEST_USER} --roles {GUEST_ROLE}",
+        f"pveum user token add {GUEST_USER} {name} --privsep 1",
+        f"pveum acl modify /vms --tokens '{GUEST_USER}!{name}' --roles {GUEST_ROLE}"]) + "\n")
+    print(paint("  Nur für einzelne Gäste? Dann /vms überall durch /vms/<Nummer> ersetzen.", "dim") + "\n")
+    secret = getpass.getpass(paint("2. Kopiere den Wert neben \"value\" hierher (bleibt unsichtbar): ", "bold")).strip()
+    if not re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", secret):
+        raise CliError("Das ist kein Token-Wert. Er sieht so aus: 12345678-1234-1234-1234-123456789abc")
+    full = f"{GUEST_USER}!{name}={secret}"
+    if problem := guest_token_problem(full):
+        raise CliError(problem)
+    atomic_write(path, full + "\n", 0o600)
+    run_quiet("systemctl", "restart", "proxmox-mcp-web.service")
+    ok(f"Eingerichtet. Regeln für jeden Container und jede VM: {web_url()}")
+    return 0
+
+
 def cmd_web_password(a) -> int:
     """Also sets up the website on a gateway that was installed before it existed."""
     password = new_password()
@@ -1738,6 +1796,7 @@ def cmd_web_password(a) -> int:
                        check=True, capture_output=True)
     if not (CONFIG_DIR / "approval_key").is_file():
         atomic_write(CONFIG_DIR / "approval_key", secrets.token_hex(32) + "\n", 0o600)
+    ensure_guest_token_file()
     (CONFIG_DIR / "web_password").unlink(missing_ok=True)  # atomic_write keeps the mode of an existing file
     atomic_write(CONFIG_DIR / "web_password", hash_password(password), 0o600)
     subprocess.run(["systemctl", "enable", "--quiet", "proxmox-mcp-web.service"], check=True, capture_output=True)
@@ -1758,7 +1817,7 @@ REPO = "CodingEmil/proxmox-agent-gateway"
 AGENT_FILES = ("enroll-ct.sh", "ct-ops-broker")
 UNITS = ("proxmox-mcp-web.service", "proxmox-mcp.service", "proxmox-mcp-check.timer")
 INSTALL = {  # file in the repository -> (folder on the gateway, mode). install.sh does the same for a new gateway.
-    **{f: ("/opt/proxmox-mcp", 0o644) for f in ("server.py", "web.py")},
+    **{f: ("/opt/proxmox-mcp", 0o644) for f in ("server.py", "web.py", "guests.py")},
     **{f: ("/opt/proxmox-mcp/web", 0o644) for f in ("web/index.html", "web/app.js", "web/style.css", "web/icon.svg", "web/inter.woff2")},
     **{f: ("/opt/proxmox-mcp", 0o755) for f in AGENT_FILES},
     **{f: ("/usr/local/sbin", 0o755) for f in ("pve-mcp", "proxmox-mcp-filter")},
@@ -1881,6 +1940,7 @@ def upgrade_gateway(src: Path) -> None:
     try:
         run_quiet(pip, "install", "-q", "--upgrade", "mcp>=1,<2", "uvicorn", timeout=900)
         run_quiet("systemctl", "daemon-reload")
+        ensure_guest_token_file()
         if new_website:
             cmd_web_password(argparse.Namespace(ask=False))
         run_quiet("systemctl", "enable", "--quiet", *UNITS)
@@ -2036,7 +2096,7 @@ def cmd_doctor(a) -> int:
         checks.append({"check": name, "status": status, "detail": detail})
 
     # 1. Secret files (root-owned, not group/world readable)
-    secret_files = ("token", "bearer", "server.key", "ai_ops_key", "broker_key", "approval_key", "web_password")
+    secret_files = ("token", "bearer", "server.key", "ai_ops_key", "broker_key", "approval_key", "web_password", "guest_token")
     bad_secrets = []
     for fname in secret_files:
         p = CONFIG_DIR / fname
@@ -2188,6 +2248,13 @@ def cmd_doctor(a) -> int:
         add_check("snap_token", "FAIL", "snapshot_before_change=true aktiv, aber /etc/proxmox-mcp/snap_token fehlt (plus LoadCredential Drop-in)")
     elif need_snap_token:
         add_check("snap_token", "OK", "snap_token vorhanden")
+
+    guest_file = CONFIG_DIR / "guest_token"
+    if guest_file.is_file() and (guest_token := guest_file.read_text().strip()):
+        problem = guest_token_problem(guest_token)
+        add_check("guest_control", "FAIL" if problem else "OK", problem or "Token darf nur Start, Stopp, RAM und CPU")
+    else:
+        add_check("guest_control", "OK", "nicht eingerichtet (optional: pve-mcp guest-control)")
 
     # 5. systemd service
     for check, unit in (("systemd_service", "proxmox-mcp.service"), ("website", "proxmox-mcp-web.service")):
@@ -2975,7 +3042,7 @@ def selftest() -> int:
         # Overview: aligned, plain without color, every command has working --help
         ov = overview(False)
         rows = [l for l in ov.splitlines() if any(l.startswith(f"  {n} ") for g in COMMANDS.values() for n in g)]
-        assert len(rows) == 12 and all(l[20] == " " and l[21] != " " for l in rows), ov
+        assert len(rows) == 13 and all(l[20] == " " and l[21] != " " for l in rows), ov
         assert max(map(len, ov.splitlines())) <= 100 and ANSI_RE.sub("", overview(True)) == ov
         for name in (n for g in COMMANDS.values() for n in g):
             try:
@@ -3008,6 +3075,7 @@ COMMANDS = {
         "doctor": ("", "Das ganze Gateway prüfen: Schlüssel, Zertifikate, Dienst, Rechte"),
         "client-config": ("", "KI-Client verbinden: Anleitung oder fertiger Prompt für den Agenten"),
         "web-password": ("", "Website zum Freigeben einrichten oder ihr ein neues Passwort geben"),
+        "guest-control": ("", "Start, Stopp, RAM und CPU von Containern und VMs über die Website erlauben"),
         "token-help": ("", "Befehle für einen Proxmox-API-Token mit minimalen Rechten anzeigen"),
         "pbs-init": ("", "Proxmox Backup Server anbinden (optional, nur lesend)"),
     },
@@ -3065,6 +3133,8 @@ def main(argv=None) -> int:
     s.add_argument("--keep-users", action="store_true", help="Nur auf dem Gateway entfernen, Benutzer im Container behalten")
     s = cmds["freeze"]
     s.add_argument("--reason", default="", metavar="TEXT", help="Grund, wird in status angezeigt")
+    s = cmds["guest-control"]
+    s.add_argument("--remove", action="store_true", help="Wieder ausschalten")
     s = cmds["upgrade"]
     s.add_argument("--check", action="store_true", help="Nur nachsehen, ob es etwas Neues gibt")
     s.add_argument("--yes", action="store_true", help="Ohne Rückfrage aktualisieren")
@@ -3105,6 +3175,7 @@ def main(argv=None) -> int:
         "doctor": cmd_doctor,
         "web-password": cmd_web_password,
         "upgrade": cmd_upgrade,
+        "guest-control": cmd_guest_control,
         "pbs-init": cmd_pbs_init,
         "client-config": cmd_client_config,
         "token-help": cmd_token_help,

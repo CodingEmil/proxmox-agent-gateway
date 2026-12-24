@@ -1986,6 +1986,8 @@ def is_job(action: dict[str, Any]) -> bool:
 
 
 def action_name(action: dict[str, Any]) -> str:
+    if action["verb"] == "guest-power":
+        return f"guest-{action['action']}"
     return f"compose-{action['action']}" if action["verb"] == "compose" else action["verb"]
 
 
@@ -2073,13 +2075,14 @@ def execute(vmid: int, action: dict[str, Any], request_id: str, approval: dict[s
 def change(vmid: int, action: dict[str, Any], request_id: str, reason: str = "") -> dict[str, Any]:
     """Every change goes through here: the rules of the admin decide whether it runs, waits for an answer or is refused."""
     require_not_frozen(action_name(action), vmid, request_id=request_id)
-    asked = ask_website("request", id=request_id, vmid=vmid, action=action, reason=reason)
+    asked = ask_website("request", timeout=60, id=request_id, vmid=vmid, action=action, reason=reason)
     if asked["state"] == "denied":
         audit(f"denied:{action_name(action)}", vmid, False, {"reason": "rule"}, request_id=request_id)
         raise PermissionError(f"{asked.get('detail')}. The admin can change this rule on {WEB_URL}")
     if asked["state"] == "approved":
         return execute(vmid, action, request_id, asked["approval"])
-    audit(f"ask:{action_name(action)}", vmid, True, {}, request_id=request_id)
+    if asked["state"] == "pending":
+        audit(f"ask:{action_name(action)}", vmid, True, {}, request_id=request_id)
     return request_reply(ask_website("wait", timeout=JOB_WAIT_SECONDS + 10, id=asked["id"], wait=JOB_WAIT_SECONDS))
 
 
@@ -2139,13 +2142,14 @@ def job_status(vmid: int, job_id: str = "") -> dict[str, Any]:
     """Ask for a change that waits for the admin's approval or takes long (job_id from the earlier result, default: the last job in the LXC). Waits up to 40 seconds. state is waiting_for_approval, running, finished (with the full result), denied, expired or interrupted."""
     rid = secrets.token_hex(8)
     require_not_frozen("job", vmid, request_id=rid)
-    _, entry = require_target(vmid, ("ops",), request_id=rid)
+    validate_vmid(vmid)
     if not re.fullmatch(r"(?:[a-f0-9]{8,32})?", job_id):
         raise ValueError("Invalid job_id")
     if job_id:
         row = ask_website("wait", timeout=JOB_WAIT_SECONDS + 10, id=job_id, wait=JOB_WAIT_SECONDS)
         if row["state"] != "unknown" and row.get("vmid") == vmid:
             return request_reply(row)
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
     # No lock: waiting here must not block other calls for this container
     res = call_ct_broker(vmid, entry["host"], {"verb": "job", "job_id": job_id, "wait": JOB_WAIT_SECONDS},
                          timeout=JOB_WAIT_SECONDS + 20, request_id=rid)
@@ -2296,6 +2300,27 @@ def check_container_policy(vmid: int) -> dict[str, Any]:
         res = call_ct_broker(vmid, entry["host"], {"verb": "check"}, timeout=30, request_id=rid)
         audit("check", vmid, bool(res.get("ok")), {}, request_id=rid)
         return res
+
+
+@tool(RESTART_ANN)
+def guest_power(vmid: int, action: str, reason: str) -> dict[str, Any]:
+    """Start, shut down, reboot or stop a container or VM as a whole, also one that is not enrolled. action: 'start', 'shutdown' (clean, up to 3 minutes), 'reboot' (clean) or 'stop' (like pulling the plug, can lose data: only if shutdown has failed). The admin usually confirms it on the website first: if state is waiting_for_approval, tell the user and ask job_status. reason: one plain sentence for the admin, in the user's language. To restart only a service or Docker app use restart_service or compose_action."""
+    rid = secrets.token_hex(8)
+    validate_vmid(vmid)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("The admin needs a reason")
+    return change(vmid, {"verb": "guest-power", "action": action}, rid, reason)
+
+
+@tool(RESTART_ANN)
+def set_guest_resources(vmid: int, reason: str, memory_mib: int = 0, cores: int = 0) -> dict[str, Any]:
+    """Change the memory (MiB) and/or CPU cores of a container or VM, 0 = leave as it is. Look at get_guest_details and get_guest_metrics first, and check that the node has enough free memory. The admin confirms the old and new values on the website: if state is waiting_for_approval, tell the user and ask job_status. Containers change at once, after_restart=true means a VM needs a restart. reason: one plain sentence for the admin, in the user's language."""
+    rid = secrets.token_hex(8)
+    validate_vmid(vmid)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("The admin needs a reason")
+    action = {"verb": "guest-resources", **({"memory": memory_mib} if memory_mib else {}), **({"cores": cores} if cores else {})}
+    return change(vmid, action, rid, reason)
 
 
 # ==================== MCP Prompts (Read-Only Workflows) ====================
