@@ -3148,7 +3148,7 @@ def selftest() -> int:
         # Overview: aligned, plain without color, every command has working --help
         ov = overview(False)
         rows = [l for l in ov.splitlines() if any(l.startswith(f"  {n} ") for g in COMMANDS.values() for n in g)]
-        assert len(rows) == 14 and all(l[20] == " " and l[21] != " " for l in rows), ov
+        assert len(rows) == 15 and all(l[20] == " " and l[21] != " " for l in rows), ov
         assert max(map(len, ov.splitlines())) <= 100 and ANSI_RE.sub("", overview(True)) == ov
         for name in (n for g in COMMANDS.values() for n in g):
             try:

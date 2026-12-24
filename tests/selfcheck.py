@@ -1112,7 +1112,8 @@ def run_host_tests():
     }, fetch=fetch, pve_get=request, http=http, datetime=datetime, ZoneInfo=ZoneInfo)
     journal, smart = ns["get_host_journal"], ns["get_disk_smart"]
     for fn, args in [(journal, ("../pve",)), (journal, ("pve", "recent&service=ssh")),
-                     (journal, ("pve", "recent", 101)), (smart, ("pve", "/dev/../etc/passwd"))]:
+                     (journal, ("pve", "recent", 201)), (journal, ("pve", "recent", 50, "bad;svc")),
+                     (smart, ("pve", "/dev/../etc/passwd"))]:
         try:
             fn(*args)
         except ValueError:
