@@ -9,6 +9,9 @@ Needs: apt install systemd-container debootstrap debian-archive-keyring
 The base images are built once in /var/cache/proxmox-mcp-test (delete a folder there to rebuild it). Each run
 works on an overlay of them, so nothing a test does survives. Docker and the Proxmox API are not covered.
 """
+import argparse
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shlex
@@ -23,7 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = Path("/var/cache/proxmox-mcp-test")
 SUITES = {"bookworm": 12, "trixie": 13}
-PACKAGES = "systemd,systemd-sysv,dbus,libpam-systemd,openssh-server,sudo,python3,acl,procps,iproute2"
+PACKAGES = "systemd,systemd-sysv,dbus,libpam-systemd,openssh-server,sudo,python3,acl,procps,iproute2,nftables"
 
 
 def sh(*args, check=True, timeout=60, stdin=None) -> subprocess.CompletedProcess:
@@ -92,10 +95,10 @@ class Container:
             raise AssertionError("systemd-nspawn ended: " + (self.tmp / "boot.log").read_text()[-1500:])
         return sh("pgrep", "-P", str(self.proc.pid), check=False).stdout.strip().split("\n")[0]
 
-    def root(self, script: str, check=True, timeout=60) -> subprocess.CompletedProcess:
+    def root(self, script: str, check=True, timeout=60, stdin=None) -> subprocess.CompletedProcess:
         """Run as root inside the container."""
         return sh("nsenter", "-t", self.leader, "-a", "env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root",
-                  "bash", "-c", script, check=check, timeout=timeout)
+                  "bash", "-c", script, check=check, timeout=timeout, stdin=stdin)
 
     def enroll(self, *args: str, check=True) -> subprocess.CompletedProcess:
         keys = ["--mcp-ip", self.host_ip, "--pubkey", (self.tmp / "ai.pub").read_text().strip()]
@@ -289,6 +292,77 @@ def check_jobs(c: Container) -> None:
     assert c.broker(verb="repair")["exit_code"] == 0
 
 
+FAKE_DOCKER = """#!/bin/sh
+case "$1 $2" in
+  "ps -aq") echo 1234 ;;
+  "inspect --type") printf 'A\\tghcr.io/immich-app/immich-server:release\\nM\\tghcr.io/immich-app/immich-server:release\\t/srv/fotos\\t/data\\n\\n' ;;
+  "compose ps") ;;
+  "compose config") printf 'services:\\n  db:\\n    image: postgres:16\\n    volumes:\\n      - type: bind\\n        source: /srv/pg\\n        target: /var/lib/postgresql/data\\n' ;;
+esac
+"""
+
+
+def check_app_detection(c: Container) -> None:
+    """The scan of `pve-mcp add` finds the folders of an app, its proposal can be enrolled, later folders are reported."""
+    loader = importlib.machinery.SourceFileLoader("pve_mcp_ct", str(ROOT / "pve-mcp"))
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader("pve_mcp_ct", loader))
+    loader.exec_module(cli)
+    (c.fs / "usr/bin/docker").write_text(FAKE_DOCKER)
+    c.root("chmod 755 /usr/bin/docker; mkdir -p /srv/fotos /srv/pg /opt/stacks/app/config /opt/stacks/daten; "
+           "echo 'services: {db: {environment: {POSTGRES_PASSWORD: hunter2}}}' > /opt/stacks/app/compose.yml; touch /srv/fotos/{1..25}.jpg")
+
+    def remote(cmd, data=b"", timeout=60, show=None):
+        p = c.root(cmd, check=False, timeout=timeout, stdin=data.decode())
+        return p.returncode, p.stdout
+    scan = cli.scan_ct(remote, [])
+    assert cli.find_apps(scan) == ["Immich"], scan
+    assert {m[2] for m in scan["mounts"]} == {"/srv/fotos", "/srv/pg"}, scan["mounts"]
+    assert scan["folders"]["/srv/fotos"]["content"] == "Fotos und Videos" and scan["compose"]["/opt/stacks/app"], scan
+    acc = cli.choose_access(argparse.Namespace(ops=True, no_shell=False, compose=["app=/opt/stacks/app"], protect=[]), remote, {}, {}, False)
+    assert acc.shell and {"/srv/fotos", "/srv/pg", "/opt/stacks/daten", "/opt/stacks/app/config"} <= set(acc.protect), acc
+    c.enroll("--ops", "--allow-journal", "--compose", "app=/opt/stacks/app", *[x for p in acc.protect for x in ("--protect", p)])
+    assert c.broker(verb="check").get("ok") is True, c.broker(verb="check")
+    assert "hunter2" not in c.ai("cat /opt/stacks/app/compose.yml 2>&1").stdout, "password in the Compose file is readable"
+    entry = {"open_paths": acc.left_open, "compose": acc.compose}
+
+    def new_open():
+        p = c.ai(f"sh -c {shlex.quote(cli.OPEN_SH)} sh /opt/stacks/app")
+        assert p.returncode == 0, p
+        return cli.new_open_folders(p.stdout, entry)
+    assert new_open() == [], new_open()
+    c.root("mkdir -p /srv/neu /opt/stacks/neu /opt/stacks/app/neu; setfacl -b /srv/fotos")
+    assert new_open() == ["/opt/stacks/app/neu", "/opt/stacks/neu", "/srv/fotos", "/srv/neu"], new_open()
+    c.root("rm -r /usr/bin/docker /srv/neu /opt/stacks /srv/pg")
+
+
+def check_network_guard(c: Container) -> None:
+    listen = "import socket,time; s=[socket.create_server(('127.0.0.1',p)) for p in (5432,8099)]; time.sleep(60)"
+    c.root(f'setsid python3 -c "{listen}" >/dev/null 2>&1 </dev/null & sleep 1; '
+           "ip link add br-test type dummy; ip addr add 172.30.0.1/24 dev br-test; ip link set br-test up")
+
+    def connect(port_at: str) -> str:
+        return f"timeout 3 bash -c '</dev/tcp/{port_at}'"
+    assert c.root(connect("127.0.0.1/5432"), check=False).returncode == 0, "test setup: no listener"
+    assert c.ai(connect("127.0.0.1/8099")).returncode == 0, "health checks on loopback must work"
+    assert c.ai(connect("127.0.0.1/5432")).returncode == 1, "database reachable"
+    assert c.root(connect("172.30.0.2/80"), check=False).returncode != 1, "test setup: root is not rejected"
+    assert c.ai(connect("172.30.0.2/80")).returncode == 1, "Docker network reachable"
+    c.root("nft delete table inet ai_ops_guard")
+    assert "network guard" in str(c.broker(verb="check")), "check misses the guard"
+    c.root("systemctl restart ai-ops-firewall; ip link del br-test; pkill -f create_server")
+
+
+def check_fixed_actions_only(c: Container) -> None:
+    c.root("mkdir -p /srv/shared && chmod 777 /srv/shared")
+    c.enroll("--ops", "--no-shell", "--allow-journal", "--protect", "/srv/private", "--protect", "/srv/shared")
+    assert c.ai("true").returncode == 255, "shell still open"
+    assert c.broker(verb="check").get("ok") is True, c.broker(verb="check")
+    assert c.broker(verb="restart", service="good")["healthy"] is True
+    assert "error" in c.broker(verb="disk-usage", path="/srv/shared")
+    assert c.root("nft list table inet ai_ops_guard", check=False).returncode != 0
+    assert c.root("bash /opt/enroll/enroll-ct.sh --mcp-ip 1.2.3.4 --pubkey x --no-shell", check=False).returncode != 0
+
+
 def check_deny_logs_again(c: Container) -> None:
     """Re-enrolling with --deny-logs takes the journal away, also from a process that is already running."""
     c.root("runuser -u ai-ops -- setsid journalctl -f >/dev/null 2>&1 </dev/null & sleep 0.5")
@@ -313,13 +387,14 @@ def check_downgrade_and_uninstall(c: Container) -> None:
     c.root("bash /opt/enroll/enroll-ct.sh --uninstall --remove-enroll-key")
     assert c.root("cat /root/.ssh/authorized_keys").stdout == "ssh-ed25519 AAAA admin\n"
     assert c.ai("true").returncode == 255
-    left = c.root("ls -d /home/ai-* /etc/ct-ops-broker /var/lib/ct-ops-broker /etc/sudoers.d/ai-broker /usr/local/sbin/* /etc/security/limits.d/ai-ops.conf "
+    left = c.root("ls -d /home/ai-* /etc/ct-ops-broker /var/lib/ct-ops-broker /etc/sudoers.d/ai-broker /usr/local/sbin/* /etc/systemd/system/ai-ops-firewall.service /etc/security/limits.d/ai-ops.conf "
                   "2>/dev/null; getent passwd ai-ops ai-broker", check=False).stdout
     assert not left, left
 
 
 CHECKS = [check_unprivileged, check_home_locked, check_process_cleanup, check_ops, check_restart, check_disk_usage,
-          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_deny_logs_again, check_downgrade_and_uninstall]
+          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection,
+          check_network_guard, check_fixed_actions_only, check_deny_logs_again, check_downgrade_and_uninstall]
 
 
 def run_suite(suite: str, keep: bool) -> bool:

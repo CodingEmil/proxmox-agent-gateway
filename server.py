@@ -1250,9 +1250,12 @@ def list_enrolled_containers() -> list[dict]:
     ):
         row = {"vmid": int(vmid), "frozen": frozen}
         row.update(pick(entry, ("name", "host", "access", "deny_logs", "snapshot_before_change", "protect_paths")))
+        row["shell"] = entry.get("access") in ("unprivileged", "ops") and entry.get("shell") is not False
         row["compose_projects"] = compose_projects(entry)
         check = status.get(vmid)
         row["last_check"] = pick(check, ("ts", "tcp22", "ssh", "broker", "ok")) if isinstance(check, dict) else None
+        if isinstance(check, dict) and check.get("new_open"):
+            row["admin_todo"] = f"New folders are not locked yet. Ask the admin to run `pve-mcp add {vmid}` on the gateway."
         row["last_audit"] = last_audit.get(vmid)
         rows.append(row)
     return rows
@@ -1907,6 +1910,9 @@ def run_in_container(vmid: int, command: str) -> dict[str, Any]:
     if command.startswith("-"):  # second line of defence next to "--" in ssh_base_args
         raise ValueError("Invalid command: must not start with '-'")
     _, entry = require_target(vmid, ("unprivileged", "ops"), request_id=rid)
+    if entry.get("shell") is False:
+        audit("denied:no-shell", vmid, False, {}, request_id=rid)
+        raise PermissionError(f"CT {vmid} allows fixed actions only (update_container, compose_action, restart_service ...), no commands")
     lock = get_vmid_lock(vmid)
     if not lock.acquire(blocking=False):
         raise RuntimeError(f"CT {vmid} already has an active command running")
@@ -2169,7 +2175,7 @@ def targets_policy() -> str:
         ((k, v) for k, v in (targets.get("containers") or {}).items() if str(k).isdigit() and isinstance(v, dict)),
         key=lambda kv: int(kv[0]),
     ):
-        item = pick(entry, ("name", "host", "access", "deny_logs", "snapshot_before_change", "protect_paths"))
+        item = pick(entry, ("name", "host", "access", "deny_logs", "shell", "snapshot_before_change", "protect_paths"))
         item["compose_projects"] = compose_projects(entry)
         containers[str(vmid)] = item
     return json.dumps({

@@ -40,6 +40,7 @@ import tempfile
 import threading
 import unicodedata
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     import fcntl
@@ -89,6 +90,7 @@ BOOTSTRAP_TTL_MIN = 15
 HOST_KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]+={0,3}$")
 # Same limits as enroll-ct.sh: absolute, no control characters, quotes or backslashes
 SAFE_PATH_RE = re.compile(r'^/[^\x00-\x1f\x7f-\x9f"\\]+$')
+IMAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}")
 COMPOSE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}=/[^\s]*$")
 # Output of a target CT that the gateway reads: bounded, the CT must not fill the gateway's memory
 REMOTE_MAX_LINE = 64 * 1024
@@ -778,21 +780,76 @@ def run_enroll_script(remote, enroll_args: list[str], with_broker: bool) -> str:
 
 # ==================== Container scan: suggestions for folders and Compose projects ====================
 
-# Read-only. Prints "D<TAB>uid<TAB>mode<TAB>secret<TAB>must_lock<TAB>path" and "C<TAB>usable<TAB>path".
-SCAN_SH = r"""
-row() { printf 'D\t%s\t%s\t%s\t%s\n' "$(stat --printf '%u\t%a' "$1")" "$2" "$3" "$1"; }
-for d in /home/* /opt/* /srv/* /mnt/* /media/* /var/www/* /var/lib/* /* "$@"; do
-  [ -d "$d" ] && [ "$(readlink -f "$d")" = "$d" ] || continue
-  case "$d" in
-    /bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/libx32|/lost+found|/media|/mnt|/opt|/proc|/run|/sbin|/srv|/sys|/tmp|/usr|/var) continue ;;
-    /home/ai-ops|/home/ai-broker|/opt/containerd) continue ;;
+# Folders worth asking about. Also used by OPEN_SH, so that the regular check looks at the same places.
+CANDIDATES_SH = r"""
+candidates() {
+  for d in /home/* /opt/* /srv/* /mnt/* /media/* /var/www/* /*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    system_dir "$d" || printf '%s\n' "$d"
+  done
+}
+system_dir() {
+  case "$1" in
+    /|/bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/libx32|/lost+found|/media|/mnt|/opt|/proc|/run|/sbin|/snap|/srv|/sys|/tmp|/usr|/var) return 0 ;;
+    /*.usr-is-merged|/usr/*|/proc/*|/sys/*|/dev/*|/run/*|/tmp/*|/boot/*|/home/ai-ops|/home/ai-broker|/opt/containerd) return 0 ;;
+    /var/lib|/var/log|/var/cache|/var/run|/var/tmp|/var/www|/var/backups|/var/mail|/var/spool|/var/local|/var/opt) return 0 ;;
+    /etc/ssl|/etc/ssl/certs|/etc/systemd|/etc/apt|/var/lib/docker|/var/lib/docker/*|/var/lib/containerd|/var/lib/containerd/*) return 0 ;;
   esac
-  hit=$(timeout 5 find "$d" -xdev -maxdepth 3 -type f -perm -004 ! -name '*.example' \( -name .env -o -name '.env.*' \
+  return 1
+}
+subfolders() { for s in "$1"/* "$1"/.[!.]*; do [ -d "$s" ] && [ ! -L "$s" ] && printf '%s\n' "$s"; done; }
+# Folders next to a Compose project and next to its parents: /opt/docker/data beside /opt/docker/app
+beside() { q=$(dirname "$1"); while ! system_dir "$q"; do subfolders "$q"; q=$(dirname "$q"); done; }
+"""
+
+# Read-only, prints file counts and names of folders, never file names or content:
+#   D uid mode secret must_lock not_lockable content path    folder
+#   C usable path                                           Compose project
+#   A image                                                 Docker container
+#   M image destination source                              folder used by a Docker container
+SCAN_SH = CANDIDATES_SH + r"""
+T=$(printf '\t')
+seen=
+row() {  # PATH MUST_LOCK
+  case "$seen" in *"|$1$2|"*) return 0 ;; esac
+  seen="$seen|$1$2|"
+  hit=$(timeout 5 find "$1" -xdev -maxdepth 3 -type f -perm -004 ! -name '*.example' \( -name .env -o -name '.env.*' \
     -o -name '*.key' -o -name '*.pem' -o -name 'id_rsa' -o -name 'id_ed25519' -o -name '*.kdbx' \) -print -quit 2>/dev/null)
-  case "$d" in /var/lib/*) [ -n "$hit" ] || continue ;; esac  # system folders only if they hold readable secrets
-  row "$d" "${hit:+1}" ""
+  kind=$(timeout 5 find "$1" -xdev -maxdepth 6 -type f -name '*.*' 2>/dev/null | head -n 20000 | awk -F. '
+    { e = tolower($NF) }
+    e ~ /^(jpe?g|heic|heif|raw|raf|cr2|cr3|nef|arw|dng|mp4|mov|mkv|avi|m4v)$/ { p++ }
+    e ~ /^(pdf|docx?|odt|xlsx?|ods|eml)$/ { t++ }
+    e ~ /^(mp3|flac|m4a|ogg|opus)$/ { m++ }
+    e ~ /^(sqlite3?|db|ibd|kdbx)$/ { b++ }
+    END { print p >= 20 ? "photos" : t >= 20 ? "docs" : m >= 20 ? "music" : b ? "db" : "" }')
+  nolock=
+  case "$(findmnt -nro FSTYPE,OPTIONS --target "$1" 2>/dev/null)" in
+    nfs*|cifs*|smb*|fuse*|9p*|virtiofs*|vfat*|exfat*|ntfs*|*noacl*) nolock=1 ;;
+  esac
+  [ "$(stat -c %u "$1")" != 65534 ] || nolock=1  # owner is on the Proxmox host
+  p=$1  # whoever may write to the parent can replace the folder
+  while [ "$p" != / ]; do p=$(dirname "$p"); [ -z "$(find "$p" -maxdepth 0 -perm -002)" ] || nolock=1; done
+  printf 'D\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(stat --printf '%u\t%a' "$1")" "${hit:+1}" "$2" "$nolock" "$kind" "$1"
+}
+use() {  # IMAGE SOURCE DESTINATION: a folder that a Docker container uses
+  r=$(readlink -f "$2") && [ -d "$r" ] || return 0
+  system_dir "$r" && return 0
+  row "$r" ""
+  printf 'M\t%s\t%s\t%s\n' "$1" "$3" "$r"
+}
+for d in "$@"; do [ -d "$d" ] && [ "$(readlink -f "$d")" = "$d" ] && row "$d" ""; done
+candidates | while IFS= read -r d; do row "$d" ""; done
+for d in /var/lib/*; do  # system folders only if they hold readable secrets
+  [ -d "$d" ] && [ ! -L "$d" ] && ! system_dir "$d" && row "$d" "" | awk -F "$T" '$4 == 1'
 done
 command -v docker >/dev/null 2>&1 || exit 0
+ids=$(timeout 10 docker ps -aq 2>/dev/null)
+# shellcheck disable=SC2086
+[ -z "$ids" ] || timeout 30 docker inspect --type container --format '{{$i := .Config.Image}}A{{"\t"}}{{$i}}
+{{range .Mounts}}{{if eq .Type "bind"}}M{{"\t"}}{{$i}}{{"\t"}}{{.Source}}{{"\t"}}{{.Destination}}
+{{end}}{{end}}' $ids 2>/dev/null | while IFS="$T" read -r k image src dst; do
+  case "$k" in A) printf 'A\t%s\n' "$image" ;; M) use "$image" "$src" "$dst" ;; esac
+done
 for r in /opt /srv /home /root /docker /data /mnt; do
   [ -d "$r" ] && timeout 10 find "$r" -xdev -maxdepth 3 -type f \( -name compose.yaml -o -name compose.yml \
     -o -name docker-compose.yaml -o -name docker-compose.yml \) -print 2>/dev/null
@@ -808,29 +865,103 @@ done | while IFS= read -r f; do dirname "$f"; done | sort -u | while IFS= read -
     [ -d "$s" ] && [ ! -L "$s" ] || continue
     bad=$(timeout 10 find "$s" -xdev -type d ! -perm -001 -prune -o \( -type d ! -perm -004 -o ! -type l -perm -002 \) \
       -print -quit 2>/dev/null)
-    row "$s" "" "${bad:+1}"
+    row "$s" "${bad:+1}"
   done
+  beside "$d" | while IFS= read -r s; do row "$s" ""; done
   printf 'C\t%s\t%s\n' "$usable" "$d"
+  # Never started: Docker knows no container yet, so let it resolve the file. Only images and folders are printed.
+  (cd "$d" && [ -z "$(timeout 10 docker compose ps -aq 2>/dev/null)" ] && timeout 10 docker compose config 2>/dev/null) </dev/null \
+    | awk '/^    image: /{ i = $2; print "A\t" i } /^      - type: /{ t = $3 } /^        source: /{ s = substr($0, 17) }
+           /^        target: /{ if (t == "bind") print "M\t" i "\t" s "\t" substr($0, 17) }' \
+    | while IFS="$T" read -r k image src dst; do
+        case "$k" in A) printf 'A\t%s\n' "$image" ;; M) use "$image" "$src" "$dst" ;; esac
+      done
 done
 exit 0
 """
 
+# Runs as ai-ops, $@ = Compose projects: which of these folders can it enter? Root-only folders do not show up.
+OPEN_SH = CANDIDATES_SH + r"""
+{ candidates; for c in "$@"; do subfolders "$c"; beside "$c"; done; } \
+  | sort -u | while IFS= read -r d; do if [ -x "$d" ] || [ -r "$d" ]; then printf 'O\t%s\n' "$d"; fi; done
+exit 0
+"""
 
-def parse_scan(out: str) -> tuple[dict[str, dict], dict[str, bool]]:
-    folders, compose = {}, {}
+LABELS = {"photos": "Fotos und Videos", "docs": "Dokumente", "music": "Musik", "db": "Datenbank"}
+
+# Known apps: (name, pattern for the Docker image, folders of an installation without Docker, {folder in the Docker container: content}).
+# Only for clear names. Every folder is locked by default, so an app that is missing here is protected as well.
+APPS = [
+    ("Immich", r"immich-server", ("/opt/immich",), {"/usr/src/app/upload": "photos", "/data": "photos", "/mnt/": "photos"}),
+    ("Nextcloud", r"nextcloud", ("/var/www/nextcloud", "/mnt/ncdata"), {"/var/www/html": "docs", "/mnt/ncdata": "docs"}),
+    ("Paperless", r"paperless-ngx", ("/opt/paperless",), {"/usr/src/paperless/": "docs"}),
+    ("Vaultwarden", r"vaultwarden|bitwarden", ("/opt/vaultwarden",), {"/data": "Passwort-Tresor"}),
+    ("Jellyfin", r"jellyfin", ("/var/lib/jellyfin", "/etc/jellyfin"), {"/config": "Einstellungen und Konten", "/cache": "Zwischenspeicher", "/": "photos"}),
+    ("Plex", r"plex-?(media-?server)?($|:)|pms-docker", ("/var/lib/plexmediaserver",), {"/config": "Einstellungen und Konten", "/": "photos"}),
+    ("PhotoPrism", r"photoprism", ("/opt/photoprism",), {"/photoprism/": "photos"}),
+    ("Home Assistant", r"home-?assistant", ("/usr/share/hassio",), {"/config": "Einstellungen und Zugangsdaten"}),
+    ("Forgejo/Gitea", r"forgejo|gitea", ("/var/lib/gitea", "/etc/gitea", "/var/lib/forgejo", "/etc/forgejo"), {"/data": "Git-Repositories"}),
+    ("Nginx Proxy Manager", r"nginx-proxy-manager", ("/data/nginx", "/etc/letsencrypt"), {"/data": "Einstellungen und Konten", "/etc/letsencrypt": "Zertifikate und Schlüssel"}),
+    ("Pi-hole", r"pihole", ("/etc/pihole",), {"/etc/pihole": "Einstellungen und Anfragen-Verlauf"}),
+    ("AdGuard Home", r"adguardhome", ("/opt/AdGuardHome",), {"/opt/adguardhome/": "Einstellungen und Anfragen-Verlauf"}),
+    ("Grafana", r"grafana/grafana", ("/var/lib/grafana", "/etc/grafana"), {"/var/lib/grafana": "db"}),
+    ("Syncthing", r"syncthing", ("/var/lib/syncthing",), {"/": "Synchronisierte Dateien"}),
+    ("Uptime Kuma", r"uptime-kuma", ("/opt/uptime-kuma",), {"/app/data": "db"}),
+    ("Mealie", r"mealie", ("/opt/mealie",), {"/app/data": "db"}),
+]
+DATABASE_IMAGE_RE = re.compile(r"(?i)(postgres|pgvecto|mariadb|mysql|mongo|redis|valkey|influxdb|couchdb|clickhouse)")
+DATABASE_DIRS = ("/var/lib/postgresql", "/var/lib/mysql", "/var/lib/mongodb", "/var/lib/redis", "/var/lib/influxdb")
+NATIVE_DIRS = tuple(d for _, _, dirs, _ in APPS for d in dirs) + DATABASE_DIRS
+
+
+def app_of_image(image: str) -> tuple | None:
+    return next((a for a in APPS if re.search(a[1], image, re.I)), None)
+
+
+def find_apps(scan: dict) -> list[str]:
+    names = [a[0] for a in map(app_of_image, scan["images"]) if a]
+    names += [a[0] for a in APPS if any(d in scan["folders"] for d in a[2])]
+    return list(dict.fromkeys(names))
+
+
+def docker_content(image: str, dest: str) -> str:
+    """What a folder holds, judged by the app that uses it and where."""
+    app = app_of_image(image)
+    if app:
+        # "/data" matches exactly, "/data/" also everything below it
+        hits = [k for k in app[3] if dest == k.rstrip("/") or k.endswith("/") and dest.startswith(k)]
+        if hits:
+            return app[3][max(hits, key=len)]
+        return f"Daten von {app[0]}"
+    if DATABASE_IMAGE_RE.search(image):
+        return "db"
+    return f"Daten von {image.split('@')[0].rsplit('/', 1)[-1].split(':')[0]}"
+
+
+def parse_scan(out: str) -> dict:
+    """The CT writes these lines: unknown shapes and unsafe names are dropped."""
+    scan = {"folders": {}, "compose": {}, "images": [], "mounts": []}
     for line in out.splitlines():
         f = line.split("\t")
+        if f[0] == "A" and len(f) == 2 and IMAGE_RE.fullmatch(f[1]):
+            scan["images"].append(f[1])
+            continue
         if not SAFE_PATH_RE.fullmatch(f[-1]):
             continue
-        if f[0] == "D" and len(f) == 6 and f[1].isdigit() and re.fullmatch(r"[0-7]{1,4}", f[2]):
-            folders[f[5]] = {"uid": int(f[1]), "open": bool(int(f[2], 8) & 5), "secret": f[3] == "1", "must": f[4] == "1"}
+        if f[0] == "D" and len(f) == 8 and f[1].isdigit() and re.fullmatch(r"[0-7]{1,4}", f[2]):
+            old = scan["folders"].get(f[7], {})
+            scan["folders"][f[7]] = {"uid": int(f[1]), "open": bool(int(f[2], 8) & 5), "secret": f[3] == "1",
+                                     "must": f[4] == "1" or old.get("must", False), "nolock": f[5] == "1",
+                                     "content": LABELS.get(f[6], "")}
         elif f[0] == "C" and len(f) == 3:
-            compose[f[2]] = f[1] == "1"
-    return folders, compose
+            scan["compose"][f[2]] = f[1] == "1"
+        elif f[0] == "M" and len(f) == 4 and IMAGE_RE.fullmatch(f[1]) and SAFE_PATH_RE.fullmatch(f[2]):
+            scan["mounts"].append((f[1], f[2], f[3]))
+    return scan
 
 
-def scan_ct(remote, paths: list[str]) -> tuple[dict[str, dict], dict[str, bool]]:
-    rc, out = remote("sh -s -- " + " ".join(shlex.quote(p) for p in paths), SCAN_SH.encode(), 180)
+def scan_ct(remote, paths: list[str]) -> dict:
+    rc, out = remote("sh -s -- " + " ".join(shlex.quote(p) for p in [*paths, *NATIVE_DIRS]), SCAN_SH.encode(), 420)
     if rc == 255:
         raise CliError("Root-Zugang zum CT abgelehnt. Wurde der Befehl eingefügt und ist er noch keine "
                        f"{BOOTSTRAP_TTL_MIN} min alt? Erlaubt sshd Root-Login per Schlüssel (PermitRootLogin)?")
@@ -848,18 +979,29 @@ def blocks_compose(path: str, project: str) -> bool:
     return path == project or project.startswith(path.rstrip("/") + "/")
 
 
-# Subfolders of a Compose project that usually hold user data or a database, not configuration
-DATA_DIR_RE = re.compile(r"(?i)^\.?(library|uploads?|photos?|pictures|images|media|videos?|music|documents?|files|backups?|consume|export"
-                         r"|data(base)?|db([-_]?data)?|postgres(ql)?([-_]?data)?|pg[-_]?data|mysql|mariadb|mongo(db)?|redis|vaultwarden)$")
+def folder_choices(scan: dict, mounts: list[str], old: list[str], compose: list[str],
+                   stay_open: tuple | list = ()) -> tuple[list[tuple[str, str]], set[int], list[str], list[str]]:
+    """Returns (menu items, preselected = suggested locks, warnings, readable folders that cannot be locked).
+    When in doubt a folder is locked: maintenance works without reading it. Only stay_open, which the admin
+    left open earlier, is not preselected."""
+    folders, items, locked, warnings, unlockable = scan["folders"], [], set(), [], []
+    used: dict[str, str] = {}
+    for image, dest, source in scan["mounts"]:
+        what = docker_content(image, dest)
+        used[source] = LABELS.get(what, what)
 
-
-def folder_choices(folders: dict[str, dict], mounts: list[str], old: list[str],
-                   compose: list[str]) -> tuple[list[tuple[str, str]], set[int], list[str]]:
-    """Returns (menu items, preselected = suggested locks, warnings)."""
-    items, locked, warnings = [], set(), []
-
-    def in_project(p: str) -> bool:
-        return any(overlaps(p, c) for c in compose)
+    def content(path: str) -> str:
+        f = folders[path]
+        if path in used and not (used[path].startswith("Daten von") and f["content"]):
+            return used[path]
+        if f["content"]:
+            return f["content"]
+        if any(path == d or path.startswith(d + "/") for d in DATABASE_DIRS):
+            return "Datenbank"
+        app = next((a[0] for a in APPS if path in a[2]), None)
+        return (f"Daten von {app}" if app else "Eingebundener Speicher" if path in mounts
+                else "Benutzerordner" if path == "/root" or path.startswith("/home/")
+                else "Passwörter oder Schlüssel" if f["secret"] else "App-Daten")
 
     for path in dict.fromkeys(mounts + old):
         if path not in folders:
@@ -867,24 +1009,23 @@ def folder_choices(folders: dict[str, dict], mounts: list[str], old: list[str],
     for path in sorted(folders):
         f = folders[path]
         if any(blocks_compose(path, c) for c in compose):
-            if path in mounts or path in old or f["secret"]:
-                warnings.append(f"{path} bleibt offen: gehört zu einem Compose-Projekt"
-                                " (.env, *.key und *.pem darin werden einzeln gesperrt)")
+            if path in mounts or path in old:
+                warnings.append(f"{path} bleibt offen: enthält ein Compose-Projekt. Unterordner und Passwort-Dateien werden einzeln gesperrt")
             continue
-        if f["uid"] == 65534:  # owner not mapped into the unprivileged CT: setfacl is impossible
+        above = [p for p in folders if path.startswith(p + "/") and not any(blocks_compose(p, c) for c in compose)
+                 and not folders[p]["nolock"]]
+        if above and path not in old and path not in mounts:  # the decision for the folder above covers it
+            continue
+        if f["nolock"]:
             if f["open"]:
-                warnings.append(f"{path} ist im CT nicht sperrbar (Besitzer liegt auf dem Host) und bleibt lesbar")
+                unlockable.append(path)
             continue
-        why = ("bisher gesperrt" if path in old else "eingebundener Speicher" if path in mounts
-               else "enthält Geheimnisse (.env, Schlüssel)" if f["secret"]
-               else "beschreibbar, muss für die Compose-Verwaltung gesperrt sein" if f["must"] and in_project(path)
-               else "Benutzerdaten" if path == "/root" or path.startswith("/home/")
-               else "Daten der App" if in_project(path) and DATA_DIR_RE.fullmatch(path.rsplit("/", 1)[-1]) else "")
-        if why:
+        if path not in stay_open or path in old:
             locked.add(len(items))
-        # still worth an ACL: it survives a later chmod
-        items.append((path, (why or "App-Daten") + ("" if f["open"] else ", schon durch Linux-Rechte geschützt")))
-    return items, locked, warnings
+        note = ("" if f["open"] else ", schon durch Linux-Rechte geschützt") + (
+            ", muss für die Compose-Verwaltung gesperrt sein" if f["must"] and any(overlaps(path, c) for c in compose) else "")
+        items.append((path, content(path) + note))
+    return items, locked, warnings, unlockable
 
 
 def valid_compose(compose) -> dict[str, str]:
@@ -978,51 +1119,104 @@ LOG_CHOICES = [
 ]
 
 
-def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> tuple[bool, dict[str, str], list[str]]:
-    """Returns (ops, compose projects, protected paths)."""
+class Access(NamedTuple):
+    ops: bool
+    shell: bool
+    compose: dict[str, str]
+    protect: list[str]
+    left_open: list[str]
+
+
+LEVELS = [
+    ("Diagnose", "Befehle als normaler Benutzer, ohne root"),
+    ("Wartung", "zusätzlich Dienste neu starten, Updates, Docker Compose"),
+    ("Nur feste Aktionen", "Neustart, Updates, Docker Compose, aber keine eigenen Befehle"),
+]
+
+
+def level_name(ops: bool, shell: bool) -> str:
+    return LEVELS[0 if not ops else 1 if shell else 2][0]
+
+
+def summary_lines(apps: list[str], ops: bool, shell: bool, compose: dict, rows: list[tuple[str, str]], limit: int = 12) -> list[str]:
+    """The recommendation in plain words. rows = (path, content)."""
+    can = (["Status sehen, Dienste neu starten, Updates installieren"] if ops else ["Status sehen"]) + (
+        ["Eigene Befehle ohne root ausführen"] if shell else ["Keine eigenen Befehle"])
+    if compose:
+        can.append("Docker-Apps verwalten: " + ", ".join(compose))
+    if compose:
+        rows = [*rows, ("Passwort-Dateien (.env, *.key, *.pem)", "Passwörter")]
+    width = min(34, max((cells(c) for _, c in rows), default=0))
+    lines = [paint(" und ".join(apps) + " erkannt" if apps else "Vorschlag für diesen Container", "bold"), "",
+             paint("Die KI darf", "green", "bold"), *[f"  {c}" for c in can], "", paint("Gesperrt", "yellow", "bold")]
+    lines += [f"  {clip(c, width)}{' ' * (width - cells(clip(c, width)))}  {paint(p, 'dim')}" for p, c in rows[:limit]]
+    if len(rows) > limit:
+        lines.append(f"  und {len(rows) - limit} weitere Ordner")
+    return lines if rows else lines[:-1] + [paint("Keine Ordner zum Sperren gefunden", "dim")]
+
+
+def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Access:
     old_protect = [p for p in old.get("protect_paths") or [] if SAFE_PATH_RE.fullmatch(str(p))]
+    stay_open = [p for p in old.get("open_paths") or [] if isinstance(p, str)]
     mounts = mount_paths(config)
-    info("Container wird untersucht (nur lesend) ...")
-    folders, found = scan_ct(remote, mounts + old_protect)
-    ok(f"Untersucht: {len(folders)} Ordner, {len(found)} Compose-Projekte")
+    info("Container wird untersucht (nur lesend, kann eine Minute dauern) ...")
+    scan = scan_ct(remote, mounts + old_protect)
+    found, apps = scan["compose"], find_apps(scan)
+    ok(f"Untersucht: {len(scan['folders'])} Ordner, {len(found)} Compose-Projekte"
+       + (f", erkannt: {', '.join(apps)}" if apps else ""))
 
-    ops = a.ops
-    if interactive and not ops:
-        ops = menu("Was darf die KI in diesem Container?", [
-            ("Diagnose", "Befehle als normaler Benutzer, ohne root"),
-            ("Wartung", "zusätzlich Dienste neu starten, Updates, Docker Compose"),
-        ], start=int(old.get("access") == "ops")) == 1
-    ok("Rechte: " + paint("Wartung (ops)" if ops else "Diagnose (unprivileged)", "bold"))
+    usable = [d for d, good in sorted(found.items()) if good and not re.search(r"\s", d)]
+    old_compose = valid_compose(old.get("compose"))
+    projects = compose_names(usable, old_compose)
+    given = dict(c.split("=", 1) for c in a.compose)
 
-    compose = dict(c.split("=", 1) for c in a.compose)
-    if ops and not compose and interactive:
-        usable = [d for d, good in sorted(found.items()) if good and not re.search(r"\s", d)]
+    def plan(ops: bool, compose: dict):
+        for p in a.protect:
+            if any(blocks_compose(p, c) for c in compose.values()):
+                raise CliError(f"{p} enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner")
+        return folder_choices(scan, mounts, old_protect, list(compose.values()), stay_open)
+
+    # Recommendation: maintenance for a new container, otherwise what the admin chose before
+    ops = a.ops or interactive and old.get("access") in (None, "ops")
+    compose = given or ({n: d for n, d in projects.items() if not old_compose or n in old_compose} if ops and interactive else {})
+    items, locked, warnings, unlockable = plan(ops, compose)
+    shell = not (a.no_shell or old.get("shell") is False)
+    if shell and unlockable and ops:
+        shell = False
+    if not shell and not ops and not interactive:  # --yes must not turn "fixed actions only" into a shell
+        raise CliError("Dieser Container hat nur feste Aktionen: --ops angeben oder den Assistenten ohne --yes starten")
+    custom = False
+    if interactive:
+        rows = [items[i] for i in sorted(locked)] + [(p, "Nicht einzeln sperrbar") for p in unlockable if not shell]
+        print("\n" + box(summary_lines(apps, ops, shell, compose, rows), "cyan"))
+        if unlockable:
+            warn("Nicht sperrbar, z. B. Speicher vom Proxmox-Host oder NAS: " + ", ".join(unlockable))
+            print(paint("  Darum schlage ich einen Zugang ohne eigene Befehle vor. Dann kommt die KI dort nicht hin." if not shell else
+                        "  Mit eigenen Befehlen kann die KI diese Ordner lesen.", "dim"))
+        custom = menu("Passt das so?", [("Empfehlung übernehmen", "du kannst es später jederzeit ändern"),
+                                        ("Selbst anpassen", "Rechte und Ordner einzeln festlegen")]) == 1
+    if custom:
+        level = menu("Was darf die KI in diesem Container?", LEVELS, start=0 if not ops else 1 if shell else 2)
+        ops, shell = level > 0, level != 2
         if len(usable) < len(found):
             warn("Nicht als Compose-Projekt nutzbar: " + ", ".join(d for d in sorted(found) if d not in usable))
             print(paint("  Der Ordner und die Dateien direkt darin müssen root gehören, der Ordner für alle lesbar und nur für root beschreibbar.", "dim"))
-        if usable:
-            old_compose = valid_compose(old.get("compose"))
-            rows = list(compose_names(usable, old_compose).items())
-            pre = {i for i, (n, _) in enumerate(rows) if not old_compose or n in old_compose}
-            compose = dict(rows[i] for i in menu("Welche Compose-Projekte darf die KI verwalten?", rows, pre, ("■", "□")))
-    for name, folder in compose.items():
-        print(f"  ■ {paint(name, 'bold')}  {paint(folder, 'dim')}")
-
-    for p in a.protect:
-        if any(blocks_compose(p, c) for c in compose.values()):
-            raise CliError(f"{p} enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner")
-    # Subfolders are only worth a line if their project is managed. Otherwise the project folder itself is listed.
-    folders = {p: f for p, f in folders.items() if p in mounts + old_protect or not any(
-        p.startswith(c + "/") for c in found if c not in compose.values())}
-    items, locked, warnings = folder_choices(folders, mounts, old_protect, list(compose.values()))
+        compose = given if ops else {}
+        if ops and usable and not given:
+            choices = list(projects.items())
+            pre = {i for i, (n, _) in enumerate(choices) if not old_compose or n in old_compose}
+            compose = dict(choices[i] for i in menu("Welche Compose-Projekte darf die KI verwalten?", choices, pre, ("■", "□")))
+        items, locked, warnings, unlockable = plan(ops, compose)
+        if items:
+            locked = menu("Welche Ordner soll die KI NICHT lesen dürfen?", items, locked, ("■ gesperrt", "□ offen   "))
+        if shell and unlockable:
+            warn("Die KI kann diese Ordner lesen, sie sind hier nicht sperrbar: " + ", ".join(unlockable))
+    elif shell and unlockable and not interactive:
+        warn("Nicht sperrbar und für die KI lesbar: " + ", ".join(unlockable))
     for w in warnings:
         warn(w)
-    if interactive and items:
-        locked = menu("Welche Ordner soll die KI NICHT lesen dürfen?", items, locked, ("■ gesperrt", "□ offen   "))
-    protect = list(dict.fromkeys(a.protect + [items[i][0] for i in sorted(locked)]))
-    for p in protect:
-        print(f"  ■ gesperrt  {paint(p, 'yellow', 'bold')}")
-    while interactive:
+    protect = list(dict.fromkeys(a.protect + [items[i][0] for i in sorted(locked)] + ([] if shell else unlockable)))
+    while custom:
         p = input(f"{paint('?', 'yellow', 'bold')} Weiteren Ordner sperren? Pfad eingeben {paint('(leer = weiter)', 'dim')} ").strip()
         if not p:
             break
@@ -1035,16 +1229,19 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> tupl
             warn(f"{p} gibt es im Container nicht (oder der Pfad enthält einen Symlink)")
         elif p not in protect:
             protect.append(p)
-            print(f"  ■ gesperrt  {paint(p, 'yellow', 'bold')}")
-    if not protect:
-        print(paint("  · keine gesperrten Ordner", "dim"))
-    return ops, compose, protect
+    ok(f"Rechte: {paint(level_name(ops, shell), 'bold')}, {len(protect)} Ordner gesperrt"
+       + (f", Compose: {', '.join(compose)}" if compose else ""))
+    # Known and deliberately open: the regular check must not report them as new
+    left_open = [p for p, _ in items if p not in protect] + (unlockable if shell else [])
+    return Access(ops, shell, compose, protect, left_open)
 
 
 def cmd_add(a) -> int:
     for c in a.compose:
         if not COMPOSE_RE.fullmatch(c):
             raise CliError(f"Ungültiges --compose '{c}' (erwartet projekt=/pfad)")
+    if a.no_shell and not a.ops:
+        raise CliError("--no-shell benötigt --ops")
     if a.compose and not a.ops:
         raise CliError("--compose benötigt --ops")
     interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.yes
@@ -1064,7 +1261,7 @@ def cmd_add(a) -> int:
         raise CliError(firewall_help(state, mcp_ip(), ip))
     with root_session(ip, vmid, name, a.host_fingerprint) as (remote, scanned):
         step(3, 5, "Zugriff festlegen")
-        ops, compose, protect = choose_access(a, remote, config, old, interactive)
+        ops, shell, compose, protect, left_open = choose_access(a, remote, config, old, interactive)
         deny_logs = a.deny_logs or bool(old.get("deny_logs"))  # --yes must never lift an existing lock
         # Journal access needs an answer in the wizard: before it existed, deny_logs=False only meant Compose logs
         journal = old.get("journal") is True and not deny_logs
@@ -1077,11 +1274,10 @@ def cmd_add(a) -> int:
         if interactive:
             print("\n" + box([
                 paint(f"CT {vmid} ({name})", "bold"),
-                "  Rechte     " + ("Wartung" if ops else "Diagnose"),
+                "  Rechte     " + level_name(ops, shell),
                 *([f"  Compose    {', '.join(compose) or '–'}"] if ops else []),
                 "  Logs       " + ("gesperrt" if deny_logs else "lesbar"),
-                *[f"  {'Gesperrt' if i == 0 else '        '}   {p}" for i, p in enumerate(protect)],
-                *([] if protect else ["  Gesperrt   –"]),
+                f"  Gesperrt   {len(protect)} Ordner",
                 paint("  Angelegt   " + ("Benutzer ai-ops und ai-broker" if ops else "Benutzer ai-ops"), "dim"),
             ], "cyan"))
             if not ask(f"{paint('?', 'yellow', 'bold')} So einrichten? [J/n] ", default_yes=True):
@@ -1098,6 +1294,8 @@ def cmd_add(a) -> int:
             args += ["--ops", "--broker-pubkey", (CONFIG_DIR / "broker_key.pub").read_text().strip()]
             for n, d in compose.items():
                 args += ["--compose", f"{n}={d}"]
+        if not shell:
+            args.append("--no-shell")
         if deny_logs:
             args.append("--deny-logs")
         elif journal:
@@ -1118,13 +1316,15 @@ def cmd_add(a) -> int:
         "snapshot_before_change": bool(old.get("snapshot_before_change", False)),
         "compose": dict(compose) if ops else {},
         "protect_paths": list(protect),
+        "shell": shell,
+        "open_paths": left_open,
     }}))
     ok("Freigabe auf dem Gateway gespeichert")
     rc = cmd_check(argparse.Namespace(vmid=vmid, all=False))
     print("\n" + box([
         paint(f"✓ CT {vmid} ({name}) ist verbunden", "green", "bold") if rc == 0
         else paint(f"! CT {vmid} ({name}) eingetragen, Prüfung fehlgeschlagen", "yellow", "bold"),
-        "  Rechte     " + ("Wartung" if ops else "Diagnose"),
+        "  Rechte     " + level_name(ops, shell),
         f"  Gesperrt   {len(protect)} Ordner",
         "",
         paint(f"  Ändern     pve-mcp add {vmid}", "dim"),
@@ -1154,17 +1354,31 @@ def run_capped(args: list[str], data: bytes, timeout: int, limit: int = BROKER_R
             proc.wait()
 
 
+def new_open_folders(out: str, entry: dict) -> list[str]:
+    """Folders ai-ops can enter although nobody decided that: a new app, a new mount or a lost lock."""
+    known = {p for p in entry.get("open_paths") or [] if isinstance(p, str)}
+    compose = list(valid_compose(entry.get("compose")).values())
+    paths = [line[2:] for line in out.splitlines() if line.startswith("O\t") and SAFE_PATH_RE.fullmatch(line[2:])]
+    new: list[str] = []
+    for p in sorted(set(paths)):
+        if not any(p == k or p.startswith(k + "/") for k in [*known, *new]) and not any(blocks_compose(p, c) for c in compose):
+            new.append(p)
+    return new[:50]
+
+
 def check_one(vmid: str, entry: dict) -> dict:
     ip = str(entry.get("host", ""))
     res = {"ts": now_iso(), "host": ip, "tcp22": tcp22(ip), "ssh": "-", "broker": "-"}
     kh = CONFIG_DIR / "ct_known_hosts"
+    shell = entry.get("shell") is not False
     if res["tcp22"] == "ok":
-        try:
-            p = subprocess.run(ssh_args(CONFIG_DIR / "ai_ops_key", "ai-ops", ip, kh) + ["true"],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-            res["ssh"] = "ok" if p.returncode == 0 else f"fail rc={p.returncode}"
-        except subprocess.TimeoutExpired:
-            res["ssh"] = "timeout"
+        if shell:
+            dirs = [d for d in valid_compose(entry.get("compose")).values()]
+            script = f"sh -c {shlex.quote(OPEN_SH)} sh " + " ".join(shlex.quote(d) for d in dirs)
+            rc, out = run_capped(ssh_args(CONFIG_DIR / "ai_ops_key", "ai-ops", ip, kh) + [script], b"", 60)
+            res["ssh"] = "ok" if rc == 0 else "timeout" if rc < 0 else f"fail rc={rc}"
+            if rc == 0:
+                res["new_open"] = new_open_folders(out.decode("utf-8", errors="replace"), entry)
         if entry.get("access") == "ops":
             rc, out = run_capped(ssh_args(CONFIG_DIR / "broker_key", "ai-broker", ip, kh), b'{"verb":"check"}\n', 60)
             try:
@@ -1180,7 +1394,7 @@ def check_one(vmid: str, entry: dict) -> dict:
                 # The broker runs in the CT: its text must not control the admin's terminal
                 why = data.get("failures") or data.get("error") or f"rc={rc}"
                 res["broker_failures"] = printable(json.dumps(why, ensure_ascii=False) if not isinstance(why, str) else why)[:500]
-    res["ok"] = res["tcp22"] == "ok" and res["ssh"] == "ok" and res["broker"] in ("ok", "-")
+    res["ok"] = res["tcp22"] == "ok" and res["ssh"] == ("ok" if shell else "-") and res["broker"] in ("ok", "-")
     return res
 
 
@@ -1223,6 +1437,9 @@ def check_line(vmid: str, entry: dict, r: dict, color: bool) -> str:
     head = paint("✓", "green", "bold", on=color) if r["ok"] else paint("✗", "red", "bold", on=color)
     line = (f"{head} CT {vmid} ({printable(str(entry.get('name') or '?'))})  {printable(str(r['host']))}  "
             f"TCP:22 {mark(r['tcp22'], color)}  SSH {mark(r['ssh'], color)}  Broker {mark(r['broker'], color)}")
+    if r.get("new_open"):
+        line += "\n    " + paint(f"! Für die KI lesbar, aber nicht entschieden: {printable(', '.join(r['new_open']))[:300]}"
+                                 f"  →  pve-mcp add {vmid}", "yellow", on=color)
     if r.get("broker_failures"):
         line += "\n    " + paint(f"! {printable(str(r['broker_failures']))[:500]}", "yellow", on=color)
     return line
@@ -1286,6 +1503,8 @@ def build_rows(guests: list[dict] | None, ips: dict, targets: dict, status: dict
             "protect": len(t.get("protect_paths") or []) if t else None,
             "last_check": s.get("ts"),
             "last_audit": au,
+            "shell": t.get("shell") is not False,
+            "new_open": len(s.get("new_open") or []) if t else 0,
         })
     return rows
 
@@ -1305,7 +1524,7 @@ def render_table(rows: list[dict], color: bool) -> str:
             (r["name"], ()),
             (r["ip"] or "-", () if r["ip"] else ("dim",)),
             (r["pve"], {"running": ("green",), "fehlt": ("red", "bold")}.get(r["pve"], ("dim",))),
-            (r["access"], {"ops": ("green", "bold"), "unprivileged": ("cyan",)}.get(r["access"], ("dim",))),
+            (r["access"] if r["shell"] else "ops, ohne Shell", {"ops": ("green", "bold"), "unprivileged": ("cyan",)}.get(r["access"], ("dim",))),
             badge(r["ssh"]),
             badge(r["broker"]),
             ("-", ("dim",)) if prot is None else (str(prot), ("yellow", "bold")) if prot else ("0", ("dim",)),
@@ -1329,7 +1548,9 @@ def status_footer(rows: list[dict], color: bool) -> str:
     connected = n_ops + n_unpriv
     return (f"{paint(str(len(rows)), 'bold', on=color)} LXCs gesamt  •  "
             f"{paint(str(connected), 'green', 'bold', on=color)} verbunden ({n_ops} ops, {n_unpriv} unprivileged)  •  "
-            f"{paint(str(len(rows) - connected), 'dim', on=color)} isoliert")
+            f"{paint(str(len(rows) - connected), 'dim', on=color)} isoliert"
+            + "".join("\n" + paint(f"! CT {r['vmid']}: {r['new_open']} neue Ordner sind für die KI lesbar  →  pve-mcp add {r['vmid']}",
+                                   "yellow", on=color) for r in rows if r["new_open"]))
 
 
 def cmd_status(a) -> int:
@@ -2241,18 +2462,51 @@ def selftest() -> int:
         print("[PASS] 13. upsert_env, PBS-Drop-in, token-help (PBS), pbs_config_state & Anti-SSRF (PBS_HOST)")
 
         # 14. Wizard: scan parsing, lock suggestions, Compose conflicts, menu
-        scan = ("D\t0\t755\t1\t\t/opt/vault\nD\t0\t755\t\t\t/opt/web\nD\t0\t700\t1\t\t/opt/private\nD\t1000\t755\t\t\t/home/max\n"
-                "D\t0\t755\t\t\t/mnt/My Photos\nD\t65534\t755\t\t\t/mnt/nas\nD\t0\t755\t1\t\t/opt/app\nD\t0\t755\t\t\t/opt/old\n"
-                "D\t0\t755\t\t\t/opt/app/library\nD\t0\t755\t\t\t/opt/app/config\nD\t0\t777\t\t1\t/opt/app/cache\n"
-                'D\t0\t755\t\t\t/opt/bad"x\nD\tx\t755\t\t\t/opt/bad2\nC\t1\t/opt/app\nC\t\t/root/x\nssh: noise\n')
-        fo, co = parse_scan(scan)
-        assert len(fo) == 11 and co == {"/opt/app": True, "/root/x": False}, (fo, co)
-        items, locked, warns = folder_choices(fo, ["/mnt/My Photos", "/mnt/nas", "/mnt/gone"], ["/opt/old"], ["/opt/app"])
-        assert [p for p, _ in items] == ["/home/max", "/mnt/My Photos", "/opt/app/cache", "/opt/app/config", "/opt/app/library", "/opt/old", "/opt/private", "/opt/vault", "/opt/web"], items
-        assert dict(items)["/opt/private"].endswith("schon durch Linux-Rechte geschützt"), items
-        assert {items[i][0] for i in locked} == {"/home/max", "/mnt/My Photos", "/opt/app/cache", "/opt/app/library",
-                                                  "/opt/old", "/opt/private", "/opt/vault"}, locked
-        assert len(warns) == 3 and all(any(p in w for w in warns) for p in ("/mnt/nas", "/mnt/gone", "/opt/app")), warns
+        def d(path, uid=0, mode=755, secret="", must="", nolock="", kind=""):
+            return f"D\t{uid}\t{mode}\t{secret}\t{must}\t{nolock}\t{kind}\t{path}\n"
+        scan = parse_scan(
+            d("/opt/vault", secret="1") + d("/opt/web") + d("/opt/private", mode=700) + d("/home/max", uid=1000)
+            + d("/mnt/My Photos", kind="photos") + d("/mnt/nas", uid=65534, nolock="1") + d("/opt/old")
+            + d("/opt/immich") + d("/opt/immich/library") + d("/opt/immich/postgres", uid=999, mode=700)
+            + d("/opt/immich/cache", mode=777, must="1") + d("/opt/immich/cache") + d("/opt/web/sub") + d("/var/lib/mysql")
+            + d('/opt/bad"x') + d("/opt/bad2", uid="x") + "C\t1\t/opt/immich\nC\t\t/root/x\nssh: noise\n"
+            "A\tghcr.io/immich-app/immich-server:release\nA\tevil\x1b[2J\n"
+            "M\tghcr.io/immich-app/immich-server:release\t/data\t/opt/immich/library\n"
+            "M\tghcr.io/immich-app/postgres:14\t/var/lib/postgresql/data\t/opt/immich/postgres\n")
+        assert len(scan["folders"]) == 13 and scan["compose"] == {"/opt/immich": True, "/root/x": False}, scan
+        assert find_apps(scan) == ["Immich"] and len(scan["images"]) == 1, scan["images"]
+        items, locked, warns, unlockable = folder_choices(scan, ["/mnt/My Photos", "/mnt/nas", "/mnt/gone"], ["/opt/old"], ["/opt/immich"])
+        assert len(locked) == len(items), "when in doubt a folder is locked"
+        what = dict(items)
+        assert what["/opt/immich/library"] == what["/mnt/My Photos"] == "Fotos und Videos", what
+        assert what["/opt/immich/postgres"].startswith("Datenbank, schon") and what["/var/lib/mysql"] == "Datenbank", what
+        assert "muss" in what["/opt/immich/cache"] and "/opt/immich" not in what and "/opt/web/sub" not in what, what
+        assert unlockable == ["/mnt/nas"] and len(warns) == 1 and "/mnt/gone" in warns[0], (unlockable, warns)
+        items, locked, _, _ = folder_choices(scan, [], ["/opt/old"], [], ["/opt/web", "/opt/old"])
+        assert {p for i, (p, _) in enumerate(items) if i not in locked} == {"/opt/web"}, "only the earlier decision stays open"
+        assert "/opt/immich" in dict(items) and "/opt/immich/library" not in dict(items), items
+        for image, dest, want in (("jellyfin/jellyfin", "/config", "Einstellungen und Konten"), ("jellyfin/jellyfin", "/media", "photos"),
+                                  ("vaultwarden/server:latest", "/data", "Passwort-Tresor"), ("mariadb:11", "/var/lib/mysql", "db"),
+                                  ("ghcr.io/x/thing:1", "/x", "Daten von thing"), ("immich-server", "/etc/x", "Daten von Immich")):
+            assert docker_content(image, dest) == want, (image, dest, docker_content(image, dest))
+        assert "Immich erkannt" in summary_lines(["Immich"], True, True, {"immich": "/opt/immich"}, [("/x", "Fotos")])[0]
+        entry = {"open_paths": ["/opt/web"], "compose": {"immich": "/opt/immich"}}
+        out = "O\t/opt/web\nO\t/opt/web/a\nO\t/opt/immich\nO\t/opt/immich/new\nO\t/srv/x\nO\t/srv/x/y\nO\tbad\nnoise\n"
+        assert new_open_folders(out, entry) == ["/opt/immich/new", "/srv/x"], new_open_folders(out, entry)
+        # An answer is needed for a readable folder that cannot be locked: maintenance without own commands
+        quiet = argparse.Namespace(ops=True, no_shell=False, compose=[], protect=[])
+        raw = d("/mnt/nas", uid=65534, nolock="1") + d("/opt/web")
+        with contextlib.redirect_stdout(io.StringIO()):
+            acc = choose_access(quiet, lambda *_: (0, raw), {}, {}, False)
+            assert acc == Access(True, False, {}, ["/opt/web", "/mnt/nas"], []), acc
+            quiet.ops = False
+            acc = choose_access(quiet, lambda *_: (0, raw), {}, {}, False)
+            assert acc.shell and acc.left_open == ["/mnt/nas"], acc
+            try:
+                choose_access(quiet, lambda *_: (0, raw), {}, {"access": "ops", "shell": False}, False)
+                raise AssertionError("--yes turned fixed actions into a shell")
+            except CliError:
+                pass
         assert blocks_compose("/opt/app", "/opt/app") and blocks_compose("/opt", "/opt/app") and not blocks_compose("/opt/app/library", "/opt/app")
         assert overlaps("/opt", "/opt/app") and overlaps("/opt/app/x", "/opt/app") and not overlaps("/opt/app2", "/opt/app")
         assert compose_names(["/opt/app", "/srv/app", "/srv/x y"], {"main": "/srv/app", "gone": "/z"}) == \
@@ -2364,6 +2618,7 @@ def main(argv=None) -> int:
     s.add_argument("vmid", type=int, nargs="?", metavar="VMID", help=vmid_help + " (ohne Angabe: Auswahlliste)")
     s.add_argument("--ops", action="store_true", help="Wartung erlauben: Dienste neu starten, Updates, Docker Compose")
     s.add_argument("--protect", action="append", default=[], metavar="ORDNER", help="Ordner für die KI sperren (mehrfach möglich)")
+    s.add_argument("--no-shell", action="store_true", help="Nur feste Wartungsaktionen, keine eigenen Befehle (mit --ops)")
     s.add_argument("--compose", action="append", default=[], metavar="NAME=ORDNER",
                    help="Compose-Projekt freigeben, nur mit --ops (mehrfach möglich)")
     s.add_argument("--deny-logs", action="store_true", help="System-Journal und Compose-Logs für die KI sperren (Logdateien in Ordnern mit --protect sperren)")

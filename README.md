@@ -26,7 +26,9 @@ You decide per container what the AI may do:
 |---|---|---|---|
 | Not connected | | See status, metrics and backups only | Is `media` covered by a backup? |
 | `unprivileged` | Diagnose | Also run commands as a normal user, without root, and read the system log if you allow it | Why is the disk in `web` full? |
-| `ops` | Wartung | Also restart services, install and repair updates, find large folders, free disk space and manage Docker Compose | Restart the stack in `app` |
+| `ops` | Wartung | Everything from Diagnose, plus restart services, install and repair updates, find large folders, free disk space and manage Docker Compose | Restart the stack in `app` |
+
+A fourth choice, `Nur feste Aktionen` (`ops, ohne Shell`), allows the maintenance actions but no commands of the AI's own. Use it for containers with storage that cannot be locked, for example a NAS share.
 
 `pve-mcp status` shows who has access to what. The overview also appears whenever you open a root shell on the gateway:
 
@@ -136,7 +138,7 @@ install -m 0644 server.py /opt/proxmox-mcp/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
 ln -sf /usr/local/sbin/pve-mcp /usr/bin/pve-mcp   # `pct enter` has no /usr/local/sbin in PATH
-install -m 0644 proxmox-mcp.service /etc/systemd/system/
+install -m 0644 proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer /etc/systemd/system/
 install -m 0640 env.example /etc/proxmox-mcp/env
 # Show the container overview in every new root shell
 grep -qs 'pve-mcp status' /root/.bashrc || echo '[[ $- == *i* ]] && timeout --foreground 10 pve-mcp status' >> /root/.bashrc
@@ -190,7 +192,7 @@ If Proxmox uses its own certificate, for example from Let's Encrypt, put the CA 
 
 ```bash
 systemctl daemon-reload
-systemctl enable --now proxmox-mcp.service
+systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
 pve-mcp doctor
 ```
 
@@ -235,11 +237,20 @@ Then ask your AI to list the Proxmox nodes. Monitoring now works for the whole c
 pve-mcp add
 ```
 
-The container must be an unprivileged Debian or Ubuntu LXC with `openssh-server`. The wizard shows one line to paste into the container's root console. Compare the fingerprint, then choose what the AI may do:
+The container must be an unprivileged Debian or Ubuntu LXC with `openssh-server`. The wizard shows one line to paste into the container's root console. Compare the fingerprint. The wizard then looks at the container, recognizes the apps in it and proposes what to allow and what to lock. Press Enter to accept, or choose `Selbst anpassen` to decide on every folder:
 
-<img src="assets/wizard.svg" width="760" alt="The pve-mcp add wizard asks for the access level and suggests folders to lock">
+<img src="assets/wizard.svg" width="760" alt="The pve-mcp add wizard recognizes Immich, locks photos, database and passwords and asks whether to accept">
 
-Mounted storage, home directories and folders with readable secrets are preselected. Folders marked `□ offen` keep their normal Linux permissions. The wizard also asks whether the AI may read the logs of this container. Choose `Nein` if they contain credentials or private data. To change or unlock something later, run the wizard again for the same container.
+**When in doubt, a folder is locked.** Updates, restarts and Compose logs work without reading it. The wizard finds folders in four ways:
+
+- **Docker** reports which folders each app really uses, also when the Compose file only says `${UPLOAD_LOCATION}`.
+- **A list of known apps** such as Immich, Nextcloud, Paperless, Vaultwarden and Jellyfin explains what is in them. It also covers installations without Docker. An app that is not on the list is locked all the same.
+- **File endings** are counted to recognize photos, documents or databases. No file is opened, and no file name leaves the container.
+- **Storage** mounted from the host or a NAS. If it cannot be locked inside the container, the wizard proposes `Nur feste Aktionen`.
+
+The gateway checks once a day whether new folders have appeared that nobody has decided on. `pve-mcp status` then tells you to run `pve-mcp add` again.
+
+The wizard also asks whether the AI may read the logs of this container. Choose `Nein` if they contain credentials or private data. To change or unlock something later, run the wizard again for the same container.
 
 <details>
 <summary>What happens in the background</summary>
@@ -277,7 +288,7 @@ pve-mcp add 121 --ops --compose app=/opt/app --protect /opt/secret --yes
 ```
 
 - The folder of a managed Compose project cannot be locked as a whole, but its subfolders can. The wizard preselects those that usually hold user data or a database, for example `library` and `postgres` of Immich. `.env`, `*.key` and `*.pem` files are locked individually, up to two levels deep.
-- Bind mounts owned by a host user cannot be locked from inside the container. The wizard warns you. Use host permissions instead.
+- Bind mounts owned by a host user, NFS and SMB shares and ZFS datasets without ACLs cannot be locked from inside the container. The wizard then proposes access without a shell. With `--yes` this happens only together with `--ops`, otherwise it prints a warning. `--no-shell` chooses it directly.
 - `--ip 198.51.100.10` helps if discovery fails, `--deny-logs` locks the system journal and Compose logs for the AI. `--yes` never grants more log access than before: only the wizard opens the journal or lifts a lock.
 - Privileged LXCs, the gateway itself and entries marked `none` are rejected.
 - If the final check fails, the entry is already saved. Fix the connection and repeat `pve-mcp check 110`.
@@ -409,6 +420,8 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 
 **Folder locks are enforced by Linux.** Enrollment rejects symlinks, paths owned by `ai-ops` and parent directories writable by that account. It applies `setfacl -m u:ai-ops:---` to each protected path and tests read denial. Protect alternate paths to the same data separately.
 
+**No detour over the network.** A locked database folder is useless if the AI can log in to the database. Inside the container `ai-ops` is therefore cut off from Docker networks and from the usual database ports (`ai-ops-firewall.service`, nftables). Other ports on `localhost` stay reachable for health checks. Bridges with a name of their own and databases on unusual ports are not covered. Passwords written directly into a Compose file make the file unreadable for `ai-ops`.
+
 **Log access is a choice per container.** If you answer yes in the wizard, `ai-ops` joins the group `systemd-journal` and can read the journal of its own container, but not the one of the host. Containers connected before this question existed keep their Compose logs, the journal stays locked until you answer it. Logs can contain credentials and personal data that the redaction does not recognize, and they are sent to your AI provider. Through `run_in_container` the AI can read the journal in any encoding, so there the redaction is no barrier. `deny_logs` covers the journal, Compose logs and the log lines of `restart_service`. It does not cover log files that every user can read, such as `/var/log/dpkg.log` or the log folder of an app: lock those with `--protect`.
 
 **Commands have limits.** The forced command `ai-ops-exec` attempts `ulimit -u 64` after the UID switch, applies a 60-second timeout with a 5-second kill grace period and attempts stray-process cleanup. The gateway also bounds capture and serializes work per VMID.
@@ -463,7 +476,7 @@ python3 tests/selfcheck.py --live   # Offline suite + gateway HTTPS checks (29 t
 | **Server · 16** | UPID validation, PBS monitoring, partial backup results, PCI and guest device fields, SMART disk validation, journal filtering and permission denial, disk growth trend, snapshot reuse and job replies |
 | **Installer · 3** | `install.sh` copies existing files and writes every required setting, firewall rule for listed clients, all clients and invalid input, temporary key handling |
 | **Live** | Missing bearer rejection, MCP initialization, exact 29-tool inventory + annotations, monitoring & RRD calls, invalid VMID/UPID and unenrolled shell denial, 3 prompts and 2 resources (`audit://recent`, `targets://policy`) |
-| **Container · 12** | Real `enroll-ct.sh`, SSH and broker: user rights, locked home, process cleanup with parallel connections, journal consent and its withdrawal, crash loop, protected units, bind mounts, cleanup, package repair, locked data folders in a Compose project, jobs, downgrade and uninstall. Not covered: Docker and the Proxmox API |
+| **Container · 15** | Real `enroll-ct.sh`, SSH and broker: user rights, locked home, process cleanup with parallel connections, journal consent and its withdrawal, crash loop, protected units, bind mounts, cleanup, package repair, locked data folders in a Compose project, jobs, app detection, network guard, access without a shell, downgrade and uninstall. Not covered: Docker and the Proxmox API |
 
 `container_test.py` never runs on your Proxmox host or a real container. It needs a Linux machine or WSL with systemd and `apt install systemd-container debootstrap debian-archive-keyring`. The first run downloads the base images to `/var/cache/proxmox-mcp-test` (about 640 MB). `--keep` leaves the containers running for debugging.
 
@@ -474,7 +487,7 @@ Run `--live` on the gateway with access to `bearer` and `mcp-ca.crt`. It uses lo
 | Location | Role |
 |---|---|
 | [install.sh](install.sh) | Creates and sets up the gateway container from the Proxmox host |
-| [server.py](server.py) · [service](proxmox-mcp.service) · [filter](proxmox-mcp-filter) | HTTPS gateway, systemd credentials and nftables |
+| [server.py](server.py) · [service](proxmox-mcp.service) · [daily check](proxmox-mcp-check.timer) · [filter](proxmox-mcp-filter) | HTTPS gateway, systemd credentials and nftables |
 | [pve-mcp](pve-mcp) · [enroll-ct.sh](enroll-ct.sh) · [ct-ops-broker](ct-ops-broker) | Gateway CLI, target installer and privileged maintenance |
 | [env.example](env.example) · [targets.example.json](targets.example.json) | Gateway configuration and per-VMID policy |
 | [tests/selfcheck.py](tests/selfcheck.py) | Offline and live verification |

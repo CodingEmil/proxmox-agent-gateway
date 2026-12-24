@@ -16,6 +16,7 @@ BROKER_PUBKEY=""
 ENABLE_OPS=0
 DENY_LOGS=0
 ALLOW_JOURNAL=0
+NO_SHELL=0
 UNINSTALL=0
 REMOVE_ENROLL_KEY=0
 PROTECT_PATHS=()
@@ -49,6 +50,7 @@ while [[ $# -gt 0 ]]; do
     --ops) ENABLE_OPS=1; shift ;;
     --deny-logs) DENY_LOGS=1; shift ;;
     --allow-journal) ALLOW_JOURNAL=1; shift ;;
+    --no-shell) NO_SHELL=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --remove-enroll-key) REMOVE_ENROLL_KEY=1; shift ;;
     *) die "Unbekanntes Argument: $1" ;;
@@ -56,6 +58,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$DENY_LOGS" -eq 1 ]] && ALLOW_JOURNAL=0
+if [[ "$NO_SHELL" -eq 1 && "$ENABLE_OPS" -eq 0 ]]; then
+  die "--no-shell ohne --ops ergibt einen Zugang ohne jede Funktion."
+fi
 
 if [[ $EUID -ne 0 ]]; then
   die "enroll-ct.sh muss als root im Ziel-LXC laufen."
@@ -95,11 +100,18 @@ remove_broker() {
   rm -rf /usr/local/sbin/ct-ops-broker /etc/ct-ops-broker /etc/sudoers.d/ai-broker /var/lib/ct-ops-broker
 }
 
+remove_firewall() {
+  systemctl disable --now ai-ops-firewall.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/ai-ops-firewall.service /usr/local/sbin/ai-ops-firewall
+  if command -v nft >/dev/null 2>&1; then nft delete table inet ai_ops_guard 2>/dev/null || true; fi
+}
+
 if [[ "$UNINSTALL" -eq 1 ]]; then
   banner "Container-Deinstallation"
   msg_info "Entferne Zugänge ai-ops / ai-broker ..."
   remove_user ai-ops
   remove_broker
+  remove_firewall
   rm -rf /usr/local/sbin/ai-ops-exec /etc/security/limits.d/ai-ops.conf /etc/systemd/logind.conf.d/ai-ops.conf
   msg_ok "Wrapper, Broker, sudoers, Limits und logind-Konfiguration entfernt"
   for deny_file in /etc/cron.deny /etc/at.deny; do
@@ -128,6 +140,7 @@ MISSING=()
 command -v sshd >/dev/null 2>&1 || MISSING+=(openssh-server)
 command -v setfacl >/dev/null 2>&1 || MISSING+=(acl)
 command -v pkill >/dev/null 2>&1 || MISSING+=(procps)
+if [[ "$NO_SHELL" -eq 0 ]]; then command -v nft >/dev/null 2>&1 || MISSING+=(nftables); fi
 if [[ "$ENABLE_OPS" -eq 1 ]]; then
   command -v sudo >/dev/null 2>&1 || MISSING+=(sudo)
   command -v python3 >/dev/null 2>&1 || MISSING+=(python3)
@@ -238,8 +251,54 @@ install_authorized_key() {
   chown root:root "$home/.ssh/authorized_keys"
   chmod 0644 "$home/.ssh/authorized_keys"
 }
-install_authorized_key ai-ops "$(printf 'from="%s",restrict,command="/usr/local/sbin/ai-ops-exec" %s' "$MCP_IP" "$AI_PUBKEY")"
-msg_ok "ai-ops-exec + authorized_keys (from=$MCP_IP, restrict) installiert"
+if [[ "$NO_SHELL" -eq 1 ]]; then
+  # The user stays: the broker uses it to check what an unprivileged user could reach
+  rm -rf -- /home/ai-ops/.ssh
+  remove_firewall
+  msg_ok "Kein Shell-Zugang: nur feste Wartungsaktionen"
+else
+  # A folder lock does not help if ai-ops can simply ask the database behind it. Loopback stays open for health checks.
+  # nft sees the UID as this container does. After=docker: only the order, the rules match names and need no interface.
+  cat <<EOF > /usr/local/sbin/ai-ops-firewall
+#!/usr/sbin/nft -f
+table inet ai_ops_guard
+delete table inet ai_ops_guard
+table inet ai_ops_guard {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    meta skuid != $(id -u ai-ops) return
+    oifname "docker*" counter reject
+    oifname "br-*" counter reject
+    oifname "podman*" counter reject
+    oifname "cni*" counter reject
+    tcp dport { 1433, 3306, 5432, 5984, 6379, 8086, 9200, 11211, 27017 } counter reject
+  }
+}
+EOF
+  chmod 0755 /usr/local/sbin/ai-ops-firewall
+  cat <<'EOF' > /etc/systemd/system/ai-ops-firewall.service
+[Unit]
+Description=Keep ai-ops away from Docker networks and databases
+After=nftables.service
+PartOf=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/ai-ops-firewall
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable ai-ops-firewall.service >/dev/null 2>&1 || true
+  systemctl restart ai-ops-firewall.service \
+    || die "Die Netzwerk-Sperre für ai-ops lässt sich nicht einrichten. Wähle im Assistenten den Zugang ohne Shell (Nur feste Aktionen)."
+  msg_ok "Netzwerk-Sperre: ai-ops erreicht keine Docker-Netze und Datenbanken"
+
+  install_authorized_key ai-ops "$(printf 'from="%s",restrict,command="/usr/local/sbin/ai-ops-exec" %s' "$MCP_IP" "$AI_PUBKEY")"
+  msg_ok "ai-ops-exec + authorized_keys (from=$MCP_IP, restrict) installiert"
+fi
 
 msg_info "Setze ACL-Ordnerschutz ..."
 for ppath in "${PROTECT_PATHS[@]}"; do
@@ -248,6 +307,11 @@ for ppath in "${PROTECT_PATHS[@]}"; do
   fi
   if [[ -L "$ppath" ]]; then
     die "Geschützter Pfad darf kein Symlink sein: $ppath"
+  fi
+  if [[ "$NO_SHELL" -eq 1 ]]; then
+    # Without a shell nobody can read the folder as ai-ops. The ACL is a second line of defence, if the file system has it.
+    if setfacl -m u:ai-ops:--- "$ppath" 2>/dev/null; then msg_ok "Gesperrt: $ppath"; else msg_ok "Gesperrt (kein Shell-Zugang): $ppath"; fi
+    continue
   fi
   if [[ "$(stat -c '%U' "$ppath")" == "ai-ops" ]]; then
     die "$ppath gehört ai-ops (ACLs sperren den Eigentümer nicht!)"
@@ -275,7 +339,7 @@ done
 
 for ppath in "${UNPROTECT_PATHS[@]}"; do
   if [[ -e "$ppath" && ! -L "$ppath" ]]; then
-    setfacl -x u:ai-ops "$ppath"
+    setfacl -x u:ai-ops "$ppath" 2>/dev/null || true
     msg_ok "Sperre aufgehoben: $ppath"
   fi
 done
@@ -306,14 +370,15 @@ EOF
 
   # Secret-sweep compose dirs + write /etc/ct-ops-broker/config.json
   install -d -m 0755 -o root -g root /etc/ct-ops-broker
-  python3 - "$ENABLE_OPS" "$DENY_LOGS" "$ALLOW_JOURNAL" "$(printf '%s\n' "${PROTECT_PATHS[@]}")" "$(printf '%s\n' "${COMPOSE_ENTRIES[@]}")" <<'PY'
-import json, os, subprocess, sys
+  python3 - "$ENABLE_OPS" "$DENY_LOGS" "$ALLOW_JOURNAL" "$NO_SHELL" "$(printf '%s\n' "${PROTECT_PATHS[@]}")" "$(printf '%s\n' "${COMPOSE_ENTRIES[@]}")" <<'PY'
+import json, os, re, subprocess, sys
 ops_enabled = sys.argv[1] == "1"
 deny_logs = sys.argv[2] == "1"
 journal = sys.argv[3] == "1"
-protect = [p for p in sys.argv[4].split("\n") if p]
+shell = sys.argv[4] != "1"
+protect = [p for p in sys.argv[5].split("\n") if p]
 compose = {}
-for item in sys.argv[5].split("\n"):
+for item in sys.argv[6].split("\n"):
     if "=" in item:
         k, v = item.split("=", 1)
         compose[k] = v
@@ -323,10 +388,17 @@ for item in sys.argv[5].split("\n"):
              "(", "-name", ".env", "-o", "-name", ".env.*", "-o", "-name", "*.key", "-o", "-name", "*.pem", ")"],
             text=True,
         )
+        # Many Compose files carry the password itself instead of ${DB_PASSWORD}
+        for f in ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"):
+            f = os.path.join(v, f)
+            if os.path.isfile(f):
+                with open(f, encoding="utf-8", errors="replace") as fh:
+                    if re.search(r"(?im)^[^#\n]*(passw|passphrase|secret|token|api_?key|_key)[a-z0-9_]*[\"']?[ \t]*[:=][ \t]*[\"']?[^\s$\"'{]", fh.read()):
+                        out += f + "\n"
         for sf in out.splitlines():
             if sf.strip():
                 subprocess.run(["setfacl", "-m", "u:ai-ops:---", sf.strip()], check=False)
-cfg = {"ops_enabled": ops_enabled, "deny_logs": deny_logs, "journal": journal, "protect_paths": protect, "compose": compose}
+cfg = {"ops_enabled": ops_enabled, "deny_logs": deny_logs, "journal": journal, "shell": shell, "protect_paths": protect, "compose": compose}
 with open("/etc/ct-ops-broker/config.json", "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, indent=2)
 os.chmod("/etc/ct-ops-broker/config.json", 0o644)

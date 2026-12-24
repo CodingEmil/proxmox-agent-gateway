@@ -483,7 +483,7 @@ def run_log_consent_test():
 
     def flags(flag, old, picked=None, journal=None):
         """Log flags passed on: run `pve-mcp add` up to the enrollment script. picked: menu answer, None = --yes."""
-        args = argparse.Namespace(vmid=110, ip=None, compose=[], protect=[], ops=False, yes=picked is None,
+        args = argparse.Namespace(vmid=110, ip=None, compose=[], protect=[], ops=False, no_shell=False, yes=picked is None,
                                   deny_logs=flag, host_fingerprint=None)
         enroll, menu = mock.Mock(side_effect=Reached), mock.Mock(return_value=picked)
         with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
@@ -491,7 +491,7 @@ def run_log_consent_test():
             for name, value in (("CONFIG_DIR", Path(td)), ("mcp_ip", lambda: "192.0.2.1"), ("tcp22", lambda _ip: "ok"),
                                 ("load_targets", lambda: {"containers": {"110": {"deny_logs": old, "journal": journal}} if old is not None else {}}),
                                 ("inspect_ct", lambda *_a: ("192.0.2.2", "web", {})), ("root_session", session),
-                                ("choose_access", lambda *_a: (False, {}, [])), ("ask", lambda *_a, **_k: True),
+                                ("choose_access", lambda *_a: (False, True, {}, [], [])), ("ask", lambda *_a, **_k: True),
                                 ("menu", menu), ("run_enroll_script", enroll)):
                 stack.enter_context(mock.patch.object(cli, name, value))
             stack.enter_context(mock.patch.object(sys, "stdin", mock.Mock(isatty=lambda: True)))

@@ -9,7 +9,7 @@ set -euo pipefail
 export LC_ALL=C.UTF-8
 
 TARBALL=https://github.com/CodingEmil/proxmox-agent-gateway/archive/refs/heads/master.tar.gz
-FILES=(server.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service)
+FILES=(server.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer)
 API_USER=ai-agent@pve
 PORT=8443
 OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
@@ -86,7 +86,7 @@ install -m 0644 server.py /opt/proxmox-mcp/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
 ln -sf /usr/local/sbin/pve-mcp /usr/bin/pve-mcp   # `pct enter` has no /usr/local/sbin in PATH
-install -m 0644 proxmox-mcp.service /etc/systemd/system/
+install -m 0644 proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer /etc/systemd/system/
 echo "[[ \$- == *i* ]] && timeout --foreground 10 pve-mcp status" >> /root/.bashrc
 rm -rf /root/proxmox-mcp-src
 
@@ -291,7 +291,7 @@ MCP_PORT=$PORT
 MCP_ALLOWED_HOSTS=$ip:$PORT,127.0.0.1:$PORT,localhost:$PORT
 MCP_ALLOWED_CLIENTS=$clients
 EOF
-  run "Dienst starten" ct systemctl enable --now proxmox-mcp.service
+  run "Dienst starten" ct systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
   DONE=1
 
   for i in {1..10}; do

@@ -250,6 +250,11 @@ def journal_allowed(cfg: dict) -> bool:
     return cfg.get("journal") is True and not cfg.get("deny_logs", False)
 
 
+def has_shell(cfg: dict) -> bool:
+    """False: the admin chose fixed actions only, so ai-ops has no key."""
+    return cfg.get("shell") is not False
+
+
 def parent_chain(path: str) -> list[str]:
     parents = []
     cur = os.path.dirname(path)
@@ -287,7 +292,7 @@ def find_compose_file(compose_dir: str) -> str | None:
     return None
 
 
-def check_compose_safety(compose_dir: str) -> tuple[bool, str]:
+def check_compose_safety(compose_dir: str, shell: bool = True) -> tuple[bool, str]:
     ok, reason = check_dir_safe_for_ai_ops(compose_dir)
     if not ok:
         return False, f"compose_dir_unsafe: {reason}"
@@ -296,13 +301,14 @@ def check_compose_safety(compose_dir: str) -> tuple[bool, str]:
     if os.stat(compose_dir).st_uid != 0:
         return False, f"compose_dir_not_root_owned: {compose_dir}"
 
+    # Without a shell nobody acts as ai-ops, so its write access inside the folder does not matter.
     # Folders ai-ops cannot enter (locked photos, private database) are skipped: nothing in them is reachable.
     # A folder it can enter but not list still makes find fail, so that stays refused.
     rc_f, out_f, err_f = run_cmd(
         ["runuser", "-u", AI_USER, "--", "find", compose_dir, "-xdev",
          "(", "-writable", "-o", "-user", AI_USER, ")", "-print", "-quit",
          "-o", "-type", "d", "!", "-executable", "-prune"], timeout=10
-    )
+    ) if shell else (0, "", "")
     if rc_f != 0:
         return False, f"compose_writable_scan_failed (rc={rc_f}): {err_f.strip()[:100]}"
     if out_f.strip():
@@ -535,7 +541,7 @@ def _resolve_compose(cfg: dict, project: str) -> tuple[str, str, list[str]]:
     if not isinstance(project, str) or project not in (cfg.get("compose") or {}):
         raise PermissionError(f"Compose project '{project}' is not registered in container config")
     compose_dir = cfg["compose"][project]
-    ok_safe, reason = check_compose_safety(compose_dir)
+    ok_safe, reason = check_compose_safety(compose_dir, has_shell(cfg))
     if not ok_safe:
         raise PermissionError(f"Compose safety check failed (fail-closed): {reason}")
     compose_file = find_compose_file(compose_dir)
@@ -758,9 +764,15 @@ def handle_check(cfg: dict) -> dict:
         groups.remove("systemd-journal")
     if rc_g != 0 or len(groups) > 1:
         failures.append(f"{AI_USER} missing or has extra groups: {out_g.strip()}")
+    if cfg.get("shell") is True and run_cmd(["nft", "list", "table", "inet", "ai_ops_guard"], timeout=5)[0] != 0:
+        failures.append("network guard for ai-ops is not active (systemctl restart ai-ops-firewall)")
+    if not has_shell(cfg) and os.path.exists(f"/home/{AI_USER}/.ssh"):
+        failures.append(f"{AI_USER} has a key although shell access is off")
     for ppath in cfg.get("protect_paths", []):
         if not os.path.exists(ppath):
             failures.append(f"protect_path missing: {ppath}")
+            continue
+        if not has_shell(cfg):
             continue
         r_acl, out_acl, _ = run_cmd(["getfacl", "-p", ppath], timeout=5)
         if r_acl != 0 or f"user:{AI_USER}:---" not in out_acl:
@@ -769,7 +781,7 @@ def handle_check(cfg: dict) -> dict:
         if not ok_p:
             failures.append(f"unsafe parent for {ppath}: {reason}")
     for proj, cdir in (cfg.get("compose") or {}).items():
-        ok_c, reason = check_compose_safety(cdir)
+        ok_c, reason = check_compose_safety(cdir, has_shell(cfg))
         if not ok_c:
             failures.append(f"compose '{proj}': {reason}")
     return {"ok": len(failures) == 0, "failures": failures}
