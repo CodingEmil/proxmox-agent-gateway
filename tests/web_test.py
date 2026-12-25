@@ -917,8 +917,9 @@ def test_apps(b: Browser) -> None:
     for url in ("", "file:///etc/passwd", "http://a b", "tcp://x", "http://x\r\nHost: y", "gopher://x:1", "http://user:pw@x/"):
         assert b.post("/api/apps", name="App", url=url) == (400, "invalid"), url
     apps = server.ask_website("apps")["apps"]
-    assert len(apps) == 3
+    assert len(apps) == 3 and not any(a["checked"] for a in apps), "says nothing before the first look"
     server.ask_website("problems", group="apps", items=[server.watch.problem("app_down", str(apps[0]["id"]), name="App", url=apps[0]["url"], why="timeout")])
+    assert all(a["checked"] for a in b.call("/api/state")[1]["apps"])
     assert "does not answer" in server.get_open_problems()["problems"][0]["problem"]
     for app in apps:
         assert b.post("/api/apps", remove=app["id"]) == (200, None)

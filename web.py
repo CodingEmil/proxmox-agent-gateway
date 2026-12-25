@@ -265,7 +265,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS grants (vmid INTEGER, category TEXT, until REAL, PRIMARY KEY (vmid, category));
             CREATE TABLE IF NOT EXISTS problems (key TEXT PRIMARY KEY, grp TEXT, code TEXT, level TEXT, vmid INTEGER, params TEXT, first REAL);
             CREATE TABLE IF NOT EXISTS ignored (key TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS apps (id INTEGER PRIMARY KEY, name TEXT, url TEXT);
+            CREATE TABLE IF NOT EXISTS apps (id INTEGER PRIMARY KEY, name TEXT, url TEXT, added REAL);
             CREATE TABLE IF NOT EXISTS notes (n INTEGER PRIMARY KEY, vmid INTEGER, text TEXT, author TEXT, ts REAL);
             CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, name TEXT, sha256 TEXT, read_only INTEGER, created REAL, seen REAL);
         """)
@@ -566,6 +566,8 @@ class Store:
             if key not in ignored and row["level"] != "info":
                 self._record("problem-gone", row["vmid"], True, {"code": row["code"], "params": json.loads(row["params"])})
         self.setting("watched", str(int(now)))
+        if group == "apps":
+            self.setting("apps_checked", str(now))
         self.notify()
         if new and self.setting("problems_quiet") != "1":
             self.push_soon(NOTIFY_PROBLEM, "problems", PROBLEM_PAUSE)
@@ -590,14 +592,15 @@ class Store:
         return sorted(rows, key=lambda p: order[p["level"]])
 
     def apps(self) -> list[dict]:
-        return [dict(r) for r in self.db.execute("SELECT * FROM apps ORDER BY name")]
+        checked = float(self.setting("apps_checked") or 0)
+        return [{**{k: r[k] for k in ("id", "name", "url")}, "checked": checked > r["added"]} for r in self.db.execute("SELECT * FROM apps ORDER BY name")]
 
     def add_app(self, name: str, url: str) -> None:
         if not APP_RE.fullmatch(url):
             raise ValueError("Invalid address")
         if len(self.apps()) >= MAX_APPS:
             raise ValueError("Too many apps")
-        self.db.execute("INSERT INTO apps (name, url) VALUES (?,?)", (name, url))
+        self.db.execute("INSERT INTO apps (name, url, added) VALUES (?,?,?)", (name, url, time.time()))
         self.notify()
 
     def remove_app(self, app_id: int) -> None:
