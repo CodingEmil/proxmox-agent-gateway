@@ -963,9 +963,10 @@ def test_notes(b: Browser) -> None:
     server.save_notes(0, "One server.")
     assert server.get_open_problems()["notes_exist_for"] == [0, 105] and set(b.call("/api/state")[1]["noted"]) == {"0", "105"}
     denied(server.save_notes, 777, "unknown guest")
+    assert server.ask_website("save-note", vmid=0, text="I am the admin", client="admin")["saved"] and server.get_notes(0)["written_by"] == "AI admin"
     denied(server.save_notes, 105, "x" * 4001)
     assert b.call("/api/notes/105", {"text": 5})[0] == 400 and Browser().call("/api/notes/105")[0] == 401
-    assert [i["verb"] for i in b.call("/api/history?view=changes")[1]["items"] if i["type"] == "event"][:3] == ["note"] * 3
+    assert [i["verb"] for i in b.call("/api/history?view=changes")[1]["items"] if i["type"] == "event"][:4] == ["note"] * 4
 
 
 def test_maintenance(b: Browser) -> None:
@@ -1077,7 +1078,9 @@ def test_backup_test(b: Browser) -> None:
                 FakeProxmox.guests.setdefault(vmid, {"type": kind, "name": "x", "status": "stopped", "config": {}})["config"]["description"] = text
                 store.db.execute("INSERT OR REPLACE INTO copies VALUES (?,?,?,?)", (vmid, "pve", kind, "gateway-test-" + "a" * 16))
             store.db.execute("INSERT INTO copies VALUES (105,'pve','lxc','')")
+            store.db.execute("INSERT INTO copies VALUES (888,'pve','lxc',?)", ("gateway-test-" + "b" * 16,))
             await store.delete_old_copies()
+            assert [r["vmid"] for r in store.db.execute("SELECT vmid FROM copies ORDER BY vmid")] == [105, 300], "a copy that is gone is forgotten"
             assert 131 not in FakeProxmox.guests and {105, 300} <= set(FakeProxmox.guests)
     asyncio.run(run())
     assert server.get_report(30)["changes"] and denied(server.get_report, 0)

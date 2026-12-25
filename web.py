@@ -620,9 +620,13 @@ class Store:
         self.report_problems("tests", [watch.problem("backup_test", str(r["vmid"]), r["vmid"], why=r["detail"]) for r in self.db.execute("SELECT * FROM tests WHERE ok=0")])
 
     async def delete_old_copies(self) -> None:
-        busy = self.db.execute("SELECT 1 FROM requests WHERE state='running' AND action LIKE '%guest-test-backup%'").fetchone()
-        for row in [] if busy else self.db.execute("SELECT * FROM copies").fetchall():
-            if await self.guests.delete_copy(dict(row), row["vmid"], row["mark"]):
+        rows = self.db.execute("SELECT * FROM copies").fetchall()
+        if not rows or self.db.execute("SELECT 1 FROM requests WHERE state='running' AND action LIKE '%guest-test-backup%'").fetchone():
+            return
+        await self.guests.refresh(force=True)
+        for row in rows:
+            gone = not self.guests.problem and row["vmid"] not in self.guests.known  # somebody else has deleted it
+            if gone or await self.guests.delete_copy(dict(row), row["vmid"], row["mark"]):
                 self.db.execute("DELETE FROM copies WHERE vmid=?", (row["vmid"],))
                 self.db.commit()
 
@@ -634,7 +638,7 @@ class Store:
                 continue
             try:
                 context = await self.guests.prepare(vmid, {"verb": "guest-test-backup"})
-            except ValueError as exc:
+            except (ValueError, RuntimeError) as exc:
                 if "not set up" in str(exc):
                     return ""
                 self.tested(vmid, None, None, str(exc))
@@ -1047,7 +1051,8 @@ async def socket_reply(store: Store, req: dict) -> dict:
     if op == "save-note":
         if type(req.get("vmid")) is not int or not isinstance(req.get("text"), str):
             raise ValueError("Invalid note")
-        store.save_note(req["vmid"], req["text"], client_name(req.get("client") or "AI"))
+        author = client_name(req.get("client") or "AI")
+        store.save_note(req["vmid"], req["text"], "AI admin" if author == "admin" else author)  # only the website writes as the admin
         return {"saved": True, "vmid": req["vmid"]}
     if op == "vms":  # opened by the admin and running, for the watch
         return {"vms": [v for v, g in store.guests.known.items() if g["type"] == "qemu" and g["status"] == "running" and store.mode(v, "vm") != "never"]}

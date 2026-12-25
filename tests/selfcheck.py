@@ -779,6 +779,34 @@ def run_upgrade_test():
         shown = subprocess.run(["openssl", "verify", "-CAfile", certs / "mcp-ca.crt", "-verify_ip", "192.0.2.77", certs / "server.crt"], capture_output=True, text=True)
         assert shown.returncode == 0, shown
         assert cli.is_own_ip("127.0.0.1") and not cli.is_own_ip("192.0.2.77")
+        # The whole change of the address: containers first, then certificate and settings, and what is left for the admin
+        home = Path(td) / "gateway"
+        home.mkdir()
+        for name, text in (("ai_ops_key.pub", "k"), ("broker_key.pub", "k"), ("approval_key", "5e" * 32), ("env", "MCP_HOST_IP=192.0.2.5\nMCP_ALLOWED_HOSTS=192.0.2.5:8443,localhost:8443,gw.lan:8443\n"),
+                           ("targets.json", json.dumps({"mcp_ip": "192.0.2.5", "containers": {"105": {"access": "ops", "agent": "x", "host": "h"}, "110": {"access": "unprivileged", "agent": "x", "host": "h"},
+                                                                                              "121": {"access": "ops", "agent": "x", "host": "h"}}}))):
+            (home / name).write_text(text)
+        real_run, told, restarts = cli.run_quiet, [], []
+
+        def change(ip, here=False):
+            with mock.patch.multiple(cli, CONFIG_DIR=home, STATE_DIR=home, OPT_DIR=ROOT, cluster_blocked_ips=lambda: frozenset({"192.0.2.10"}), is_own_ip=lambda _ip: here,
+                                     load_targets=lambda: json.loads((home / "targets.json").read_text()), move_container=lambda vmid, _entry, new: told.append((vmid, new)) or vmid == 105,
+                                     run_quiet=lambda *a, **k: restarts.append(a) if a[0] == "systemctl" else real_run(*a, **k)), \
+                 mock.patch.dict(os.environ, {"MCP_HOST_IP": "192.0.2.5", "MCP_ALLOWED_HOSTS": "192.0.2.5:8443,localhost:8443,gw.lan:8443"}), \
+                 mock.patch.object(sys, "stdout", io.StringIO()) as out:
+                assert cli.cmd_change_ip(mock.Mock(ip=ip, yes=True)) == 0
+                return out.getvalue()
+        shown = change("192.0.2.60")
+        assert told == [(105, "192.0.2.60"), (121, "192.0.2.60")] and "add: 110, 121" in shown and "https://192.0.2.60:8444" in shown, (told, shown)
+        assert "MCP_HOST_IP=192.0.2.60\nMCP_ALLOWED_HOSTS=192.0.2.60:8443,localhost:8443,gw.lan:8443" in (home / "env").read_text() and restarts
+        assert (home / "server.key").stat().st_mode & 0o777 == 0o600 and not list(home.glob("**/ca.key")) and json.loads((home / "targets.json").read_text())["mcp_ip"] == "192.0.2.60"
+        assert "add: 105, 110, 121" in change("192.0.2.61", here=True) and len(told) == 2, "too late to tell the containers"
+        for bad in ("127.0.0.1", "192.0.2.10", "x"):
+            try:
+                change(bad)
+                raise AssertionError(f"accepted: {bad}")
+            except cli.CliError:
+                pass
     print("[PASS] 13b. pve-mcp upgrade: archive, file list, rollback, rights of the containers")
 
 
