@@ -29,24 +29,24 @@ const TEXT = {
     d_restart: "Dienste und Docker-Apps", d_system: "Pakete, Reparatur, Speicherplatz", d_app: "Neue Versionen deiner Apps", d_root: "Jeder Befehl einzeln, nie automatisch",
     m_auto: "Ohne Nachfrage", m_ask: "Immer fragen", m_never: "Nie",
     own: "Eigene Befehle", shell: "Ja, ohne root", noShell: "Nein, nur feste Aktionen",
-    logs: "Logs", logsYes: "Lesbar", logsNo: "Gesperrt", composeApps: "Docker-Apps", locked: "Gesperrte Ordner", open: "Offene Ordner", nothingLocked: "Keine", changeHow: "Im Gateway-Container:",
+    logs: "Logs", logsYes: "Lesbar", logsNo: "Gesperrt", composeApps: "Docker-Apps", locked: "Gesperrte Ordner", open: "Offene Ordner", nothingLocked: "Keine",
     noHistory: "Noch nichts passiert",
     e_exec: "Befehl ohne root", e_login: "Anmeldung an der Website", e_rule: "Regel geändert", e_freeze: "Not-Aus aktiviert", e_unfreeze: "Not-Aus aufgehoben",
-    e_allowed: "Von dir erlaubt", e_denied: "Von dir abgelehnt", e_ask: "Freigabe angefragt", e_start: "Gestartet", e_refused: "Verweigert",
+    e_allowed: "Von dir erlaubt", e_denied: "Von dir abgelehnt", e_refused: "Verweigert",
     e_plan: "Vorschau", "e_disk-usage": "Speicherplatz angesehen", "e_docker-status": "Docker-Status angesehen", e_check: "Einstellungen geprüft",
     "e_compose-ps": "Docker-App angesehen", "e_compose-logs": "Logs der Docker-App gelesen",
     "a_guest-power_start": "Starten", "a_guest-power_shutdown": "Herunterfahren", "a_guest-power_reboot": "Neu starten", "a_guest-power_stop": "Sofort ausschalten", "a_guest-resources": "RAM und CPU ändern",
     n_start: "Schaltet den Container oder die VM ein.", n_stop: "Danach ist alles darin nicht erreichbar, bis er wieder läuft.", n_pull: "Wie Stecker ziehen: Ungespeicherte Daten können verloren gehen.", n_resources: "Der Container übernimmt das sofort.", n_resources_vm: "Die VM übernimmt das meist erst nach einem Neustart.",
-    c_start: "Einschalten", c_stop: "Ausschalten und neu starten", c_resources: "RAM und CPU", d_start: "Den ganzen Container oder die VM", d_stop: "Den ganzen Container oder die VM", d_resources: "Zuteilung in Proxmox ändern",
+    c_start: "Einschalten", c_stop: "Ausschalten und neu starten", c_resources: "RAM, CPU und Festplatte", d_start: "Den ganzen Container oder die VM", d_stop: "Den ganzen Container oder die VM", d_resources: "Zuteilung in Proxmox ändern",
     memory: "RAM", cores: "CPU-Kerne", unlimited: "unbegrenzt", afterRestart: "Gilt nach dem nächsten Neustart", guestProblem: "Die Liste der Container und VMs ist nicht aktuell:", others: "Weitere Gäste", power: "Status", on: "Läuft", off: "Aus",
-    connectCt: "Container verbinden", connectCtHow: "Im Gateway-Container ausführen:", noControl: "Start, Stopp, RAM und CPU sind nicht eingerichtet. Im Gateway-Container:",
-    connect: "KI verbinden", connectLead: "Kopiere den Prompt und füge ihn in deinen KI-Agenten ein — er richtet die Verbindung selbst ein.",
+    connectCt: "Container verbinden", noControl: "Start, Stopp, RAM, CPU und Snapshots sind nicht eingerichtet.",
+    connect: "KI verbinden", connectLead: "Erstelle einen Zugang und gib den Prompt deinem KI-Agenten. Er richtet die Verbindung selbst ein.",
     hostLogsTitle: "Proxmox-Host-Journal", hostLogsText: "Optional kann die KI auch Protokolle des Hosts lesen, etwa von Diensten, Kernel und Backups.",
     hostGuide: "Leserecht einrichten oder entziehen", grant: "Freigabe vorbereiten", revoke: "Entzug vorbereiten",
-    hostHow: "Führe einen dieser Befehle im Gateway-Container aus. Prüfe danach die ausgegebenen Befehle und führe sie in der Shell des Proxmox-Hosts aus. Erst dort ändern sich die Rechte.",
+    hostHow: "Führe einen dieser Befehle aus. Prüfe danach die ausgegebenen Befehle und führe sie in der Shell des Proxmox-Hosts aus. Erst dort ändern sich die Rechte.",
     prompt: "Prompt kopieren", preview: "Vorschau ohne Passwort", secret: "Die Kopie enthält das Zugangspasswort. Nur an deinen vertrauten Agenten weitergeben.",
-    testAi: "Verbindung testen", testHow: "Frage deinen Agenten, welche Container auf Proxmox laufen.", seen: "KI-Aktivität im Verlauf erkannt", unseen: "Noch keine KI-Aktivität im Verlauf",
-    addHow: "Für Logs und Updates den Assistenten im Gateway-Container starten. Dort wählst du Container und Zugriffsrechte aus.",
+    testAi: "Verbindung testen", testHow: "Frage deinen Agenten, welche Container auf Proxmox laufen.", seen: "Eine KI hat sich schon verbunden", unseen: "Noch hat sich keine KI verbunden",
+    addHow: "Für Logs und Updates muss die KI in den Container. Füge das in die Shell des Proxmox-Hosts ein, dort wählst du Container und Rechte aus.",
     listTitle: "Container und VMs", search: "Name oder ID suchen", noMatches: "Kein Gast gefunden", guest: "Gast", allGuests: "Alle Gäste",
     listLead: "Wähle einen Gast, um Zugänge und Freigaben zu prüfen.", via: "Nur Proxmox", ops: "Verwaltung", unprivileged: "Diagnose", unknown: "Unbekannt",
     outside: "Über Proxmox", inside: "Im Container", accessHint: "„Nur Proxmox“ bedeutet, dass die KI je nach Regel den Gast von außen steuern kann. Sie hat keinen Zugang im Gast.",
@@ -66,6 +66,36 @@ const TEXT = {
     sNoTitle: "Achtung, kein Snapshot möglich", sNoText: "Geht etwas schief, kannst du den Container nicht einfach zurücksetzen. Trotzdem ausführen?", sAnyway: "Trotzdem ausführen",
     s_setup: "Snapshots sind nicht eingerichtet. Im Gateway-Container: pve-mcp guest-control", s_storage: "Der Speicher dieses Containers kann keine Snapshots.", s_locked: "Der Container ist gerade gesperrt, zum Beispiel durch ein laufendes Backup. Warte sonst kurz.", s_error: "Proxmox meldet:",
     askedBecause: "Läuft sonst ohne Nachfrage. Diesmal ist aber kein Snapshot möglich.",
+    loop: "Läuft sonst ohne Nachfrage. Die KI hat das aber gerade schon {n}-mal gemacht. Prüfe, ob sie festhängt.",
+    v_important: "Wichtig", v_changes: "Änderungen", v_decisions: "Entscheidungen", v_errors: "Fehler", v_all: "Alles", view: "Anzeigen",
+    everyGuest: "Alle Gäste", period: "Zeitraum", d_0: "Jederzeit", d_1: "24 Stunden", d_7: "7 Tage", d_30: "30 Tage", searchHistory: "Suchen, z. B. nginx",
+    nothingFound: "Nichts gefunden", nothingImportant: "Noch nichts Wichtiges passiert", nothingFoundText: "Unter „Alles“ siehst du auch, was die KI nur angesehen hat.", older: "Ältere laden", showAll: "Alles anzeigen",
+    reads: "{n}-mal nachgesehen", exitCode: "Exit-Code {rc}", byYou: "von dir erlaubt", byAdmin: "von dir gestartet", deniedNote: "Deine Begründung: {note}", ipFrom: "von {ip}",
+    r_frozen: "Not-Aus war aktiv", r_target: "Container ist nicht dafür freigegeben", r_ssrf: "Adresse ist nicht erlaubt", "r_no-shell": "Hier sind nur feste Aktionen erlaubt", "r_read-only": "Diese KI darf nur überwachen",
+    ruleSays: "Deine Regel steht auf „Nie“", ruleDefault: "wieder wie für alle Gäste",
+    e_client_add: "Zugang erstellt: {name}", e_client_remove: "Zugang gesperrt: {name}", sharedKey: "Gemeinsamer Schlüssel", e_grant: "Ohne Nachfrage für {time}: {what}", e_grant_end: "Wieder mit Nachfrage: {what}", hours: "{n} Std.",
+    "e_snapshot-left": "Alter Snapshot konnte nicht gelöscht werden: {name}", "e_vm-info": "VM angesehen",
+    denyTitle: "Ablehnen", denyText: "Wenn du willst, sag der KI, warum. Dann versucht sie es passend anders.", denyLabel: "Begründung (freiwillig)", denyHint: "z. B. Bitte erst heute Abend",
+    grantButton: "1 Stunde erlauben", grantTitle: "1 Stunde lang nicht mehr fragen?", grantText: "Gilt nur für „{what}“ in {name}. Danach fragt die KI wieder. Du kannst es jederzeit beenden.", grantUntil: "Ohne Nachfrage bis {time}", grantEnd: "Beenden",
+    c_setup: "Pakete und Dienste", d_setup: "Pakete installieren, Dienste starten, stoppen und beim Booten", c_config: "Dateien ändern", d_config: "Einzelne Textdateien, mit Rückgängig-Knopf",
+    c_save: "Snapshots und Backups erstellen", d_save: "Löscht nie ein altes Backup", c_rollback: "Auf Snapshot zurücksetzen", d_rollback: "Verwirft alles seit dem Snapshot, mit Passwort", c_vm: "Befehle in der VM", d_vm: "Mit vollen Rechten, jeder Befehl einzeln",
+    a_service_start: "Dienst starten: {service}", a_service_stop: "Dienst stoppen: {service}", a_service_enable: "Dienst einschalten, auch beim Booten: {service}", a_service_disable: "Dienst dauerhaft ausschalten: {service}",
+    a_install: "Pakete installieren: {packages}", "a_file-edit": "Datei ändern: {path}", "a_file-new": "Datei anlegen: {path}", "a_file-undo": "Dateiänderung zurücknehmen",
+    "a_guest-snapshot_create": "Snapshot erstellen", "a_guest-snapshot_rollback": "Auf Snapshot zurücksetzen: {name}", "a_guest-backup": "Backup erstellen auf {storage}", "a_guest-disk": "Festplatte {disk} vergrößern", "a_vm-exec": "Befehl in der VM ausführen",
+    n_install: "Pakete kommen aus den Quellen, die im Container eingerichtet sind.", n_service: "Ein ausgeschalteter Dienst ist nicht erreichbar, bis ihn jemand wieder startet.", n_service_on: "Der Dienst läuft danach im Hintergrund.", n_config: "Die alte Fassung wird gesichert. Du kannst sie danach im Verlauf mit einem Klick zurückholen.",
+    n_save: "Ein Snapshot wird nach 3 Tagen gelöscht. Ein Backup bleibt, bis du es löschst.", n_rollback: "Alles, was seit dem {time} passiert ist, geht verloren, auch Daten der App.", newerSnapshots: "Neuere Snapshots: {names}. Bei ZFS müssen sie vorher gelöscht werden.",
+    n_vm: "Der Befehl darf in dieser VM alles. Die Ausgabe sieht die KI. Erlaube nur, was du verstehst.", n_disk: "Das lässt sich nicht rückgängig machen, eine Festplatte kann nur wachsen.", disk: "Größe", freeStorage: "Frei auf {storage}",
+    before: "Vorher", after: "Nachher", checkEdit: "Änderung prüfen", check: "Prüfen", undo: "Rückgängig", undoTitle: "Diese Änderung zurücknehmen?", undoText: "{path} bekommt wieder den Inhalt von vorher. Das geht nur, wenn seitdem niemand die Datei geändert hat.", undone: "Zurückgenommen",
+    err_gone_undo: "Diese Änderung lässt sich nicht mehr zurücknehmen.", from: "von {name}", askedBy: "angefragt von {name}", showEdit: "Änderung ansehen",
+    defaults: "Standardregeln", defaultsLead: "Gelten für jeden Gast, für den du nichts anderes eingestellt hast.", ownRules: "Eigene Regeln: {list}", resetRules: "Auf Standard zurücksetzen", resetText: "Dann gelten hier wieder die Regeln für alle Gäste.",
+    more: "Mehr erlauben", moreText: "Diese Rechte hat das Gateway anfangs nicht. Jeder Befehl zeigt dir Zeilen für die Shell des Proxmox-Hosts. Erst dort bekommt es das Recht.", moreBackup: "Backups starten", moreDisk: "Festplatten vergrößern", moreVm: "In VMs arbeiten", moreOn: "Eingerichtet", vmHint: "Danach schaltest du jede VM einzeln frei.",
+    name: "Name", clientName: "Wie heißt die KI?", clientHint: "z. B. Claude auf dem Laptop", readOnly: "Darf nur überwachen, nichts ändern", create: "Zugang erstellen", createText: "Jede KI bekommt einen eigenen Schlüssel. Du kannst ihn jederzeit einzeln sperren.",
+    keyOnce: "Der Schlüssel im Prompt wird nur jetzt angezeigt. Gib ihn nur an deinen vertrauten Agenten weiter.", createFirst: "Erscheint, sobald der Zugang erstellt ist.", another: "Weiteren Zugang erstellen", waitFor: "Warte auf die erste Verbindung ...", connected: "{name} ist verbunden",
+    clients: "Zugänge", lastSeen: "Zuletzt aktiv: {time}", neverSeen: "Noch nie verbunden", onlyRead: "Nur überwachen", block: "Sperren", unblock: "Wieder erlauben", blockTitle: "{name} sperren?", blockText: "Diese KI kommt dann sofort nicht mehr auf das Gateway.",
+    sharedText: "Der Schlüssel aus der Zeit vor den einzelnen Zugängen. Sperre ihn, wenn jede KI einen eigenen Zugang hat.", blockedKey: "Gesperrt",
+    setupTitle: "Einrichtung", s_ai: "KI verbinden", s_ct: "Ersten Container verbinden", s_control: "Snapshots und Start/Stopp einrichten", s_push: "Benachrichtigung aufs Handy", hide: "Ausblenden",
+    health: "Zustand des Gateways", healthy: "Alles in Ordnung, geprüft {time}", healthUpdate: "Eine neue Version ist da", healthOpen: "Neue Ordner in {name} sind noch nicht gesperrt", healthOffline: "{name} ist nicht erreichbar", healthOld: "Die tägliche Prüfung ist überfällig",
+    onHost: "In der Shell des Proxmox-Hosts:", inGateway: "Im Gateway-Container:",
   },
   en: {
     title: "Proxmox Gateway", requests: "Requests", guests: "Guests", containers: "Containers", menu: "Menu", close: "Close", language: "Deutsch", history: "History", logout: "Sign out",
@@ -83,7 +113,7 @@ const TEXT = {
     inContainer: "in {name}",
     running: "Running now", recent: "Recent", output: "Output", cmd: "Command", today: "Today", yesterday: "Yesterday",
     st_approved: "Starting", st_running: "Running", st_done: "Done", st_failed: "Failed", st_denied: "Denied", st_expired: "Expired",
-    auto: "without asking", access: "Access", noContainersText: "Connect one in the gateway container with: pve-mcp add",
+    auto: "without asking", access: "Access", noContainersText: "None connected yet",
     a_update: "Install system updates", a_repair: "Repair an interrupted update", "a_app-update": "Update the app",
     a_restart: "Restart a service: {service}", a_cleanup: "Free disk space: {target}", "a_root-exec": "Run a command as root",
     a_compose_up: "Update a Docker app: {project}", a_compose_pull: "Download a new version: {project}", a_compose_restart: "Restart a Docker app: {project}",
@@ -94,24 +124,24 @@ const TEXT = {
     d_restart: "Services and Docker apps", d_system: "Packages, repair, disk space", d_app: "New versions of your apps", d_root: "Every command one by one, never automatic",
     m_auto: "Without asking", m_ask: "Always ask", m_never: "Never",
     own: "Own commands", shell: "Yes, without root", noShell: "No, fixed actions only",
-    logs: "Logs", logsYes: "Readable", logsNo: "Locked", composeApps: "Docker apps", locked: "Locked folders", open: "Open folders", nothingLocked: "None", changeHow: "In the gateway container:",
+    logs: "Logs", logsYes: "Readable", logsNo: "Locked", composeApps: "Docker apps", locked: "Locked folders", open: "Open folders", nothingLocked: "None",
     noHistory: "Nothing has happened yet",
     e_exec: "Command without root", e_login: "Website sign-in", e_rule: "Rule changed", e_freeze: "Emergency stop activated", e_unfreeze: "Emergency stop lifted",
-    e_allowed: "Allowed by you", e_denied: "Denied by you", e_ask: "Approval requested", e_start: "Started", e_refused: "Refused",
+    e_allowed: "Allowed by you", e_denied: "Denied by you", e_refused: "Refused",
     e_plan: "Preview", "e_disk-usage": "Looked at disk space", "e_docker-status": "Looked at Docker status", e_check: "Checked settings",
     "e_compose-ps": "Looked at a Docker app", "e_compose-logs": "Read logs of a Docker app",
     "a_guest-power_start": "Start", "a_guest-power_shutdown": "Shut down", "a_guest-power_reboot": "Restart", "a_guest-power_stop": "Switch off at once", "a_guest-resources": "Change memory and CPU",
     n_start: "Switches the container or VM on.", n_stop: "Everything in it is unavailable until it runs again.", n_pull: "Like pulling the plug: unsaved data can be lost.", n_resources: "The container takes this at once.", n_resources_vm: "The VM usually takes this after a restart.",
-    c_start: "Switch on", c_stop: "Switch off and restart", c_resources: "Memory and CPU", d_start: "The whole container or VM", d_stop: "The whole container or VM", d_resources: "Change what Proxmox assigns",
+    c_start: "Switch on", c_stop: "Switch off and restart", c_resources: "Memory, CPU and disk", d_start: "The whole container or VM", d_stop: "The whole container or VM", d_resources: "Change what Proxmox assigns",
     memory: "Memory", cores: "CPU cores", unlimited: "unlimited", afterRestart: "Applies after the next restart", guestProblem: "The list of containers and VMs is not up to date:", others: "Other guests", power: "Status", on: "Running", off: "Off",
-    connectCt: "Connect container", connectCtHow: "Run in the gateway container:", noControl: "Start, stop, memory and CPU are not set up. In the gateway container:",
-    connect: "Connect AI", connectLead: "Copy the prompt and paste it into your AI agent — it sets up the connection itself.",
+    connectCt: "Connect container", noControl: "Start, stop, memory, CPU and snapshots are not set up.",
+    connect: "Connect AI", connectLead: "Create an access and give the prompt to your AI agent. It sets up the connection itself.",
     hostLogsTitle: "Proxmox host journal", hostLogsText: "Optionally let the AI read host logs, including services, the kernel and backups.",
     hostGuide: "Grant or revoke read access", grant: "Prepare to grant access", revoke: "Prepare to revoke access",
-    hostHow: "Run one of these commands in the gateway container. Review the commands it prints and run those in the Proxmox host shell. Only that last step changes permissions.",
+    hostHow: "Run one of these commands. Review the commands it prints and run those in the Proxmox host shell. Only that last step changes permissions.",
     prompt: "Copy prompt", preview: "Preview without password", secret: "The copy includes the access password. Share it only with your trusted agent.",
-    testAi: "Test the connection", testHow: "Ask your agent which containers are running on Proxmox.", seen: "AI activity recorded in history", unseen: "No AI activity in history yet",
-    addHow: "For logs and updates, run the wizard in the gateway container. Choose the containers and their permissions there.",
+    testAi: "Test the connection", testHow: "Ask your agent which containers are running on Proxmox.", seen: "An AI has already connected", unseen: "No AI has connected yet",
+    addHow: "For logs and updates the AI has to get into the container. Paste this into the shell of the Proxmox host and choose the containers and rights there.",
     listTitle: "Containers and VMs", search: "Search by name or ID", noMatches: "No matching guests", guest: "Guest", allGuests: "All guests",
     listLead: "Choose a guest to review access and approvals.", via: "Proxmox only", ops: "Management", unprivileged: "Diagnosis", unknown: "Unknown",
     outside: "Through Proxmox", inside: "Inside the container", accessHint: "With Proxmox only, the AI can manage the guest from outside according to its rules. It has no access inside the guest.",
@@ -131,6 +161,36 @@ const TEXT = {
     sNoTitle: "Careful, no snapshot possible", sNoText: "If something goes wrong, you cannot simply reset the container. Run it anyway?", sAnyway: "Run anyway",
     s_setup: "Snapshots are not set up. In the gateway container: pve-mcp guest-control", s_storage: "The storage of this container cannot make snapshots.", s_locked: "The container is locked right now, for example by a running backup. Otherwise wait a moment.", s_error: "Proxmox reports:",
     askedBecause: "Usually runs without asking. But this time no snapshot is possible.",
+    loop: "Usually runs without asking. But the AI has just done this {n} times. Check whether it is stuck.",
+    v_important: "Important", v_changes: "Changes", v_decisions: "Decisions", v_errors: "Errors", v_all: "Everything", view: "Show",
+    everyGuest: "All guests", period: "Period", d_0: "Any time", d_1: "24 hours", d_7: "7 days", d_30: "30 days", searchHistory: "Search, e.g. nginx",
+    nothingFound: "Nothing found", nothingImportant: "Nothing important has happened yet", nothingFoundText: "“Everything” also shows what the AI has only looked at.", older: "Load older", showAll: "Show everything",
+    reads: "Looked {n} times", exitCode: "Exit code {rc}", byYou: "allowed by you", byAdmin: "started by you", deniedNote: "Your reason: {note}", ipFrom: "from {ip}",
+    r_frozen: "Emergency stop was active", r_target: "Container is not open for this", r_ssrf: "Address is not allowed", "r_no-shell": "Only fixed actions are allowed here", "r_read-only": "This AI may only monitor",
+    ruleSays: "Your rule says “Never”", ruleDefault: "same as for all guests again",
+    e_client_add: "Access created: {name}", e_client_remove: "Access blocked: {name}", sharedKey: "Shared key", e_grant: "Without asking for {time}: {what}", e_grant_end: "Asks again: {what}", hours: "{n} h",
+    "e_snapshot-left": "An old snapshot could not be deleted: {name}", "e_vm-info": "Looked at the VM",
+    denyTitle: "Deny", denyText: "If you like, tell the AI why. Then it can try something that fits.", denyLabel: "Reason (optional)", denyHint: "e.g. Please wait until tonight",
+    grantButton: "Allow for 1 hour", grantTitle: "Stop asking for 1 hour?", grantText: "Only for “{what}” in {name}. After that the AI asks again. You can end it at any time.", grantUntil: "Without asking until {time}", grantEnd: "End",
+    c_setup: "Packages and services", d_setup: "Install packages, start and stop services, also at boot", c_config: "Change files", d_config: "Single text files, with an undo button",
+    c_save: "Make snapshots and backups", d_save: "Never deletes an old backup", c_rollback: "Go back to a snapshot", d_rollback: "Discards everything since the snapshot, with password", c_vm: "Commands in the VM", d_vm: "With full rights, every command one by one",
+    a_service_start: "Start a service: {service}", a_service_stop: "Stop a service: {service}", a_service_enable: "Turn a service on, also at boot: {service}", a_service_disable: "Turn a service off for good: {service}",
+    a_install: "Install packages: {packages}", "a_file-edit": "Change a file: {path}", "a_file-new": "Create a file: {path}", "a_file-undo": "Take back a file change",
+    "a_guest-snapshot_create": "Make a snapshot", "a_guest-snapshot_rollback": "Go back to the snapshot {name}", "a_guest-backup": "Make a backup on {storage}", "a_guest-disk": "Enlarge the disk {disk}", "a_vm-exec": "Run a command in the VM",
+    n_install: "Packages come from the sources that are set up in the container.", n_service: "A service that is off is not available until somebody starts it again.", n_service_on: "The service then runs in the background.", n_config: "The old version is kept. You can bring it back later in the history with one click.",
+    n_save: "A snapshot is deleted after 3 days. A backup stays until you delete it.", n_rollback: "Everything that has happened since {time} is lost, including the data of the app.", newerSnapshots: "Newer snapshots: {names}. With ZFS they have to be deleted first.",
+    n_vm: "The command can do anything in this VM. The AI sees the output. Only allow what you understand.", n_disk: "This cannot be undone, a disk can only grow.", disk: "Size", freeStorage: "Free on {storage}",
+    before: "Before", after: "After", checkEdit: "Review change", check: "Review", undo: "Undo", undoTitle: "Take back this change?", undoText: "{path} gets its previous content back. This works only if nobody has changed the file since then.", undone: "Taken back",
+    err_gone_undo: "This change can no longer be taken back.", from: "by {name}", askedBy: "requested by {name}", showEdit: "Show change",
+    defaults: "Default rules", defaultsLead: "They apply to every guest for which you have not set anything else.", ownRules: "Own rules: {list}", resetRules: "Reset to defaults", resetText: "Then the rules for all guests apply here again.",
+    more: "Allow more", moreText: "The gateway does not have these rights at first. Each command shows you lines for the shell of the Proxmox host. Only there it gets the right.", moreBackup: "Start backups", moreDisk: "Enlarge disks", moreVm: "Work in VMs", moreOn: "Set up", vmHint: "After that you open each VM one by one.",
+    name: "Name", clientName: "What is the AI called?", clientHint: "e.g. Claude on the laptop", readOnly: "May only monitor, not change anything", create: "Create access", createText: "Every AI gets a key of its own. You can block each one at any time.",
+    keyOnce: "The key in the prompt is shown only now. Share it only with your trusted agent.", createFirst: "Appears as soon as the access is created.", another: "Create another access", waitFor: "Waiting for the first connection ...", connected: "{name} is connected",
+    clients: "Access keys", lastSeen: "Last active: {time}", neverSeen: "Never connected", onlyRead: "Monitoring only", block: "Block", unblock: "Allow again", blockTitle: "Block {name}?", blockText: "This AI can then no longer reach the gateway, effective at once.",
+    sharedText: "The key from before every AI had its own. Block it once every AI has an access of its own.", blockedKey: "Blocked",
+    setupTitle: "Setup", s_ai: "Connect an AI", s_ct: "Connect the first container", s_control: "Set up snapshots and start/stop", s_push: "Notifications on your phone", hide: "Hide",
+    health: "State of the gateway", healthy: "Everything is fine, checked {time}", healthUpdate: "A new version is available", healthOpen: "New folders in {name} are not locked yet", healthOffline: "{name} is not reachable", healthOld: "The daily check is overdue",
+    onHost: "In the shell of the Proxmox host:", inGateway: "In the gateway container:",
   },
 };
 
@@ -162,6 +222,10 @@ const ICONS = {
   system: [["path", {"d": "M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"}], ["path", {"d": "M12 22V12"}], ["path", {"d": "m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"}], ["path", {"d": "m7.5 4.27 9 5.15"}]],
   app: [["circle", {"cx": "12", "cy": "12", "r": "10"}], ["path", {"d": "m16 12-4-4-4 4"}], ["path", {"d": "M12 16V8"}]],
   folder: [["path", {"d": "m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"}]],
+  file: [["path", {"d": "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"}], ["path", {"d": "M14 2v4a2 2 0 0 0 2 2h4"}], ["path", {"d": "M10 9H8"}], ["path", {"d": "M16 13H8"}], ["path", {"d": "M16 17H8"}]],
+  eye: [["path", {"d": "M2.06 12.35a1 1 0 0 1 0-.7 10.75 10.75 0 0 1 19.88 0 1 1 0 0 1 0 .7 10.75 10.75 0 0 1-19.88 0"}], ["circle", {"cx": "12", "cy": "12", "r": "3"}]],
+  sliders: [["path", {"d": "M20 7h-9"}], ["path", {"d": "M14 17H5"}], ["circle", {"cx": "17", "cy": "17", "r": "3"}], ["circle", {"cx": "7", "cy": "7", "r": "3"}]],
+  circle: [["circle", {"cx": "12", "cy": "12", "r": "9"}]],
   chevron: [["path", {"d": "m9 18 6-6-6-6"}]],
   alert: [["path", {"d": "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"}], ["path", {"d": "M12 9v4"}], ["path", {"d": "M12 17h.01"}]],
 };
@@ -232,22 +296,25 @@ function ask({ title, text, label, danger, password, run, extra }) {
   dialog.replaceChildren(passwordForm({
     label, password, kind: danger ? "destructive" : "primary", cancel: () => dialog.close(),
     before: [h("div", {}, h("h2", { id: "dialog-title" }, title), text && h("p", { class: "muted" }, text)), extra],
-    run: async (pw) => { await run(password ? pw : undefined); dialog.close(); await refresh(); },
+    run: async (pw) => { await run(password ? pw : undefined); dialog.close(); await refresh(true); },
   }));
   dialog.setAttribute("aria-labelledby", "dialog-title");
   dialog.showModal();
 }
 
 // ---- Words for actions and events ----
-const actionTitle = (a) => t("a_" + (["compose", "guest-power"].includes(a.verb) ? `${a.verb}_${a.action}` : a.verb), a);
+const WITH_ACTION = ["compose", "guest-power", "guest-snapshot", "service"];
+const actionTitle = (a) => t("a_" + (WITH_ACTION.includes(a.verb) ? `${a.verb}_${a.action}` : a.verb === "file-edit" && !a.old ? "file-new" : a.verb), a);
 const guestOf = (vmid) => data.containers.find((c) => c.vmid === vmid) || data.guests.find((g) => g.vmid === vmid);
-const kindOf = (vmid) => (guestOf(vmid)?.type === "qemu" ? "VM" : "CT") + ` ${vmid}`;
-const nameOf = (vmid) => guestOf(vmid)?.name || kindOf(vmid);
+const kindOf = (vmid) => (vmid === 0 ? "" : (guestOf(vmid)?.type === "qemu" ? "VM" : "CT") + ` ${vmid}`);
+const nameOf = (vmid) => (vmid === 0 ? t("everyGuest") : guestOf(vmid)?.name || kindOf(vmid));
 /** "in immich" for something inside the guest, only the name for the guest as a whole. */
-const place = (verb, vmid) => (verb.startsWith("guest-") ? nameOf(vmid) : t("inContainer", { name: nameOf(vmid) }));
+const place = (verb, vmid) => (verb.startsWith("guest-") || vmid === 0 ? nameOf(vmid) : t("inContainer", { name: nameOf(vmid) }));
 const amount = (key, v) => (v === null || v === undefined ? t("unlimited") : key === "memory" ? `${(v / 1024).toLocaleString(lang, { maximumFractionDigits: 2 })} GB` : String(v));
 /** Old and new values of a resource change, as rows of a list. */
 const changes = (r) => ["memory", "cores"].filter((k) => k in r.action).map((k) => [t(k), `${amount(k, r.context.before?.[k])} → ${amount(k, r.action[k])}`]);
+const clock = (ts) => new Date(ts * 1000).toLocaleTimeString(lang, { timeStyle: "short" });
+const moment = (ts) => `${dayOf(ts)}, ${clock(ts)}`;
 const time = (ts) => h("time", { datetime: new Date(ts * 1000).toISOString() }, new Date(ts * 1000).toLocaleTimeString(lang, { timeStyle: "short" }));
 function dayOf(ts) {
   const day = new Date(ts * 1000).toDateString();
@@ -276,8 +343,23 @@ function disclosure(key, label, ...children) {
 const empty = (name, title, text, more) => h("div", { class: "group empty" }, icon(name), h("h2", {}, title), text && h("p", {}, text), more);
 
 // ---- Requests ----
-function decide(r, decision, password, snapshot) {
-  return api("/api/requests/" + r.id, { decision, ...(password === undefined ? {} : { password }), ...(snapshot ? { snapshot } : {}) });
+function decide(r, decision, password, snapshot, more = {}) {
+  return api("/api/requests/" + r.id, { decision, ...(password === undefined ? {} : { password }), ...(snapshot ? { snapshot } : {}), ...more });
+}
+function deny(r) {
+  const field = h("input", { type: "text", id: "deny-note", maxlength: "300", autocomplete: "off", placeholder: t("denyHint") });
+  ask({ title: t("denyTitle"), text: `${actionTitle(r.action)} · ${nameOf(r.vmid)}. ${t("denyText")}`, label: t("deny"), danger: true,
+    extra: h("div", { class: "field" }, h("label", { for: "deny-note" }, t("denyLabel")), field),
+    run: () => decide(r, "deny", undefined, undefined, { note: field.value.trim() }) });
+}
+async function allowForAWhile(r) {
+  problem = "";
+  try {
+    const snapshot = await chooseSnapshot(r);
+    if (snapshot === null) return;
+    ask({ title: t("grantTitle"), text: t("grantText", { what: t("c_" + r.category), name: nameOf(r.vmid) }), label: t("grantButton"), password: true,
+      run: (password) => decide(r, "allow", password, snapshot, { grant: 60 }) });
+  } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); refresh(true); }
 }
 /** Resolves with "make", "skip", "" (nothing to choose) or null (cancelled). */
 async function chooseSnapshot(r) {
@@ -302,7 +384,7 @@ async function allow(r, event) {
   problem = "";
   try {
     const snapshot = await chooseSnapshot(r);
-    if (snapshot !== null && r.category === "root") {
+    if (snapshot !== null && data.with_password.includes(r.category)) {
       unlocking = r.id;
       unlockingSnapshot = snapshot;
       render(true);
@@ -320,67 +402,137 @@ async function attempt(event, work) {
   try { await work(); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
   refresh();
 }
-const KIND_ICON = { root: "terminal", app: "app", system: "system", restart: "restart", start: "power", stop: "power", resources: "gauge" };
+const KIND_ICON = { root: "terminal", vm: "terminal", app: "app", system: "system", setup: "system", config: "file", restart: "restart", start: "power", stop: "power", resources: "gauge", save: "shield", rollback: "history" };
+const gib = (v) => `${v.toLocaleString(lang, { maximumFractionDigits: 1 })} GB`;
+/** Old and new text of a file side by side, or one below the other on a phone. */
+const comparison = (a) => h("div", { class: "comparison" },
+  a.old && h("div", {}, h("p", { class: "muted small" }, t("before")), h("pre", { tabindex: "0", class: "old" }, a.old)),
+  h("div", {}, h("p", { class: "muted small" }, t("after")), h("pre", { tabindex: "0", class: "new" }, a.new || " ")));
 function approval(r) {
-  const root = r.category === "root", stop = r.action.action === "stop";
+  const a = r.action, secret = data.with_password.includes(r.category), stop = a.action === "stop" && r.category === "stop";
   const guest = guestOf(r.vmid), vm = (r.context.type || guest?.type) === "qemu";
-  const keys = r.category === "resources" ? ["memory", "cores"].filter((key) => key in r.action) : [];
-  const title = keys.length === 1 ? t(keys[0] === "memory" ? "changeMemory" : "changeCores") : actionTitle(r.action);
-  const allowLabel = root ? t("review") : keys.length === 1 ? t("setValue", { value: amount(keys[0], r.action[keys[0]]) }) : t("once");
+  const keys = a.verb === "guest-resources" ? ["memory", "cores"].filter((key) => key in a) : [];
+  const title = keys.length === 1 ? t(keys[0] === "memory" ? "changeMemory" : "changeCores") : actionTitle(a);
+  const allowLabel = secret ? t(a.verb === "file-edit" ? "checkEdit" : a.command ? "review" : "check") : keys.length === 1 ? t("setValue", { value: amount(keys[0], a[keys[0]]) }) : t("once");
   const target = [guest?.name && h("bdi", {}, guest.name), guest?.name && " · ", (vm ? "VM " : "CT ") + r.vmid];
   const blocked = data.frozen || guest?.rules[r.category] === "never";
-  return h("article", { class: "approval" + (root ? " root" : ""), "aria-labelledby": "r" + r.id },
+  const risk = r.category === "rollback" ? t("n_rollback", { time: new Date(r.context.snaptime * 1000).toLocaleString(lang, { dateStyle: "medium", timeStyle: "short" }) }) : a.verb === "guest-disk" ? t("n_disk") : r.category === "root" ? t("n_root") : r.category === "vm" ? t("n_vm") : stop ? t("n_pull") : "";
+  const warning = (...text) => h("p", { class: "risk" }, icon("alert"), h("span", {}, text));
+  const values = keys.map((key) => [t(key), amount(key, r.context.before?.[key]), amount(key, a[key])]);
+  if (a.verb === "guest-disk") values.push([t("disk"), gib(r.context.before.disk), gib(r.context.before.disk + a.add_gib)]);
+  return h("article", { class: "approval" + (secret ? " root" : ""), "aria-labelledby": "r" + r.id },
     h("header", {}, icon(KIND_ICON[r.category]), h("div", {},
       h("h2", { id: "r" + r.id }, title),
-      guest ? h("a", { class: "target", href: guestLink(guest) }, target) : h("span", { class: "muted" }, target)),
+      guest ? h("a", { class: "target", href: guestLink(guest) }, target) : h("span", { class: "muted" }, target),
+      r.context.client && h("span", { class: "muted" }, " · " + t("from", { name: r.context.client }))),
       time(r.created)),
-    root && h("pre", { tabindex: "0", "aria-label": t("exact") }, r.action.command),
-    keys.length > 0 && h("dl", { class: "values" }, keys.map((key) => [
-      h("dt", {}, t(key)), h("dd", {}, h("span", { class: "muted" }, amount(key, r.context.before?.[key]), " → "), amount(key, r.action[key]))])),
+    a.command && h("pre", { tabindex: "0", "aria-label": t("exact") }, a.command),
+    a.verb === "file-edit" && comparison(a),
+    values.length > 0 && h("dl", { class: "values" }, values.map(([label, from, to]) => [
+      h("dt", {}, label), h("dd", {}, h("span", { class: "muted" }, from, " → "), to)]),
+      r.context.free_gib && [h("dt", {}, t("freeStorage", { storage: r.context.storage })), h("dd", {}, gib(r.context.free_gib))]),
     r.reason && h("div", { class: "reason" }, h("p", { class: "muted small" }, t("reason")), h("p", {}, r.reason)),
-    r.context.no_snapshot && h("p", { class: "risk" }, icon("alert"), h("span", {}, t("askedBecause"), " ", t("s_" + r.context.no_snapshot.reason), " ", r.context.no_snapshot.reason === "error" && r.context.no_snapshot.detail)),
-    (root || stop) && h("p", { class: "risk" }, icon("alert"), h("span", {}, t(root ? "n_root" : "n_pull"))),
+    r.context.loop && warning(t("loop", { n: r.context.loop })),
+    r.context.no_snapshot && warning(t("askedBecause"), " ", t("s_" + r.context.no_snapshot.reason), " ", r.context.no_snapshot.reason === "error" && r.context.no_snapshot.detail),
+    risk && warning(risk, r.context.newer?.length > 0 && " " + t("newerSnapshots", { names: r.context.newer.join(", ") })),
     blocked ? h("p", { class: "muted" }, t(data.frozen ? "err_frozen" : "blocked"))
-      : !root && !stop && h("p", { class: "muted" }, t("n_" + r.category + (keys.length && vm ? "_vm" : ""))),
+      : !risk && h("p", { class: "muted" }, t(r.category === "setup" ? (a.verb === "install" ? "n_install" : ["stop", "disable"].includes(a.action) ? "n_service" : "n_service_on") : "n_" + r.category + (keys.length && vm ? "_vm" : ""))),
     unlocking === r.id && !blocked
       ? passwordForm({ label: t("once"), kind: "primary", password: true, cancel: () => { unlocking = ""; render(true); }, run: async (pw) => { await decide(r, "allow", pw, unlockingSnapshot); unlocking = ""; await refresh(true); } })
       : h("div", { class: "actions" },
-        button(t("deny"), (e) => attempt(e, () => decide(r, "deny")), "", { "data-key": "deny" + r.id }),
-        button(root ? [icon("lock"), allowLabel] : allowLabel, (e) => allow(r, e), stop ? "" : "primary", { "data-key": "allow" + r.id, disabled: !!blocked })));
+        data.grantable.includes(r.category) && button(t("grantButton"), () => allowForAWhile(r), "ghost first", { "data-key": "grant" + r.id, disabled: !!blocked }),
+        button(t("deny"), () => deny(r), "", { "data-key": "deny" + r.id }),
+        button(secret ? [icon("lock"), allowLabel] : allowLabel, (e) => allow(r, e), stop ? "" : "primary", { "data-key": "allow" + r.id, disabled: !!blocked })));
 }
 
 const STATES = { done: ["good", "check"], failed: ["bad", "x"], denied: ["", "x"], expired: ["", "history"], running: ["wait", "restart"], approved: ["wait", "restart"] };
+const outputs = new Map(); // long outputs, loaded when somebody opens them
+const outputOf = (r) => { const res = r.result || {}; return [res.reason, res.error, res.exit_code ? res.task : "", res.stdout, res.stderr, res.output, res.logs].filter((x) => typeof x === "string" && x.trim()).join("\n"); };
+function outputFold(r) {
+  const box = h("pre", { tabindex: "0" }, outputs.get(r.id) ?? "...");
+  const el = disclosure(r.id + "o", t("output"), box);
+  el.addEventListener("toggle", async () => {
+    if (!el.open || outputs.has(r.id)) return;
+    try {
+      outputs.set(r.id, outputOf(await api("/api/requests/" + r.id)));
+      box.textContent = outputs.get(r.id);
+    } catch (err) { if (err.status === 401) return showLogin(); box.textContent = explain(err); }
+  });
+  return el;
+}
+function undo(r) {
+  ask({ title: t("undoTitle"), text: t("undoText", { path: r.action.path }), label: t("undo"), password: true,
+    run: async (password) => {
+      try { await api(`/api/requests/${r.id}/undo`, { password }); } catch (err) { throw err.message === "gone" ? Object.assign(new Error("gone_undo"), { status: err.status }) : err; }
+      past.version = -1;
+    } });
+}
+/** One change in a list: what, where, how it went. here: on the page of its guest. */
 function requestEntry(r, here) {
-  const [kind, symbol] = STATES[r.state], res = r.result || {};
+  const [kind, symbol] = STATES[r.state], res = r.result || {}, c = r.context;
   const changed = Object.entries(res.changed || {}).map(([k, [a, b]]) => `${k} ${a || "?"} → ${b}`).join(", ");
-  const out = [res.reason, res.error, res.exit_code ? res.task : "", res.stdout, res.stderr].filter((x) => typeof x === "string" && x.trim()).join("\n");
-  const snap = r.context.snapshot;
-  const below = [snap && h("p", {}, snap.name ? t(snap.created ? "snapNew" : "snapOld", { name: snap.name, hours: snap.age_hours }) : t("snapNone")), changed && h("p", {}, changed), r.category === "resources" && h("p", {}, changes(r).map((x) => x.join(": ")).join(", ")), res.after_restart && h("p", {}, t("afterRestart")), r.auto && h("p", {}, t("auto")), r.action.command && fold(r.id + "c", t("cmd"), r.action.command), out && fold(r.id + "o", t("output"), out)].filter(Boolean);
-  return h("li", { class: "entry" }, time(r.finished || r.created),
+  const how = [r.auto ? t("auto") : c.by_admin ? t("byAdmin") : ["done", "failed", "running", "approved"].includes(r.state) && t("byYou"), c.client && t("askedBy", { name: c.client })].filter(Boolean).join(", ");
+  const failed = r.state === "failed" && (res.reason || res.error || (res.exit_code ? res.task : ""));
+  const below = [
+    how && h("p", {}, how),
+    c.note && h("p", {}, t("deniedNote", { note: c.note })),
+    c.path && h("p", {}, h("code", {}, c.path)),
+    c.snapshot && h("p", {}, c.snapshot.name ? t(c.snapshot.created ? "snapNew" : "snapOld", { name: c.snapshot.name, hours: c.snapshot.age_hours }) : t("snapNone")),
+    changed && h("p", {}, changed), r.action.verb === "guest-resources" && h("p", {}, changes(r).map((x) => x.join(": ")).join(", ")),
+    r.action.verb === "guest-disk" && h("p", {}, `${gib(c.before.disk)} → ${gib(c.before.disk + r.action.add_gib)}`),
+    res.after_restart && h("p", {}, t("afterRestart")), failed && h("p", { class: "error-text" }, failed.slice(0, 300)),
+    r.action.command && fold(r.id + "c", t("cmd"), r.action.command),
+    r.action.verb === "file-edit" && disclosure(r.id + "d", t("showEdit"), comparison(r.action)),
+    r.has_output && outputFold(r),
+    r.action.verb === "file-edit" && r.state === "done" && (c.undone ? h("p", {}, t("undone")) : h("p", {}, button(t("undo"), () => undo(r), "small-button", { "data-key": "undo" + r.id })))].filter(Boolean);
+  return h("li", { class: "entry" }, time(r.finished || r.decided || r.created),
     h("div", { class: "what" }, actionTitle(r.action), !here && [" ", h("span", { class: "where" }, place(r.action.verb, r.vmid))]),
     h("span", { class: "state " + kind }, icon(symbol), t("st_" + r.state)), below.length > 0 && h("div", { class: "below" }, below));
 }
+
+// ---- What is still to do: setup and state of the gateway ----
+function setupList() {
+  if (local.get("setup") === "hidden") return null;
+  const steps = [["s_ai", data.ai_seen, "#/connect"], ["s_ct", data.containers.length > 0, "#/guests"], ["s_control", data.guest_control, "#/guests"], ["s_push", !!data.notify, "#/notify"]];
+  if (steps.every(([, done]) => done)) return null;
+  return h("section", { class: "section" },
+    h("div", { class: "title-row" }, h("h2", {}, t("setupTitle")), button(t("hide"), () => { local.set("setup", "hidden"); render(true); }, "ghost")),
+    h("div", { class: "group" }, steps.map(([key, done, href]) => h("a", { class: "task" + (done ? " done" : ""), href }, icon(done ? "check" : "circle"), h("span", {}, t(key)), !done && icon("chevron")))));
+}
+function healthList() {
+  const found = data.health;
+  if (!found) return null;
+  const rows = [], row = (text, fix, detail) => rows.push(h("div", { class: "row problem" }, icon("alert"), h("div", {}, h("p", {}, text), detail && h("p", { class: "muted small" }, detail)), fix));
+  if (found.update) row(t("healthUpdate"), command(fromHost("pve-mcp upgrade")));
+  for (const p of found.problems || []) row(p.detail, p.check !== "container_version" ? null : command(fromHost("pve-mcp upgrade")));
+  for (const vmid of found.open || []) if (guestOf(vmid)) row(t("healthOpen", { name: nameOf(vmid) }), addCommand(vmid));
+  for (const vmid of found.offline || []) if (guestOf(vmid) && guestOf(vmid).status !== "stopped") row(t("healthOffline", { name: nameOf(vmid) }), command(fromHost(`pve-mcp check ${vmid}`)));
+  if (data.now - found.ts > 3 * 86400) row(t("healthOld"), command(fromHost("systemctl status proxmox-mcp-check.timer")));
+  return rows.length ? section(t("health"), h("div", { class: "group" }, rows)) : h("p", { class: "muted small" }, t("healthy", { time: moment(found.ts) }));
+}
 function requestsPage() {
+  const setup = setupList();
   return [heading(t("requests"), t("requestsLead")),
     data.pending.length ? h("div", { class: "section" }, data.pending.map((r) => approval(r)))
       : data.ai_seen ? empty("shield", t("none"), t("noneText")) : empty("plug", t("noAi"), t("noAiText"), h("a", { class: "button primary", href: "#/connect" }, t("connect"))),
     data.running.length > 0 && section(t("running"), h("ul", { class: "group" }, data.running.map((r) => requestEntry(r)))),
-    data.recent.length > 0 && section(t("recent"), h("ul", { class: "group" }, data.recent.slice(0, 12).map((r) => requestEntry(r))))];
+    setup, healthList(),
+    data.recent.length > 0 && section(t("recent"), h("ul", { class: "group" }, data.recent.slice(0, 8).map((r) => requestEntry(r))),
+      h("a", { class: "shortcut", href: "#/history" }, t("history"), icon("chevron")))];
 }
 const heading = (title, lead) => h("div", { class: "head" }, h("h1", {}, title), h("p", { class: "muted" }, lead));
 
 // ---- Connect an AI client ----
-const connectState = { key: "", guide: null };
-async function loadGuide() {
-  const query = new URLSearchParams({ lang });
-  const key = query.toString();
-  connectState.key = key;
+const connectState = { name: "", readOnly: false, made: null };
+async function createAccess() {
+  problem = "";
   try {
-    const guide = await api("/api/connect?" + query);
-    if (connectState.key !== key) return;
-    connectState.guide = { ...guide, key };
+    const name = connectState.name.trim() || "KI";
+    connectState.made = { ...await api("/api/clients", { name, read_only: connectState.readOnly, lang }), name };
+    connectState.name = "";
+    connectState.readOnly = false;
   } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
-  render(true);
+  refresh(true);
 }
 async function copy(text, event) {
   const target = event.currentTarget, label = target.lastChild.textContent;
@@ -410,27 +562,50 @@ async function copy(text, event) {
 }
 const copyButton = (text, prompt = false) => button([icon("copy"), h("span", {}, t(prompt ? "prompt" : "copy"))],
   (e) => copy(text, e), prompt ? "primary" : "");
+/** The same command from the shell of the Proxmox host, where most people are. */
+const fromHost = (text) => (data.gateway ? `pct exec ${data.gateway} -- ${text}` : text);
+const where = () => t(data.gateway ? "onHost" : "inGateway");
+const INSTALLER = "https://raw.githubusercontent.com/CodingEmil/proxmox-agent-gateway/master/install.sh";
+const addCommand = (vmid) => command(`bash -c "$(curl -fsSL ${INSTALLER})" bash add${vmid ? " " + vmid : ""}`);
 const command = (text) => h("div", { class: "copybox command" }, h("pre", { tabindex: "0" }, text), copyButton(text));
 
 function connectPage() {
-  const key = new URLSearchParams({ lang }).toString();
-  if (connectState.guide?.key !== key && connectState.key !== key) loadGuide();
-  const guide = connectState.guide?.key === key ? connectState.guide : null;
-  const code = guide?.steps?.[0]?.code;
+  const made = connectState.made, client = made && data.clients.find((c) => c.id === made.id);
   const step = (title, ...content) => h("li", {}, h("h2", {}, title), content);
+  const form = h("form", { class: "create", onsubmit(e) { e.preventDefault(); createAccess(); } },
+    h("label", { for: "client-name" }, t("clientName")),
+    h("input", { type: "text", id: "client-name", class: "input", maxlength: "40", autocomplete: "off", placeholder: t("clientHint"), value: connectState.name, "data-key": "client-name", oninput(e) { connectState.name = e.target.value; } }),
+    h("label", { class: "check" }, h("input", { type: "checkbox", checked: connectState.readOnly, "data-key": "client-ro", onchange(e) { connectState.readOnly = e.target.checked; } }), t("readOnly")),
+    h("button", { type: "submit", class: "button primary", "data-key": "client-create" }, t("create")));
+  const seen = client ? !!client.seen : data.ai_seen;
   return [heading(t("connect"), t("connectLead")),
     h("ol", { class: "steps" },
-      step(t("prompt"), h("p", { class: "risk" }, icon("lock"), t("secret")),
-        code && guide.secret ? [fold("prompt", t("preview"), code.replaceAll(guide.secret, "••••••••••••")), copyButton(code, true)]
-          : h("div", { class: "bone" })),
-      step(t("testAi"), h("p", {}, t("testHow")), h("p", { class: data.ai_seen ? "state good" : "muted" },
-        data.ai_seen && icon("check"), t(data.ai_seen ? "seen" : "unseen"))),
-      step(t("connectCt"), h("p", {}, t("addHow")), command("pve-mcp add"),
+      step(t("create"), !made && [h("p", { class: "muted" }, t("createText")), form],
+        made && h("p", { class: "state good" }, icon("check"), made.name)),
+      step(t("prompt"), made ? [h("p", { class: "risk" }, icon("lock"), t("keyOnce")), copyButton(made.prompt, true),
+        fold("prompt", t("preview"), made.prompt.replaceAll(made.secret, "••••••••••••")),
+        h("p", {}, button(t("another"), () => { connectState.made = null; render(true); }))] : h("p", { class: "muted" }, t("createFirst"))),
+      step(t("testAi"), h("p", {}, t("testHow")), h("p", { class: "state " + (seen ? "good" : made ? "wait" : "") },
+        seen ? icon("check") : made && icon("restart"), seen ? (client ? t("connected", { name: client.name }) : t("seen")) : t(made ? "waitFor" : "unseen"))),
+      step(t("connectCt"), h("p", {}, t("addHow")), addCommand(),
         h("a", { class: "shortcut", href: "#/guests" }, t("allGuests"), icon("chevron")))),
+    clientList(),
     h("section", { class: "section" }, h("h2", {}, t("hostLogsTitle")), h("p", {}, t("hostLogsText")),
       disclosure("host", t("hostGuide"), h("div", { class: "section" }, h("p", {}, t("hostHow")),
-        h("h3", {}, t("grant")), command("pve-mcp host-logs"), h("h3", {}, t("revoke")), command("pve-mcp host-logs --remove")))),
+        h("h3", {}, t("grant")), command(fromHost("pve-mcp host-logs")), h("h3", {}, t("revoke")), command(fromHost("pve-mcp host-logs --remove"))))),
     h("a", { class: "shortcut", href: "#/notify" }, icon("bell"), t("notify"), icon("chevron"))];
+}
+function clientList() {
+  const row = (name, detail, seen, action) => h("li", { class: "row client" }, h("div", {}, h("h3", {}, name),
+    h("p", { class: "muted small" }, [detail, seen ? t("lastSeen", { time: moment(seen) }) : t("neverSeen")].filter(Boolean).join(" · "))), action);
+  const block = (id, name) => button(t("block"), () => ask({ title: t("blockTitle", { name }), text: t("blockText"), label: t("block"), danger: true,
+    run: () => api("/api/clients/remove", { id, on: false }) }), "", { "data-key": "block" + id });
+  const rows = data.clients.map((c) => row(c.name, c.read_only && t("onlyRead"), c.seen, block(c.id, c.name)));
+  if (data.shared.seen || !data.shared.on) {
+    rows.push(row(t("sharedKey"), data.shared.on ? t("sharedText") : t("blockedKey"), data.shared.seen, data.shared.on ? block("shared", t("sharedKey"))
+      : button(t("unblock"), () => ask({ title: t("sharedKey"), text: t("sharedText"), label: t("unblock"), password: true, run: (password) => api("/api/clients/remove", { id: "shared", on: true, password }) }))));
+  }
+  return rows.length > 0 && section(t("clients"), h("ul", { class: "group" }, rows));
 }
 
 // ---- Notifications ----
@@ -456,6 +631,7 @@ function notifyPage() {
 // ---- Guest inventory and access ----
 const powerLabel = (c) => t(c.status === "running" ? "on" : c.status === "stopped" ? "off" : "unknown");
 const accessLabel = (c) => t(c.access || "via");
+const noControl = () => h("div", { class: "group row section" }, h("p", {}, t("noControl"), " ", where()), command(fromHost("pve-mcp guest-control")));
 const guestLink = (c) => "#/ct/" + c.vmid;
 function guestsPage() {
   const guests = [...data.containers, ...data.guests].sort((a, b) => a.vmid - b.vmid);
@@ -480,8 +656,9 @@ function guestsPage() {
         "data-key": "search", value: guestQuery, oninput(e) { guestQuery = e.target.value; filter(); } })),
       h("div", { class: "group inventory" }, h("div", { class: "guest caption" }, h("span", {}, t("guest")), h("span", { class: "power" }, t("power")), h("span", {}, t("access"))), rows, none),
       data.guests.length > 0 && h("p", { class: "muted small" }, t("accessHint"))),
-    !data.guest_control && h("div", { class: "group row section" }, t("noControl"), command("pve-mcp guest-control")),
-    h("div", { class: "group row section" }, h("h2", {}, t("connectCt")), h("p", { class: "muted" }, t("addHow")), command("pve-mcp add"))];
+    !data.guest_control && noControl(),
+    h("div", { class: "group row section" }, h("h2", {}, t("connectCt")), h("p", { class: "muted" }, t("addHow")), addCommand()),
+    h("a", { class: "shortcut", href: "#/rules" }, icon("sliders"), t("defaults"), icon("chevron"))];
 }
 
 // ---- One container ----
@@ -492,14 +669,16 @@ function rule(c, category) {
     const body = { vmid: c.vmid, category, mode };
     if (STRICT[mode] < STRICT[now]) {
       render(true); // shows the new choice only after it is saved
-      return ask({ title: `${t("c_" + category)}: ${t("m_" + mode)}`, text: nameOf(c.vmid) + " · " + kindOf(c.vmid), label: t("confirm"), password: true, run: (password) => api("/api/rule", { ...body, password }) });
+      return ask({ title: `${t("c_" + category)}: ${t("m_" + mode)}`, text: [nameOf(c.vmid), kindOf(c.vmid)].filter(Boolean).join(" · "), label: t("confirm"), password: true, run: (password) => api("/api/rule", { ...body, password }) });
     }
     problem = "";
     try { await api("/api/rule", body); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
     refresh(true);
   };
   return h("div", { class: "row setting", role: "radiogroup", "aria-labelledby": group },
-    h("div", {}, h("h3", { id: group }, t("c_" + category)), h("p", {}, t("d_" + category))),
+    h("div", {}, h("h3", { id: group }, t("c_" + category)), h("p", {}, t("d_" + category)),
+      c.grants?.[category] && h("p", { class: "granted" }, t("grantUntil", { time: clock(c.grants[category]) }), " ",
+        button(t("grantEnd"), (e) => attempt(e, () => api("/api/grant", { vmid: c.vmid, category, minutes: 0 })), "small-button", { "data-key": "end" + c.vmid + category }))),
     h("div", { class: "segments" }, data.choices[category].map((mode) => h("label", {},
       h("input", { type: "radio", name: group, value: mode, checked: mode === now, "data-key": group + mode, onchange: () => choose(mode) }), h("span", {}, t("m_" + mode))))));
 }
@@ -507,13 +686,14 @@ function profiles(c) {
   function preset(profile) {
     const modes = {};
     for (const [category, current] of Object.entries(c.rules)) {
-      if (category === "snapshot" || (category === "root" && current === "never")) continue;
+      // What can do anything stays off until the admin turns on exactly that
+      if (category === "snapshot" || (["root", "config", "vm"].includes(category) && current === "never")) continue;
       const mode = data.choices[category].includes(profile) ? profile : "ask";
       if (mode !== current) modes[category] = mode;
     }
     const changes = Object.entries(modes);
     const apply = () => ask({
-      title: t("profile_" + profile), text: t("profileConfirm", { name: nameOf(c.vmid) + " · " + kindOf(c.vmid) }),
+      title: t("profile_" + profile), text: t("profileConfirm", { name: [nameOf(c.vmid), kindOf(c.vmid)].filter(Boolean).join(" · ") }),
       extra: h("ul", { class: "profile-preview" }, changes.map(([cat, mode]) => h("li", {},
         h("strong", {}, t("c_" + cat)), h("span", {}, t("m_" + c.rules[cat]), " → ", t("m_" + mode))))),
       label: t("apply"), password: changes.some(([cat, mode]) => STRICT[mode] < STRICT[c.rules[cat]]),
@@ -525,53 +705,153 @@ function profiles(c) {
     h("div", { class: "profiles" }, ["never", "ask", "auto"].map(preset)), h("p", { class: "muted small" }, t("profileInfo"))));
 }
 
+const OUTSIDE = ["start", "stop", "resources", "save", "rollback"];
+function ruleGroups(c) {
+  const all = Object.keys(c.rules);
+  return [["inside", all.filter((cat) => !OUTSIDE.includes(cat))], ["outside", all.filter((cat) => OUTSIDE.includes(cat))]].map(([title, items]) =>
+    items.length > 0 && section(t(title), h("div", { class: "group" }, items.map((cat) => rule(c, cat)))));
+}
+function rulesPage() {
+  const c = { vmid: 0, rules: data.defaults }, f = data.features;
+  const extra = (on, title, name, hint) => h("div", { class: "row section" }, h("div", { class: "title-row" }, h("h3", {}, t(title)), on && h("span", { class: "state good" }, icon("check"), t("moreOn"))),
+    hint && h("p", { class: "muted small" }, t(hint)), !on && command(fromHost("pve-mcp guest-control --add " + name)));
+  return [heading(t("defaults"), t("defaultsLead")), profiles(c), ruleGroups(c),
+    data.guest_control ? section(t("more"), h("p", { class: "muted" }, t("moreText")), h("div", { class: "group" },
+      extra(f.backup.length > 0, "moreBackup", "backup"), extra(f.disk, "moreDisk", "disk"), extra(f.vm, "moreVm", "vm", "vmHint"))) : noControl()];
+}
+
 function containerPage(c) {
   const waiting = data.pending.filter((r) => r.vmid === c.vmid);
   const mine = [...data.running, ...data.recent].filter((r) => r.vmid === c.vmid).slice(0, 8);
   const folders = (list) => h("ul", { class: "group paths" }, list.map((p) => h("li", {}, icon("lock"), p)));
   const connected = "access" in c;
   const categories = Object.keys(c.rules);
-  const exterior = ["start", "stop", "resources"];
-  const rules = (title, items) => items.length > 0 && section(t(title), h("div", { class: "group" }, items.map((cat) => rule(c, cat))));
+  const own = c.own.filter((cat) => cat in c.rules);
   return [h("div", { class: "section" }, h("a", { class: "shortcut back", href: "#/guests" }, icon("chevron"), t("allGuests")),
       heading(nameOf(c.vmid), [kindOf(c.vmid), powerLabel(c), accessLabel(c)].join(" · "))),
     waiting.length > 0 && h("div", { class: "section" }, waiting.map(approval)),
     !connected && h("section", { class: "group row section" }, h("h2", {}, t("access")), h("p", {}, t("accessHint")),
-      c.type !== "qemu" && [h("p", { class: "muted" }, t("connectCtHow")), command("pve-mcp add " + c.vmid)]),
+      c.type !== "qemu" && [h("p", { class: "muted" }, t("onHost")), addCommand(c.vmid)]),
     categories.length > 0 && profiles(c),
-    rules("inside", categories.filter((cat) => !exterior.includes(cat))),
-    rules("outside", categories.filter((cat) => exterior.includes(cat))),
-    !data.guest_control && h("div", { class: "group row section" }, t("noControl"), command("pve-mcp guest-control")),
+    ruleGroups(c),
+    categories.length > 0 && h("div", { class: "title-row" }, own.length
+      ? [h("p", { class: "muted small" }, t("ownRules", { list: own.map((cat) => t("c_" + cat)).join(", ") })), button(t("resetRules"), () => ask({
+        title: t("resetRules"), text: t("resetText"), label: t("resetRules"), password: own.some((cat) => STRICT[data.defaults[cat]] < STRICT[c.rules[cat]] || c.shell === false),
+        run: (password) => api("/api/rule", { vmid: c.vmid, before: c.rules, modes: Object.fromEntries(own.map((cat) => [cat, null])), password }) }), "", { "data-key": "reset" + c.vmid })]
+      : h("a", { class: "shortcut", href: "#/rules" }, icon("sliders"), t("defaults"), icon("chevron"))),
+    !data.guest_control && noControl(),
     connected && section(t("access"), h("dl", { class: "group facts" },
       h("dt", {}, t("own")), h("dd", {}, c.shell ? t("shell") : t("noShell")),
       h("dt", {}, t("logs")), h("dd", {}, c.logs ? t("logsYes") : t("logsNo")),
       c.compose.length > 0 && [h("dt", {}, t("composeApps")), h("dd", {}, c.compose.join(", "))],
       c.open.length > 0 && [h("dt", {}, t("open")), h("dd", {}, c.open.map((p) => h("div", {}, h("code", {}, p))))]),
-      h("p", { class: "muted small" }, t("changeHow")), command("pve-mcp add " + c.vmid)),
+      h("p", { class: "muted small" }, where()), command(fromHost("pve-mcp add " + c.vmid))),
     connected && section(t("locked"), c.protect.length ? folders(c.protect) : h("p", { class: "muted" }, t("nothingLocked"))),
     mine.length > 0 && section(t("recent"), h("ul", { class: "group" }, mine.map((r) => requestEntry(r, true))))];
 }
 
 // ---- History ----
+const past = { view: "important", vmid: "", days: "0", q: "", items: null, before: null, version: -1, run: 0 };
+/** more: the next page. Otherwise the newest entries, older ones that are already loaded stay. */
+async function loadHistory(more) {
+  const run = ++past.run, version = data.version;
+  const query = new URLSearchParams({ view: past.view, vmid: past.vmid, days: past.days, q: past.q, ...(more ? { before: String(past.before) } : {}) });
+  try {
+    const page = await api("/api/history?" + query);
+    if (run !== past.run) return;
+    if (more) { past.items = [...past.items, ...page.items]; past.before = page.before; }
+    else {
+      const last = page.items.at(-1)?.ts ?? 0, kept = page.before && past.items ? past.items.filter((i) => i.ts < last) : [];
+      past.items = [...page.items, ...kept];
+      if (!kept.length) past.before = page.before;
+    }
+    past.version = version;
+  } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); past.items ??= []; past.version = version; }
+  if (data && route().key === "history") render(true);
+}
+function filterHistory(change) {
+  Object.assign(past, change, { items: null, before: null });
+  render(true);
+  loadHistory();
+}
+/** Puts what the AI has only looked at in one guest within half an hour into one entry. */
+function timeline(items) {
+  const out = [], open = new Map();
+  for (const i of items) {
+    const group = i.kind === "read" && open.get(i.vmid);
+    if (group && group.first - i.ts < 1800 && dayOf(group.ts) === dayOf(i.ts)) {
+      group.items.push(i);
+      group.first = i.ts;
+    } else if (i.kind === "read") {
+      const made = { type: "reads", ts: i.ts, first: i.ts, vmid: i.vmid, items: [i] };
+      open.set(i.vmid, made);
+      out.push(made);
+    } else out.push(i);
+  }
+  return out;
+}
 function eventTitle(e) {
   const v = e.verb, d = e.detail;
-  if (v.startsWith("guest-") && d.action) return actionTitle(d.action);
-  if (["allowed", "denied"].includes(v)) return `${t("e_" + v)}: ${actionTitle(d.action || {})}`;
-  if (v === "rule") return `${t("c_" + d.category)}: ${t("m_" + d.mode)}`;
-  const plain = (x) => { const [verb, action] = x.startsWith("compose-") ? ["compose", x.slice(8)] : x.startsWith("guest-") && x !== "guest-resources" ? ["guest-power", x.slice(6)] : [x]; return TEXT[lang]["e_" + x] || (TEXT[lang]["a_" + verb + (action ? "_" + action : "")] ? actionTitle({ verb, action, ...d }).replace(/: $/, "") : x); };
-  if (v.startsWith("denied:")) return `${t("e_refused")}: ${plain(v.slice(7))}`;
-  if (v.startsWith("ask:")) return `${t("e_ask")}: ${plain(v.slice(4))}`;
+  if (v === "rule") return `${t("c_" + d.category)}: ${d.mode ? t("m_" + d.mode) : t("ruleDefault")}`;
+  if (v === "client") return t("e_client_" + d.action, { name: d.name || t("sharedKey") });
+  if (v === "grant") return d.minutes ? t("e_grant", { time: t("hours", { n: d.minutes / 60 }), what: t("c_" + d.category) }) : t("e_grant_end", { what: t("c_" + d.category) });
+  if (["allowed", "denied"].includes(v)) return `${t("e_" + v)}: ${actionTitle(d.action || {})}`; // from earlier versions
+  if (d.action?.verb) return actionTitle(d.action);
+  const plain = (x) => {
+    const verb = WITH_ACTION.find((w) => x.startsWith(w + "-")) || (x.startsWith("guest-") && ["start", "stop", "shutdown", "reboot"].includes(x.slice(6)) ? "guest-power" : "");
+    const action = verb && x.slice(verb === "guest-power" ? 6 : verb.length + 1), key = verb ? `a_${verb}_${action}` : "a_" + x;
+    return TEXT[lang]["e_" + x] ? t("e_" + x, d) : TEXT[lang][key] ? t(key, d).replace(/: $/, "") : x;
+  };
+  if (v.startsWith("denied:")) return `${t("e_refused")}: ${TEXT[lang]["r_" + v.slice(7)] ? t("r_" + v.slice(7)) : plain(v.slice(7))}`;
   if (v.startsWith("plan-")) return `${t("e_plan")}: ${plain(v.slice(5))}`;
-  if (v.endsWith("-start")) return `${t("e_start")}: ${plain(v.slice(0, -6))}`;
   return plain(v);
 }
 function eventEntry(e) {
+  const d = e.detail;
+  const below = [d.client && h("p", {}, t("from", { name: d.client })), d.ip && h("p", {}, t("ipFrom", { ip: d.ip })),
+    e.verb.startsWith("denied:") && d.reason === "rule" && h("p", {}, t("ruleSays")), e.verb === "snapshot-left" && h("p", {}, d.reason),
+    d.cmd_preview && h("code", {}, d.cmd_preview)].filter(Boolean);
   return h("li", { class: "entry" }, time(e.ts),
-    h("div", { class: "what" }, eventTitle(e), e.vmid && [" ", h("span", { class: "where" }, place((e.detail.action?.verb || e.verb).replace("ask:", "").replace("denied:", ""), e.vmid))]),
-    !e.ok && h("span", { class: "state bad" }, icon("x"), t("st_failed")),
-    e.detail.cmd_preview && h("div", { class: "below" }, h("code", {}, e.detail.cmd_preview)));
+    h("div", { class: "what" }, eventTitle(e), e.vmid !== null && [" ", h("span", { class: "where" }, place(e.verb.replace("denied:", ""), e.vmid))]),
+    !e.ok && e.kind !== "refused" ? h("span", { class: "state bad" }, icon("x"), t("st_failed")) : e.verb === "exec" && d.rc > 0 && h("span", { class: "state" }, t("exitCode", { rc: d.rc })),
+    below.length > 0 && h("div", { class: "below" }, below));
 }
-const historyPage = () => [heading(t("history"), t("historyLead")), data.events.length ? byDay(data.events, (e) => e.ts, eventEntry) : empty("history", t("noHistory"))];
+function readsEntry(g) {
+  if (g.items.length === 1) return eventEntry(g.items[0]);
+  const counts = new Map();
+  for (const e of g.items) if (e.verb !== "exec") counts.set(eventTitle(e), (counts.get(eventTitle(e)) || 0) + 1);
+  const commands = g.items.filter((e) => e.verb === "exec");
+  const first = clock(g.first), last = clock(g.ts), names = [...new Set(g.items.map((e) => e.detail.client).filter(Boolean))].join(", ");
+  const lines = [...[...counts].map(([title, n]) => (n > 1 ? `${n} × ${title}` : title)), commands.length > 0 && `${commands.length} × ${t("e_exec")}`].filter(Boolean);
+  return h("li", { class: "entry reads" }, time(g.ts),
+    h("div", { class: "what" }, t("reads", { n: g.items.length }), g.vmid !== null && [" ", h("span", { class: "where" }, t("inContainer", { name: nameOf(g.vmid) }))]),
+    icon("eye"), h("div", { class: "below" }, h("p", {}, [first !== last && `${first} – ${last}`, names && t("from", { name: names })].filter(Boolean).join(", ")), h("p", {}, lines.join(", ")),
+      commands.length > 0 && disclosure("g" + g.items.at(-1).n, t("cmd"), h("ul", { class: "commands" }, commands.map((e) => h("li", {}, time(e.ts), h("code", {}, e.detail.cmd_preview), e.detail.rc > 0 && h("span", {}, t("exitCode", { rc: e.detail.rc }))))))));
+}
+function historyPage() {
+  if (past.version !== data.version && past.items) queueMicrotask(() => loadHistory());
+  else if (!past.items && past.run === 0) queueMicrotask(() => loadHistory());
+  const guests = [...data.containers, ...data.guests].sort((a, b) => a.vmid - b.vmid);
+  const choice = (key, label, options) => h("select", { class: "input", "aria-label": label, "data-key": "h-" + key, onchange: (e) => filterHistory({ [key]: e.target.value }) },
+    options.map(([value, text]) => h("option", { value, selected: past[key] === value }, text)));
+  const views = ["important", "changes", "decisions", "errors", "all"];
+  const row = (i) => (i.type === "request" ? requestEntry(i) : i.type === "reads" ? readsEntry(i) : eventEntry(i));
+  const untouched = !past.q && !past.vmid && past.days === "0";
+  return [heading(t("history"), t("historyLead")),
+    h("div", { class: "filters" },
+      h("div", { class: "segments", role: "radiogroup", "aria-label": t("view") }, views.map((view) => h("label", {},
+        h("input", { type: "radio", name: "view", value: view, checked: past.view === view, "data-key": "h-" + view, onchange: () => filterHistory({ view }) }), h("span", {}, t("v_" + view))))),
+      h("div", { class: "filter-row" },
+        h("label", { class: "search" }, icon("search"), h("input", { type: "search", placeholder: t("searchHistory"), "aria-label": t("searchHistory"), value: past.q, "data-key": "h-q",
+          oninput(e) { past.q = e.target.value; clearTimeout(past.timer); past.timer = setTimeout(() => filterHistory({}), 300); } })),
+        choice("vmid", t("guest"), [["", t("everyGuest")], ...guests.map((g) => [String(g.vmid), `${g.name || kindOf(g.vmid)} (${g.vmid})`])]),
+        choice("days", t("period"), ["0", "1", "7", "30"].map((d) => [d, t("d_" + d)])))),
+    !past.items ? h("div", { class: "bone" })
+      : past.items.length ? h("div", { class: "days" }, byDay(timeline(past.items), (i) => i.ts, row))
+      : empty("history", t(!untouched ? "nothingFound" : past.view === "important" ? "nothingImportant" : past.view === "all" ? "noHistory" : "nothingFound"), past.view !== "all" && t("nothingFoundText"),
+        past.view !== "all" && button(t("showAll"), () => filterHistory({ view: "all" }))),
+    past.before && h("div", { class: "actions center" }, button(t("older"), (e) => { e.currentTarget.disabled = true; loadHistory(true); }, "", { "data-key": "h-more" }))];
+}
 
 // ---- Shell ----
 function route() {
@@ -580,6 +860,7 @@ function route() {
   return c ? { key: "ct" + c.vmid, title: nameOf(c.vmid), page: () => containerPage(c) }
     : page === "guests" ? { key: "guests", title: t("guests"), page: guestsPage }
     : page === "connect" ? { key: "connect", title: t("connect"), page: connectPage }
+    : page === "rules" ? { key: "rules", title: t("defaults"), page: rulesPage }
     : page === "notify" ? { key: "notify", title: t("notify"), page: notifyPage }
     : page === "history" ? { key: "history", title: t("history"), page: historyPage } : { key: "requests", title: t("requests"), page: requestsPage };
 }
@@ -622,6 +903,7 @@ function sidebar(current) {
       link("history", "#/history", "history", t("history")),
       link("connect", "#/connect", "plug", t("connect")),
       link("notify", "#/notify", "bell", t("notify")),
+      link("rules", "#/rules", "sliders", t("defaults")),
       h("h2", {}, t("containers")), link("guests", "#/guests", "search", t("allGuests")),
       data.containers.length ? data.containers.map(guest) : h("p", { class: "row muted small" }, t("noContainersText")),
       data.guests.length > 0 && [h("h2", {}, t("others")), data.guests.map(guest)]),
@@ -649,13 +931,15 @@ function render(force) {
   const r = route();
   document.documentElement.lang = lang;
   document.title = (data.pending.length ? `(${data.pending.length}) ` : "") + `${r.title}, ${t("title")}`;
-  const state = JSON.stringify([{ ...data, now: 0 }, r.key, lang, offline, problem, unlocking]);
+  const state = JSON.stringify([{ ...data, now: 0, version: 0 }, r.key, lang, offline, problem, unlocking]);
   // Nothing new, or a password is being typed: leave the page alone
-  if (!force && (state === shown || document.querySelector("main .field input"))) return;
+  const typing = document.querySelector("main .field input");
+  if (!force && state === shown && !typing && r.key === "history" && past.items && past.version !== data.version) return loadHistory();
+  if (!force && (state === shown || typing)) return;
   shown = state;
   const focused = document.activeElement;
   const focus = focused?.closest("[data-key]")?.dataset.key;
-  const cursor = focus === "search" ? [focused.selectionStart, focused.selectionEnd] : null;
+  const cursor = ["search", "h-q", "client-name"].includes(focus) ? [focused.selectionStart, focused.selectionEnd] : null;
   const oldNav = document.querySelector(".sidebar nav");
   const scroll = oldNav?.scrollTop || 0;
   const wasOpen = !!document.querySelector(".shell.open");
@@ -713,8 +997,7 @@ addEventListener("hashchange", () => {
   unlocking = problem = "";
   document.getElementById("dialog").close();
   document.querySelector(".shell")?.classList.remove("open");
-  connectState.key = "";
-  connectState.guide = null;
+  connectState.made = null; // the key is shown only once
   render(true);
   scrollTo(0, 0);
 });
@@ -728,8 +1011,10 @@ matchMedia("(max-width: 60rem)").addEventListener("change", () => {
 function showLogin() {
   clearTimeout(timer);
   data = null;
-  connectState.key = guestQuery = "";
-  connectState.guide = null;
+  guestQuery = "";
+  connectState.made = null;
+  Object.assign(past, { items: null, before: null, version: -1, run: 0, q: "", vmid: "" });
+  outputs.clear();
   opened.clear();
   shown = unlocking = problem = "";
   document.documentElement.lang = lang;

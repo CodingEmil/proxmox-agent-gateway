@@ -1,6 +1,9 @@
+import asyncio
 import contextlib
+import contextvars
 import datetime
 import functools
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -60,6 +63,8 @@ LAN = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
 MCP_ALLOWED_CLIENTS = None if _raw_clients == "*" else [ipaddress.ip_network(c) for c in (
     "127.0.0.0/8", *(LAN if _raw_clients == "lan" else (c.strip() for c in _raw_clients.split(",") if c.strip())))]
 
+AUDIT_MAX_BYTES = 20_000_000  # then a new file starts, one old file is kept
+SEEN_SECONDS = 60
 MAX_CAPTURE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 32_768
 JOB_WAIT_SECONDS = 40  # below the 60 s after which some MCP clients give up
@@ -198,24 +203,33 @@ def ask_website(op: str, timeout: float = 5, **fields) -> dict[str, Any]:
     return res
 
 
+# Who is asking: {"id", "name", "read_only"} from the website, empty for the shared key
+CLIENT: contextvars.ContextVar[dict] = contextvars.ContextVar("client", default={})
+_audit_lock = threading.Lock()
+
+
 def audit(verb: str, vmid: int | None, ok: bool, detail: dict | None = None,
           request_id: str | None = None) -> None:
+    detail = {**(detail or {}), **({"client": CLIENT.get()["name"]} if CLIENT.get() else {})}
     entry = {
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "verb": verb,
         "vmid": vmid,
         "ok": ok,
         "request_id": request_id,
-        "detail": detail or {},
+        "detail": detail,
     }
     try:
         AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
-        with AUDIT_LOG.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with _audit_lock:
+            if AUDIT_LOG.exists() and AUDIT_LOG.stat().st_size > AUDIT_MAX_BYTES:
+                os.replace(AUDIT_LOG, AUDIT_LOG.with_suffix(".old.jsonl"))
+            with AUDIT_LOG.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError:
         pass
     with contextlib.suppress(RuntimeError):  # history on the website, the log file above is the record
-        ask_website("event", timeout=2, verb=verb, vmid=vmid, ok=ok, detail=entry["detail"])
+        ask_website("event", timeout=2, verb=verb, vmid=vmid, ok=ok, detail=detail, request_id=request_id)
 
 
 def freeze_state() -> dict[str, Any]:
@@ -566,7 +580,7 @@ def call_ct_broker(vmid: int, host: str, payload: dict[str, Any], timeout: int =
     if "error" in data:
         hint = ""
         if str(data.get("detail", "")).startswith("Unknown verb"):
-            hint = f" (outdated broker in CT {vmid}: an admin must run `pve-mcp add {vmid}` on the gateway)"
+            hint = f" (outdated broker in CT {vmid}: an admin must run `pve-mcp upgrade` on the gateway)"
         raise RuntimeError(f"{data['error']}: {data.get('detail') or data['error']}{hint}")
     if request_id is not None:
         if "request_id" in data:
@@ -590,6 +604,9 @@ def tool(annotations: ToolAnnotations):
     def register(fn):
         @functools.wraps(fn)
         async def in_thread(*args, **kwargs):
+            if CLIENT.get().get("read_only") and not annotations.readOnlyHint:
+                audit("denied:read-only", kwargs.get("vmid") if type(kwargs.get("vmid")) is int else None, False, {"tool": fn.__name__})
+                raise PermissionError("The admin has set up this AI for monitoring only. Tell the user, do not try another way.")
             return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
         mcp.tool(annotations=annotations)(in_thread)
         return fn
@@ -859,14 +876,15 @@ def get_disk_smart(node: str, disk: str) -> dict[str, Any]:
             "attributes": attrs, "text": sanitize_text(data.get("text") or "", 8000), "untrusted": True}
 
 
+JOURNAL_PAGES = 20  # of 500 rows, searched backwards for one service
 HOST_SERVICE_RE = re.compile(r"^[a-zA-Z0-9._@-]{1,64}$")
 
 
 @tool(RO_ANN)
-def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80, service: str = "") -> dict[str, Any]:
-    """Read host journal messages for one hour before estimated boot or now (optionally filtered by service name). Requires Sys.Syslog. Secrets are redacted."""
-    if window not in ("pre_boot", "recent") or type(max_lines) is not int or not 1 <= max_lines <= 200:
-        raise ValueError("Expected pre_boot/recent and 1-200 lines")
+def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80, service: str = "", hours: int = 1) -> dict[str, Any]:
+    """Read the newest host journal messages of the last hours (1-24) before the estimated boot (pre_boot) or before now (recent), optionally of one service such as pveproxy, kernel or sshd. Requires Sys.Syslog. Secrets are redacted. truncated=true: older lines were left out."""
+    if window not in ("pre_boot", "recent") or type(max_lines) is not int or not 1 <= max_lines <= 200 or type(hours) is not int or not 1 <= hours <= 24:
+        raise ValueError("Expected pre_boot/recent, 1-200 lines and 1-24 hours")
     if service and (not isinstance(service, str) or not HOST_SERVICE_RE.match(service)):
         raise ValueError("Invalid service filter")
     _require_online_node(node)
@@ -875,34 +893,53 @@ def get_host_journal(node: str, window: str = "pre_boot", max_lines: int = 80, s
     zone = ZoneInfo(clock["timezone"])
     query = {
         key: datetime.datetime.fromtimestamp(ts, zone).strftime("%Y-%m-%d %H:%M:%S")
-        for key, ts in (("since", end - 3600), ("until", end))
+        for key, ts in (("since", end - 3600 * hours), ("until", end))
     }
     result = {"node": node, "window": window, **query, "timezone": clock["timezone"],
               "estimated_boot": boot, "untrusted": True}
     if service:
         result["service"] = service
 
-    def page(start: int):
-        params = urllib.parse.urlencode({**query, "start": start, "limit": 500})
+    def page(start: int, **more):
+        params = urllib.parse.urlencode({**query, "start": start, "limit": 500, **more})
         return pve_get(f"nodes/{node}/syslog?{params}", with_total=True)
 
+    def tail(**more) -> tuple[list, int]:
+        """The last 500 rows. Without a total this is the only page."""
+        rows, total = page(0, **more)
+        total = total if isinstance(total, int) else len(rows)
+        return (page(total - 500, **more)[0] if total > 500 else rows), total
+
+    pattern = re.compile(rf"^\S+\s+\d{{1,2}}\s+\d{{2}}:\d{{2}}:\d{{2}}\s+\S+\s+{re.escape(service)}(?:\[\d+\])?:") if service else None
     try:
-        rows, total = page(0)
-        if isinstance(total, int) and total > 500:
-            rows, _ = page(total - 500)
+        rows, total = tail()
+        if pattern:
+            # First by the name in the line, which also knows kernel and sshd. Then Proxmox searches the unit of this name.
+            found = [r for r in rows if isinstance(r.get("t"), str) and pattern.match(r["t"])]
+            start = total - 500
+            for _ in range(JOURNAL_PAGES):
+                if len(found) >= max_lines or start <= 0:
+                    break
+                start, size = max(0, start - 500), min(500, start)
+                found = [r for r in page(start)[0][:size] if isinstance(r.get("t"), str) and pattern.match(r["t"])] + found
+            if not found:
+                with contextlib.suppress(RuntimeError):  # no such unit
+                    found, start = tail(service=service)
+                    start -= 500
+            rows, total = found, max(0, start) + len(found)
     except (RuntimeError, ValueError, OSError, http.client.HTTPException) as exc:
         return {**result, "available": False, "error": _api_error(exc), "required_privilege": "Sys.Syslog"}
-    svc_pat = re.compile(rf"^\S+\s+\d{{1,2}}\s+\d{{2}}:\d{{2}}:\d{{2}}\s+\S+\s+{re.escape(service)}(?:\[\d+\])?:") if service else None
-    lines = []
+    lines, hidden = [], 0
     for row in rows:
         line = row.get("t")
-        if not isinstance(line, str) or (svc_pat and not svc_pat.match(line)):
+        if not isinstance(line, str) or line.startswith("-- "):
             continue
         if re.search(r"(?i)command line:|cmdline|private key|password|token|secret|authorization|cookie|://", line):
+            hidden += 1
             continue
         lines.append(sanitize_text(line, 320))
-    return {**result, "available": True, "lines": lines[-max_lines:],
-            "truncated": len(lines) > max_lines or (total > 500 if isinstance(total, int) else len(rows) >= 500)}
+    return {**result, "available": True, "lines": lines[-max_lines:], "redacted_lines": hidden,
+            "truncated": len(lines) > max_lines or total > len(rows)}
 
 
 @tool(RO_ANN)
@@ -1860,7 +1897,8 @@ def run_in_container(vmid: int, command: str) -> dict[str, Any]:
     try:
         args = ssh_base_args("ai_ops_key", "ai-ops", entry["host"]) + [command]
         rc, out, err = run_bounded(args, timeout=75)
-        audit("exec", vmid, rc == 0, {"cmd_preview": sanitize_text(command, 120), "rc": rc}, request_id=rid)
+        # A command such as grep without a match is not a failure of the connection
+        audit("exec", vmid, rc not in (124, 137, 255), {"cmd_preview": sanitize_text(command, 120), "rc": rc}, request_id=rid)
         return {
             "vmid": vmid,
             "user": "ai-ops",
@@ -1889,8 +1927,11 @@ def job_reply(vmid: int, res: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
-SNAPSHOT_FOR = ("update", "repair", "app-update", "compose-up", "root-exec")
-JOB_VERBS = ("update", "repair", "app-update", "root-exec")
+SNAPSHOT_FOR = ("update", "repair", "app-update", "compose-up", "root-exec", "install")
+JOB_VERBS = ("update", "repair", "app-update", "root-exec", "install")
+
+
+PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,79}[a-z0-9+.]")
 
 
 def is_job(action: dict[str, Any]) -> bool:
@@ -1898,8 +1939,8 @@ def is_job(action: dict[str, Any]) -> bool:
 
 
 def action_name(action: dict[str, Any]) -> str:
-    if action["verb"] == "guest-power":
-        return f"guest-{action['action']}"
+    if action["verb"] in ("guest-power", "service"):
+        return f"{action['verb'].split('-')[0]}-{action['action']}"
     return f"compose-{action['action']}" if action["verb"] == "compose" else action["verb"]
 
 
@@ -1956,7 +1997,7 @@ def report(request_id: str, ok: bool, result: dict[str, Any]) -> None:
             time.sleep(3)
 
 
-DIRECT_TIMEOUTS = {"restart": 70, "cleanup": 230, "compose": 90}
+DIRECT_TIMEOUTS = {"restart": 70, "cleanup": 230, "compose": 90, "service": 70, "file-edit": 30, "file-undo": 30}
 
 
 def execute(vmid: int, action: dict[str, Any], request_id: str, approval: dict[str, Any]) -> dict[str, Any]:
@@ -1986,7 +2027,7 @@ def execute(vmid: int, action: dict[str, Any], request_id: str, approval: dict[s
 def change(vmid: int, action: dict[str, Any], request_id: str, reason: str = "") -> dict[str, Any]:
     """Every change goes through here: the rules of the admin decide whether it runs, waits for an answer or is refused."""
     require_not_frozen(action_name(action), vmid, request_id=request_id)
-    asked = ask_website("request", timeout=60, id=request_id, vmid=vmid, action=action, reason=reason)
+    asked = ask_website("request", timeout=60, id=request_id, vmid=vmid, action=action, reason=reason, client=CLIENT.get().get("name", ""))
     if asked["state"] == "denied":
         audit(f"denied:{action_name(action)}", vmid, False, {"reason": "rule"}, request_id=request_id)
         raise PermissionError(f"{asked.get('detail')}. The admin can change this rule on {WEB_URL}")
@@ -2005,7 +2046,8 @@ def request_reply(row: dict[str, Any]) -> dict[str, Any]:
         result = row.get("result") or {}
         if "error" in result and "exit_code" not in result:
             raise RuntimeError(f"{result['error']} (job {row['id']})")
-        return {"job_id": row["id"], **result, "state": "finished"}
+        # Output of a VM comes through the website without the filter that containers have
+        return {"job_id": row["id"], **sanitize_value(result), "state": "finished"}
     notes = {
         "pending": f"Not started. The admin has to allow this on {WEB_URL}. Tell the user, then call {again}. "
                    "It starts by itself after the approval. Do not request it again.",
@@ -2014,7 +2056,10 @@ def request_reply(row: dict[str, Any]) -> dict[str, Any]:
         "denied": "The admin has denied this. Do not try to reach the same goal another way, ask the user.",
         "expired": "Nobody answered in time, so this was not started. Ask the user whether it is still wanted.",
     }
-    return {"job_id": row["id"], "state": "waiting_for_approval" if state == "pending" else state, "note": notes[state],
+    said = {"admin_says": row["note"]} if state == "denied" and row.get("note") else {}
+    if said:
+        notes["denied"] = "The admin has denied this and says why in admin_says. Follow that, or ask the user."
+    return {"job_id": row["id"], "state": "waiting_for_approval" if state == "pending" else state, "note": notes[state], **said,
             **({"approve_at": WEB_URL} if state == "pending" else {})}
 
 
@@ -2160,6 +2205,48 @@ def run_as_root(vmid: int, command: str, reason: str) -> dict[str, Any]:
 
 
 @tool(RESTART_ANN)
+def edit_config(vmid: int, path: str, old_text: str, new_text: str, reason: str) -> dict[str, Any]:
+    """Change one text file inside an 'ops'-enrolled LXC as root, e.g. a configuration in /etc or /opt. Replaces old_text, which must occur exactly once (read the file first with run_in_container), by new_text. Empty old_text creates a new file. The admin sees both texts side by side and has to allow it. The old file is kept, so the admin can take the change back with one click. Better than run_as_root for this. Restart the service afterwards if it needs that. reason: one plain sentence for the admin, in the user's language."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("file-edit", vmid, request_id=rid)
+    _, entry = require_target(vmid, ("ops",), request_id=rid)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("The admin needs a reason")
+    action = {"verb": "file-edit", "path": path, "old": old_text, "new": new_text}
+    if old_text == new_text or not all(isinstance(v, str) and len(v) <= 4000 for v in action.values()):
+        raise ValueError("path, old_text and new_text must be different texts of up to 4000 characters")
+    with ct_lock(vmid):  # tell the AI about a typing error now, not after the admin has answered
+        call_ct_broker(vmid, entry["host"], {**action, "verb": "plan-file-edit"}, timeout=30, request_id=rid)
+    return change(vmid, action, rid, reason)
+
+
+@tool(RESTART_ANN)
+def set_service(vmid: int, service: str, action: str, reason: str) -> dict[str, Any]:
+    """Start, stop, enable (start now and at boot) or disable (stop now and at boot) a .service unit inside an 'ops'-enrolled LXC. The admin confirms it on the website. For a restart use restart_service. reason: one plain sentence for the admin, in the user's language."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("service", vmid, request_id=rid)
+    require_target(vmid, ("ops",), request_id=rid)
+    if action not in ("start", "stop", "enable", "disable"):
+        raise ValueError("action must be start, stop, enable or disable")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("The admin needs a reason")
+    return change(vmid, {"verb": "service", "service": service, "action": action}, rid, reason)
+
+
+@tool(OPS_NET_ANN)
+def install_packages(vmid: int, packages: list[str], reason: str) -> dict[str, Any]:
+    """Install up to 20 packages with apt inside an 'ops'-enrolled LXC, from the sources that are set up there. Never removes a package. The admin confirms the names on the website. Runs as a job: if state is running, ask job_status. reason: one plain sentence for the admin, in the user's language."""
+    rid = secrets.token_hex(8)
+    require_not_frozen("install", vmid, request_id=rid)
+    require_target(vmid, ("ops",), request_id=rid)
+    if not isinstance(packages, list) or not 1 <= len(packages) <= 20 or not all(isinstance(p, str) and PACKAGE_RE.fullmatch(p) for p in packages):
+        raise ValueError("packages must be 1 to 20 names of packages")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("The admin needs a reason")
+    return change(vmid, {"verb": "install", "packages": " ".join(packages)}, rid, reason)
+
+
+@tool(RESTART_ANN)
 def cleanup(vmid: int, target: str, dry_run: bool = True) -> dict[str, Any]:
     """Free disk space inside an 'ops'-enrolled LXC via ct-ops-broker. target: 'apt' (package cache), 'journal' (archived logs older than 14 days, deletes them for good, needs journal access) or 'docker' (untagged images and build cache, never volumes; after a Compose update this removes the previous image, so make sure the new one works first). Only previews unless dry_run=False."""
     rid = secrets.token_hex(8)
@@ -2230,6 +2317,51 @@ def set_guest_resources(vmid: int, reason: str, memory_mib: int = 0, cores: int 
         raise ValueError("The admin needs a reason")
     action = {"verb": "guest-resources", **({"memory": memory_mib} if memory_mib else {}), **({"cores": cores} if cores else {})}
     return change(vmid, action, rid, reason)
+
+
+def guest_change(vmid: int, action: dict[str, Any], reason: str) -> dict[str, Any]:
+    validate_vmid(vmid)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("The admin needs a reason")
+    return change(vmid, action, secrets.token_hex(8), reason)
+
+
+@tool(RESTART_ANN)
+def guest_snapshot(vmid: int, action: str, reason: str, name: str = "") -> dict[str, Any]:
+    """Make a snapshot of a container or VM (action 'create', it is deleted after three days) or go back to one (action 'rollback', name from get_guest_details). A rollback discards everything that has changed in the guest since then, data included: suggest it only if the user wants that. The admin confirms it on the website. reason: one plain sentence for the admin, in the user's language."""
+    if action == "create":
+        name = f"ai-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-manual"
+    return guest_change(vmid, {"verb": "guest-snapshot", "action": action, "name": name}, reason)
+
+
+@tool(RESTART_ANN)
+def guest_backup(vmid: int, storage: str, reason: str) -> dict[str, Any]:
+    """Start a backup of a container or VM now, to a storage that the admin has allowed for this (an error names the allowed ones). Old backups are never deleted. The admin confirms it on the website. Takes long: ask job_status. reason: one plain sentence for the admin, in the user's language."""
+    return guest_change(vmid, {"verb": "guest-backup", "storage": storage}, reason)
+
+
+@tool(RESTART_ANN)
+def grow_disk(vmid: int, disk: str, add_gib: int, reason: str) -> dict[str, Any]:
+    """Make a disk of a container or VM larger by 1 to 100 GiB. disk: name from get_guest_details, e.g. 'rootfs', 'mp0' or 'scsi0'. This cannot be undone, a disk never shrinks: look for things to clean up first. In a VM the partition has to be enlarged as well. The admin confirms it on the website. reason: one plain sentence for the admin, in the user's language."""
+    return guest_change(vmid, {"verb": "guest-disk", "disk": disk, "add_gib": add_gib}, reason)
+
+
+@tool(RO_ANN)
+def get_vm_info(vmid: int) -> dict[str, Any]:
+    """Operating system, file systems with free space and IP addresses inside a VM, through the QEMU guest agent. Only for VMs that the admin has opened for this on the website."""
+    validate_vmid(vmid)
+    require_not_frozen("vm-info", vmid)
+    info = sanitize_value(ask_website("vm-info", timeout=60, vmid=vmid)["info"])
+    audit("vm-info", vmid, True)
+    return info
+
+
+@tool(OPS_NET_ANN)
+def run_in_vm(vmid: int, command: str, reason: str) -> dict[str, Any]:
+    """Ask the admin to allow one command inside a VM, through the QEMU guest agent. It runs with full rights: /bin/sh as root on Linux, PowerShell on Windows. The admin sees the exact command and allows or denies it. Only for VMs that the admin has opened for this. Keep the command short and readable, up to 10 minutes. reason: one plain sentence for the admin, in the user's language."""
+    if not isinstance(command, str) or not command.strip() or len(command) > 4000:
+        raise ValueError("Invalid command (1 to 4000 characters)")
+    return guest_change(vmid, {"verb": "vm-exec", "command": command}, reason)
 
 
 # ==================== MCP Prompts (Read-Only Workflows) ====================
@@ -2316,6 +2448,40 @@ def targets_policy() -> str:
 
 
 app = mcp.streamable_http_app()
+_clients_cache: tuple[Any, dict] = (None, {})
+_seen: dict[str, float] = {}
+
+
+def load_clients() -> dict:
+    """AI programs with a key of their own, from the website. Unreadable means: nobody gets in."""
+    global _clients_cache
+    path = WEB_STATE / "clients.json"
+    try:
+        st = os.stat(path)
+        stamp = (st.st_mtime_ns, st.st_ino, st.st_size)
+        if _clients_cache[0] != stamp:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            _clients_cache = (stamp, {"shared": data["shared"] is True, "clients": dict(data["clients"])})
+        return _clients_cache[1]
+    except FileNotFoundError:  # a website from before this existed
+        return {"shared": True, "clients": {}}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"shared": False, "clients": {}}
+
+
+def identify(header: bytes) -> dict | None:
+    """The client that belongs to this Authorization header, {} for the shared key, None for a wrong one."""
+    known = load_clients()
+    if header.startswith(b"Bearer "):
+        found = known["clients"].get(hashlib.sha256(header[7:]).hexdigest())
+        if isinstance(found, dict):
+            return found
+    return {} if known["shared"] and secrets.compare_digest(header, auth) else None
+
+
+def note_seen(client_id: str) -> None:
+    with contextlib.suppress(RuntimeError):
+        ask_website("seen", timeout=2, client=client_id)
 
 
 async def secured(scope, receive, send):
@@ -2324,8 +2490,14 @@ async def secured(scope, receive, send):
         if MCP_ALLOWED_CLIENTS is not None and not any(ipaddress.ip_address(client_ip) in net for net in MCP_ALLOWED_CLIENTS):
             return await Response(status_code=403)(scope, receive, send)
         headers = dict(scope["headers"])
-        if not secrets.compare_digest(headers.get(b"authorization", b""), auth):
+        client = identify(headers.get(b"authorization", b""))
+        if client is None:
             return await Response(status_code=401)(scope, receive, send)
+        CLIENT.set(client)
+        key = client.get("id", "")
+        if time.monotonic() - _seen.get(key, -SEEN_SECONDS) >= SEEN_SECONDS:
+            _seen[key] = time.monotonic()
+            asyncio.get_running_loop().run_in_executor(None, note_seen, key)
     await app(scope, receive, send)
 
 

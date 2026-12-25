@@ -153,6 +153,10 @@ class Container:
         """Start a signed job."""
         return self.broker(verb="start", job=job, request_id=job_id, approval=self.sign(job, job_id, expires_in))
 
+    def changed(self, action: dict, job_id: str) -> dict:
+        """A signed change that is done at once, with a given id."""
+        return self.broker(**action, request_id=job_id, approval=self.sign(action, job_id, 300))
+
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
@@ -418,6 +422,35 @@ def check_root_commands(c: Container) -> None:
     c.root("rm -r /srv/demo")
 
 
+def check_file_edit(c: Container) -> None:
+    """Change a file with a signature, take it back, and refuse links, locked folders and protected places."""
+    c.enroll("--ops", "--protect", "/srv/private")
+    c.root("printf 'workers: 8\\n' > /etc/demo.conf; chmod 640 /etc/demo.conf; chown root:adm /etc/demo.conf; ln -sf /etc/shadow /etc/demo-link; install -d -m 777 /srv/open; echo a > /srv/open/f")
+    edit = {"verb": "file-edit", "path": "/etc/demo.conf", "old": "workers: 8", "new": "workers: 2"}
+    assert c.broker(**edit, request_id="c1" * 8)["error"] == "policy_denied", "change without signature"
+    # ai-ops cannot read this file, so the preview says nothing about it
+    assert c.broker(**{**edit, "verb": "plan-file-edit", "old": "guess"}) .get("checked") is False
+    res = c.changed(edit, "c1" * 8)
+    assert res["undo"] is True and c.root("cat /etc/demo.conf; stat -c '%a %U:%G' /etc/demo.conf").stdout == "workers: 2\n640 root:adm\n", res
+    assert "error" in c.changed(edit, "c1" * 8), "approval used twice"
+    c.changed({"verb": "file-undo", "edit": "c1" * 8}, "c2" * 8)
+    assert c.root("cat /etc/demo.conf").stdout == "workers: 8\n"
+    for i, path in enumerate(("/etc/demo-link", "/etc/shadow", "/srv/private/f", "/etc/ct-ops-broker/config.json", "/srv/open/f")):
+        res = c.changed({**edit, "path": path, "old": "a", "new": "b"}, f"d{i}" * 8)
+        assert "error" in res, (path, res)
+    c.root("rm -rf /etc/demo.conf /etc/demo-link /srv/open")
+
+
+def check_services(c: Container) -> None:
+    c.enroll("--ops", "--protect", "/srv/private")
+    c.root("printf '[Service]\\nExecStart=/bin/sleep 900\\n[Install]\\nWantedBy=multi-user.target\\n' > /etc/systemd/system/demo-sleep.service; systemctl daemon-reload")
+    for i, (action, state, boot) in enumerate((("enable", "active", "enabled"), ("stop", "inactive", "enabled"), ("start", "active", "enabled"), ("disable", "inactive", "disabled"))):
+        res = c.changed({"verb": "service", "service": "demo-sleep", "action": action}, f"e{i}" * 8)
+        assert res["healthy"] and res["active_state"] == state and res["at_boot"] == boot, res
+    assert "error" in c.changed({"verb": "service", "service": "ssh", "action": "stop"}, "e9" * 8), "ssh is protected"
+    c.root("rm /etc/systemd/system/demo-sleep.service; systemctl daemon-reload")
+
+
 def check_upgrade(c: Container) -> None:
     """`pve-mcp upgrade` replaces the broker through the broker and keeps the rights."""
     c.root("mkdir -p /srv/gone")
@@ -522,7 +555,7 @@ def check_downgrade_and_uninstall(c: Container) -> None:
 
 
 CHECKS = [check_unprivileged, check_home_locked, check_process_cleanup, check_ops, check_restart, check_disk_usage,
-          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands, check_upgrade, check_remote_uninstall,
+          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands, check_file_edit, check_services, check_upgrade, check_remote_uninstall,
           check_network_guard, check_fixed_actions_only, check_deny_logs_again, check_downgrade_and_uninstall]
 
 

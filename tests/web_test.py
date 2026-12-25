@@ -7,6 +7,7 @@ of ct-ops-broker. Only SSH into a container is replaced, and Proxmox by a small 
 """
 import asyncio
 import base64
+import hashlib
 import http.client
 import http.server
 import importlib.machinery
@@ -15,6 +16,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -86,6 +88,7 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
     writes: list[tuple] = []
     snapshots: dict[int, list] = {105: [], 121: []}
     fail_task = ""
+    extras = False  # rights that the admin adds later
 
     def answer(self, data, status: int = 200, reason: str = "") -> None:
         raw = json.dumps(data).encode()
@@ -96,26 +99,53 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
 
     def handle_request(self) -> None:
         body = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())
-        params, path = {k: v[0] for k, v in body.items()}, urllib.parse.unquote(self.path.removeprefix("/api2/json/"))
+        params, path = {k: v[0] if len(v) == 1 else v for k, v in body.items()}, urllib.parse.unquote(self.path.removeprefix("/api2/json/"))
         if self.headers["Authorization"] != f"PVEAPIToken={self.token}":
             return self.answer({"data": None}, 401)
         if "/offline/" in path:
             return self.answer({"data": None}, 595, "No route to host")
         if path == "cluster/resources?type=vm":
             return self.answer({"data": [{"vmid": v, "node": g.get("node", "pve"), **{k: x for k, x in g.items() if k not in ("config", "node", "no_snapshots")}} for v, g in self.guests.items()]})
+        if path == "access/permissions":
+            more = {"VM.Backup": 1, "VM.Config.Disk": 1, "VM.GuestAgent.Unrestricted": 1} if self.extras else {}
+            return self.answer({"data": {"/vms": {"VM.Audit": 1, **more}, **({"/storage/backups": {"Datastore.AllocateSpace": 1}, "/storage/local-lvm": {"Datastore.AllocateSpace": 1}} if self.extras else {})}})
         parts = path.split("/")
+        if path == "nodes/pve/storage?content=backup&enabled=1":
+            return self.answer({"data": [{"storage": "backups"}, {"storage": "not-allowed"}]})
+        if parts[2] == "storage":
+            return self.answer({"data": {"avail": 50 * 1024 ** 3}})
+        if parts[2] == "vzdump":
+            FakeProxmox.writes.append((self.command, path, params))
+            return self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
         if parts[2] == "tasks":
             return self.answer({"data": {"status": "stopped", "exitstatus": self.fail_task or "OK"}})
         guest = self.guests[int(parts[3])]
         assert parts[2] == guest["type"], path
         if self.command == "GET" and parts[4].startswith("feature"):
             return self.answer({"data": {"hasFeature": 0 if guest.get("no_snapshots") else 1}})
+        if parts[4] == "agent":
+            if guest.get("no_agent"):
+                return self.answer({"data": None}, 500, "QEMU guest agent is not running")
+            FakeProxmox.writes += [(self.command, path, params)] if parts[5] == "exec" else []
+            return self.answer({"data": {"ping": {}, "exec": {"pid": 7}, "exec-status?pid=7": {"exited": 1, "exitcode": 0, "out-data": "up 3 days, password=hunter2"},
+                                         "get-osinfo": {"result": {"id": "debian", "pretty-name": "Debian 13"}},
+                                         "get-fsinfo": {"result": [{"mountpoint": "/", "type": "ext4", "used-bytes": 2 ** 30, "total-bytes": 2 ** 33}]},
+                                         "network-get-interfaces": {"result": [{"name": "eth0", "ip-addresses": [{"ip-address": "192.0.2.30"}]}]}}[parts[5]]})
+        if parts[4] == "resize":
+            FakeProxmox.writes.append((self.command, path, params))
+            guest["config"][params["disk"]] = guest["config"][params["disk"]].replace("size=8G", "size=12G")
+            return self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
+        if parts[4] == "snapshot" and parts[-1] == "rollback":
+            FakeProxmox.writes.append((self.command, path, params))
+            return self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
         if parts[4] == "snapshot":
             snaps = self.snapshots.setdefault(int(parts[3]), [])
             if self.command == "GET":
                 return self.answer({"data": [*snaps, {"name": "current"}]})
             FakeProxmox.writes.append((self.command, path, params))
-            if self.command == "DELETE":
+            if self.command == "DELETE" and self.fail_task:
+                pass
+            elif self.command == "DELETE":
                 snaps[:] = [s for s in snaps if s["name"] != parts[5]]
             elif not self.fail_task:
                 snaps.append({"name": params["snapname"], "snaptime": time.time()})
@@ -192,6 +222,10 @@ def fake_container(vmid: int, _host: str, payload: dict, timeout: int = 0, reque
         ran.append((vmid, job))
         jobs[request_id] = {"verb": job["verb"], "polls": 0}
         return {"job_id": request_id, "state": "running", "request_id": request_id}
+    if verb == "plan-file-edit":
+        if payload["old"] == "typo":
+            raise RuntimeError("invalid_argument: old_text does not occur in the file")
+        return {"ok": True, "checked": True}
     if verb == "job":
         job = jobs[payload["job_id"]]
         job["polls"] += 1
@@ -273,6 +307,9 @@ def test_automatic(b: Browser) -> None:
     wait_for(lambda: server.job_status(105, res["job_id"])["state"] == "finished", "job end is reported without the AI asking")
     recent = b.call("/api/state")[1]["recent"]
     assert [r["state"] for r in recent] == ["done", "done"] and all(r["auto"] for r in recent), recent
+    # The page loads long output only when somebody opens it
+    assert recent[0]["has_output"] and "stdout" not in recent[0]["result"], recent[0]
+    assert b.call(f"/api/requests/{recent[0]['id']}")[1]["result"]["stdout"] == "all good"
 
 
 def test_approval(b: Browser) -> None:
@@ -366,7 +403,7 @@ def test_rules(b: Browser) -> None:
     assert rules() == before, "a rejected profile must not change any rule"
     assert b.post("/api/rule", vmid=105, before=before, modes=changes, password=PASSWORD) == (200, None)
     assert rules() == {**before, **changes}
-    events = b.call("/api/state")[1]["events"][:2]
+    events = b.call("/api/history?view=decisions")[1]["items"][:2]
     assert {e["detail"]["category"]: e["detail"]["mode"] for e in events if e["verb"] == "rule"} == changes
     assert b.post("/api/rule", vmid=105, before=before, modes={"app": "never"}) == (409, "rules_changed")
     assert b.post("/api/rule", vmid=105, before=rules(), modes={"app": "ask"}) == (200, None)
@@ -456,6 +493,10 @@ def test_old_snapshots() -> None:
             await store.delete_old_snapshots()
         assert store.db.execute("SELECT count(*) FROM snapshots WHERE name='ai-old'").fetchone()[0] == 1
         store.guests.fetched = -1000
+        FakeProxmox.fail_task = "snapshot is busy"  # Proxmox accepts the order, but the task fails
+        await store.delete_old_snapshots()
+        FakeProxmox.fail_task = ""
+        assert store.db.execute("SELECT count(*) FROM snapshots WHERE name='ai-old'").fetchone()[0] == 1, "forgotten although it still exists"
         await store.delete_old_snapshots()
         assert [r["name"] for r in store.db.execute("SELECT name FROM snapshots")] == ["ai-new"]
     asyncio.run(run())
@@ -492,7 +533,7 @@ def test_guests(b: Browser) -> None:
     if MACS:
         assert 199 not in {g["vmid"] for g in state["guests"]}, "the gateway must not switch itself off"
         assert "gateway itself" in denied(server.guest_power, 199, "stop", "x")
-    assert {g["vmid"]: g["rules"] for g in state["guests"]}[300] == {"start": "ask", "stop": "ask", "resources": "ask"}
+    assert {g["vmid"]: g["rules"] for g in state["guests"]}[300] == {"start": "ask", "stop": "ask", "resources": "ask", "save": "ask", "rollback": "ask"}
     # Start a VM that is not connected
     res = server.guest_power(300, "start", "Wird gebraucht")
     row = b.call("/api/state")[1]["pending"][0]
@@ -539,15 +580,280 @@ def test_guests(b: Browser) -> None:
     assert "does not allow" in denied(server.guest_power, 300, "stop", "x") and len(writes) == before + 1, writes[before:]
 
 
-def test_connect(b: Browser) -> None:
-    """The connect endpoint returns the AI setup prompt with URL, bearer and CA certificate."""
-    assert Browser().call("/api/connect?lang=en")[0] == 401, "contains the password of the AI"
-    ca, bearer = (CONFIG / "mcp-ca.crt").read_text().strip(), "b" * 64
-    for lang in ("de", "en"):
-        status, guide, _ = b.call(f"/api/connect?lang={lang}")
-        assert status == 200 and guide["secret"] == bearer and len(guide["steps"]) == 1, guide
-        step = guide["steps"][0]
-        assert step["title"] and bearer in step["code"] and ca in step["code"] and connect.CA_FILE in step["code"], step
+def allow(b: Browser, res: dict, vmid: int, **more) -> dict:
+    """Allow a request and wait for its result."""
+    assert res["state"] == "waiting_for_approval", res
+    assert b.post(f"/api/requests/{res['job_id']}", decision="allow", **more) == (200, None)
+    return wait_for(lambda: (r := server.job_status(vmid, res["job_id"]))["state"] == "finished" and r, "approved action")
+
+
+def pending(b: Browser) -> dict:
+    return b.call("/api/state")[1]["pending"][-1]
+
+
+def test_extras(b: Browser) -> None:
+    """Snapshots, backups, larger disks and VMs. What needs more rights in Proxmox does not exist without them."""
+    writes, snaps = FakeProxmox.writes, FakeProxmox.snapshots
+    writes.clear()
+    FakeProxmox.guests[300]["config"]["scsi0"] = "local-lvm:vm-300-disk-0,size=8G"
+    assert "not set up" in denied(server.guest_backup, 105, "backups", "x") and "not set up" in denied(server.grow_disk, 300, "scsi0", 4, "x")
+    assert "not set up" in denied(server.run_in_vm, 300, "uptime", "x")
+    denied(server.get_vm_info, 300)
+    FakeProxmox.extras = True
+    snaps[300] = [{"name": "before", "snaptime": time.time() - 90000}, {"name": "later", "snaptime": time.time() - 80000}]
+    done = allow(b, server.guest_snapshot(300, "create", "Sicher ist sicher"), 300)
+    assert done["snapshot"].startswith("ai-") and snaps[300][-1]["name"] == done["snapshot"], done
+    # Going back throws data away: the admin sees since when, and needs the password
+    assert "no snapshot" in denied(server.guest_snapshot, 300, "rollback", "x", "missing")
+    res = server.guest_snapshot(300, "rollback", "Update war kaputt", "before")
+    row = pending(b)
+    assert row["category"] == "rollback" and row["context"]["newer"][0] == "later" and row["context"]["snaptime"] < time.time() - 86400, row
+    assert b.post(f"/api/requests/{res['job_id']}", decision="allow") == (403, "password_wrong")
+    allow(b, res, 300, password=PASSWORD)
+    assert writes[-1][:2] == ("POST", "nodes/pve/qemu/300/snapshot/before/rollback"), writes[-1]
+    assert b.post("/api/rule", vmid=300, category="rollback", mode="auto", password=PASSWORD) == (400, "invalid")
+    # Backup only to the allowed storage, and never with pruning
+    assert "only to: backups" in denied(server.guest_backup, 105, "not-allowed", "x")
+    allow(b, server.guest_backup(105, "backups", "x"), 105)
+    assert writes[-1][1] == "nodes/pve/vzdump" and writes[-1][2]["remove"] == "0" and writes[-1][2]["vmid"] == "105", writes[-1]
+    # Disk: old and new size, a limit, free space
+    for args in ((300, "scsi9", 4), (300, "scsi0", 0), (300, "scsi0", 101), (300, "scsi0", 49), (300, "../x", 1)):
+        denied(server.grow_disk, *args, "x")
+    res = server.grow_disk(300, "scsi0", 4, "voll")
+    assert pending(b)["context"]["before"] == {"disk": 8.0} and pending(b)["context"]["free_gib"] == 50.0, pending(b)
+    assert allow(b, res, 300)["size_gib"] == 12.0 and writes[-1][2]["size"] == "+4G"
+    # VMs: off until the admin opens this one
+    assert "does not allow" in denied(server.run_in_vm, 300, "uptime", "x")
+    assert b.post("/api/rule", vmid=300, category="vm", mode="ask") == (403, "password_wrong")
+    assert b.post("/api/rule", vmid=300, category="vm", mode="ask", password=PASSWORD) == (200, None)
+    info = server.get_vm_info(300)
+    assert info["os"]["pretty-name"] == "Debian 13" and info["filesystems"] == [{"mount": "/", "type": "ext4", "used_gib": 1.0, "total_gib": 8.0}], info
+    res = server.run_in_vm(300, "uptime", "x")
+    assert b.post(f"/api/requests/{res['job_id']}", decision="allow") == (403, "password_wrong")
+    done = allow(b, res, 300, password=PASSWORD, snapshot="skip")
+    assert done["exit_code"] == 0 and "up 3 days" in done["stdout"] and "hunter2" not in str(done), done
+    assert next(w for w in writes if w[1].endswith("agent/exec"))[2] == {"command": ["/bin/sh", "-c", "uptime"]}, writes
+    FakeProxmox.guests[300]["no_agent"] = True
+    assert "qemu-guest-agent" in denied(server.run_in_vm, 300, "uptime", "x")
+    denied(server.run_in_vm, 105, "id", "a container")
+    writes.clear()
+
+
+def test_inside(b: Browser) -> None:
+    """New actions in containers, and a denial with a reason."""
+    assert "does not occur" in denied(server.edit_config, 105, "/etc/app.conf", "typo", "b", "x"), "no question about something that cannot work"
+    denied(server.edit_config, 105, "/etc/app.conf", "a", "a", "x")
+    denied(server.edit_config, 105, "/etc/app.conf", "a", "b\u202e", "x")
+    assert "does not allow" in denied(server.edit_config, 121, "/etc/app.conf", "a", "b", "fixed actions only")
+    res = server.edit_config(105, "/etc/app.conf", "workers: 8\n", "workers: 2\n", "Weniger RAM")
+    assert pending(b)["action"] == {"verb": "file-edit", "path": "/etc/app.conf", "old": "workers: 8\n", "new": "workers: 2\n"}
+    assert b.post(f"/api/requests/{res['job_id']}", decision="allow") == (403, "password_wrong")
+    allow(b, res, 105, password=PASSWORD)
+    # The admin can take it back. That runs through the same signature as everything else
+    path = f"/api/requests/{res['job_id']}/undo"
+    assert b.post(path) == (403, "password_wrong")
+    assert b.call(path, {"password": PASSWORD})[0] == 200
+    wait_for(lambda: ran[-1] == (105, {"verb": "file-undo", "edit": res["job_id"]}), "undo")
+    wait_for(lambda: b.post(path, password=PASSWORD) == (409, "gone"), "only once")
+    res = server.set_service(105, "nginx", "stop", "Wartung")
+    assert b.post(f"/api/requests/{res['job_id']}", decision="deny", note="Erst\u200bheute")[0] == 400
+    assert b.post(f"/api/requests/{res['job_id']}", decision="deny", note="Erst heute Abend") == (200, None)
+    said = server.job_status(105, res["job_id"])
+    assert said["state"] == "denied" and said["admin_says"] == "Erst heute Abend", said
+    allow(b, server.set_service(105, "nginx", "disable", "x"), 105)
+    assert ran[-1] == (105, {"verb": "service", "service": "nginx", "action": "disable"})
+    for bad in ([], ["htop; id"], ["-y"], ["htop-"], ["a b"], "htop"):
+        denied(server.install_packages, 105, bad, "x")
+    allow(b, server.install_packages(105, ["htop", "g++"], "x"), 105, snapshot="skip")
+    assert ran[-1] == (105, {"verb": "install", "packages": "htop g++"})
+
+
+def test_limits(b: Browser) -> None:
+    """Rules for all guests, permission for an hour, and a brake for loops."""
+    def rules(vmid: int) -> dict:
+        state = b.call("/api/state")[1]
+        return next(c for c in state["containers"] if c["vmid"] == vmid)["rules"]
+
+    assert b.post("/api/rule", vmid=0, category="app", mode="auto") == (403, "password_wrong")
+    assert b.post("/api/rule", vmid=0, category="root", mode="auto", password=PASSWORD) == (400, "invalid")
+    assert b.post("/api/rule", vmid=0, category="setup", mode="never") == (200, None)
+    assert rules(121)["setup"] == "never" and "does not allow" in denied(server.set_service, 121, "x", "stop", "x")
+    assert b.post("/api/rule", vmid=121, category="setup", mode="ask", password=PASSWORD) == (200, None)
+    assert rules(121)["setup"] == "ask" and rules(105)["setup"] == "never", "the own rule wins"
+    assert b.post("/api/rule", vmid=121, before=rules(121), modes={"setup": None}) == (200, None) and rules(121)["setup"] == "never"
+    assert b.post("/api/rule", vmid=0, category="setup", mode="ask", password=PASSWORD) == (200, None)
+    assert rules(121)["root"] == rules(121)["config"] == "never", "fixed actions only stays, whatever the rule for all says"
+    # One hour without asking: only with the password, only for kinds that may be automatic, and it can be ended
+    res = server.update_app(105)
+    path = f"/api/requests/{res['job_id']}"
+    assert b.post(path, decision="allow", grant=60, snapshot="skip") == (403, "password_wrong")
+    assert b.post(path, decision="allow", grant=99999, password=PASSWORD) == (400, "invalid")
+    assert b.post(path, decision="allow", grant=60, password=PASSWORD, snapshot="skip") == (200, None)
+    wait_for(lambda: server.job_status(105, res["job_id"])["state"] == "finished", "granted")
+    assert server.update_app(105)["state"] == "running"
+    assert b.post("/api/grant", vmid=105, category="root", minutes=60, password=PASSWORD) == (400, "invalid")
+    assert b.post("/api/grant", vmid=105, category="app", minutes=0) == (200, None)
+    res = server.update_app(105)
+    assert res["state"] == "waiting_for_approval"
+    b.post(f"/api/requests/{res['job_id']}", decision="deny")
+    # The same thing over and over: ask, although it normally runs without a question
+    for _ in range(5):
+        assert server.restart_service(121, "loop")["healthy"]
+    res = server.restart_service(121, "loop")
+    assert res["state"] == "waiting_for_approval" and pending(b)["context"]["loop"] == 5, (res, pending(b))
+    assert server.restart_service(121, "other")["healthy"]
+    b.post(f"/api/requests/{res['job_id']}", decision="deny")
+
+
+def test_history(b: Browser) -> None:
+    def show(**query) -> list[dict]:
+        return b.call("/api/history?" + urllib.parse.urlencode(query))[1]["items"]
+
+    server.audit("exec", 110, True, {"cmd_preview": "grep größe /etc/app", "rc": 1})
+    assert not any(i.get("kind") == "read" for i in show()) and show(view="all")[0]["detail"]["rc"] == 1
+    res = server.run_as_root(105, "echo needle", "x")
+    b.post(f"/api/requests/{res['job_id']}", decision="allow", password=PASSWORD, snapshot="skip")
+    wait_for(lambda: server.job_status(105, res["job_id"])["state"] == "finished", "root")
+    time.sleep(0.3)
+    found = show(view="all", q="needle")
+    assert len(found) == 1 and found[0]["type"] == "request" and found[0]["state"] == "done", "one change is one entry"
+    assert show(view="all", q="größe")[0]["verb"] == "exec" and show(view="all", q="größe web") and not show(view="all", q="größe immich")
+    assert {i["vmid"] for i in show(view="all", vmid=110)} == {110}
+    assert all(i["state"] == "failed" if i["type"] == "request" else not i["ok"] for i in show(view="errors"))
+    assert all(not i["auto"] for i in show(view="decisions") if i["type"] == "request")
+    for i in range(250):  # reading a lot must not push a decision out of sight
+        server.audit("docker-status", 105, True, {})
+    assert any(i["type"] == "request" and i["id"] == res["job_id"] for i in show())
+    first = b.call("/api/history?view=all")[1]
+    second = b.call(f"/api/history?view=all&before={first['before']}")[1]
+    assert len(first["items"]) == 200 and second["items"] and second["items"][0]["ts"] < first["items"][-1]["ts"]
+    for bad in ("view=x", "vmid=1;x", "days=-1", "before=x"):
+        assert b.call("/api/history?" + bad)[0] == 400, bad
+    assert Browser().call("/api/history")[0] == 401
+    size = len(json.dumps(b.call("/api/state")[1]))
+    assert size < 120_000, f"the page asks for this every three seconds: {size}"
+    # Nothing holds the database while the website only waits
+    time.sleep(0.3)
+    db = sqlite3.connect(STATE / "web.sqlite", timeout=1)
+    db.execute("BEGIN IMMEDIATE")
+    db.rollback()
+    db.close()
+
+
+def test_old_database() -> None:
+    """The history of an earlier version: up to four events for one change become one entry."""
+    module = load("web_old", ROOT / "web.py")
+    path = TMP / "old.sqlite"
+    db = sqlite3.connect(path)
+    db.executescript("""CREATE TABLE requests (id TEXT PRIMARY KEY, vmid INTEGER, category TEXT, action TEXT, reason TEXT, state TEXT, auto INTEGER, created REAL, decided REAL, finished REAL, result TEXT);
+        CREATE TABLE events (n INTEGER PRIMARY KEY, ts REAL, verb TEXT, vmid INTEGER, ok INTEGER, detail TEXT);
+        INSERT INTO requests VALUES ('a', 105, 'root', '{"verb": "root-exec", "command": "id"}', '', 'done', 0, 100, 101, 102, '{"exit_code": 0}');
+        INSERT INTO events (ts, verb, vmid, ok, detail) VALUES (50, 'allowed', 105, 1, '{"action": {"verb": "update"}}'), (100, 'ask:root-exec', 105, 1, '{}'),
+            (101, 'allowed', 105, 1, '{}'), (101, 'root-exec-start', 105, 1, '{}'), (102, 'root-exec', 105, 1, '{}'), (103, 'exec', 105, 1, '{}'), (104, 'rule', 105, 1, '{}');""")
+    db.commit()
+    db.close()
+    with mock.patch.object(module, "STATE", TMP):
+        store = module.Store(path, b"x", guests.Guests("", CONFIG / "pve.pem"))
+        items = store.history("all")["items"]
+        assert [i.get("verb", i.get("id")) for i in items] == ["rule", "exec", "a", "allowed"], items
+        assert [i["kind"] for i in items if i["type"] == "event"] == ["decision", "read", "decision"]
+
+
+def test_clients(b: Browser) -> None:
+    """Every AI has a key of its own, which the page shows once."""
+    assert Browser().post("/api/clients", name="x") == (401, "login")
+    assert b.call("/api/clients", {"name": " "})[0] == 400
+    shared = b"Bearer " + b"b" * 64
+    assert server.identify(shared) == {} and server.identify(b"") is None and server.identify(b"Bearer x") is None
+    prompts = {lang: b.call("/api/clients", {"name": f"Claude {lang}", "lang": lang, "read_only": lang == "en"})[1] for lang in ("de", "en")}
+    for made in prompts.values():
+        assert made["secret"] in made["prompt"] and (CONFIG / "mcp-ca.crt").read_text().strip() in made["prompt"] and connect.CA_FILE in made["prompt"]
+        assert "b" * 64 not in made["prompt"] and made["secret"] not in (STATE / "clients.json").read_text() + str(b.call("/api/state")[1])
+    full, monitor = (server.identify(b"Bearer " + prompts[x]["secret"].encode()) for x in ("de", "en"))
+    assert full["name"] == "Claude de" and not full["read_only"] and monitor["read_only"]
+    # The name reaches the admin, monitoring only means exactly that
+    context = server.CLIENT.set(full)
+    res = server.update_app(105)
+    server.CLIENT.reset(context)
+    assert pending(b)["context"]["client"] == "Claude de"
+    b.post(f"/api/requests/{res['job_id']}", decision="deny")
+
+    async def call(client: dict, tool: str, **args) -> str:
+        context = server.CLIENT.set(client)
+        try:
+            return str(await server.mcp.call_tool(tool, args))
+        except Exception as exc:
+            return str(exc)
+        finally:
+            server.CLIENT.reset(context)
+    count = len(ran)
+    assert "monitoring only" in asyncio.run(call(monitor, "restart_service", vmid=105, service="nginx")) and len(ran) == count
+    assert "monitoring only" in asyncio.run(call(monitor, "run_in_container", vmid=105, command="id"))
+    assert "monitoring only" not in asyncio.run(call(monitor, "docker_status", vmid=105))
+    # Block one, then the shared key. Access that was blocked comes back only with the password
+    server.note_seen(prompts["de"]["id"])
+    clients = {c["id"]: c for c in b.call("/api/state")[1]["clients"]}
+    assert clients[prompts["de"]["id"]]["seen"] and not clients[prompts["en"]["id"]]["seen"] and "sha256" not in str(clients)
+    assert b.post("/api/clients/remove", id=prompts["de"]["id"]) == (200, None)
+    assert server.identify(b"Bearer " + prompts["de"]["secret"].encode()) is None and server.identify(shared) == {}
+    assert b.post("/api/clients/remove", id="shared", on=False) == (200, None) and server.identify(shared) is None
+    assert b.post("/api/clients/remove", id="shared", on=True) == (403, "password_wrong") and server.identify(shared) is None
+    assert b.post("/api/clients/remove", id="shared", on=True, password=PASSWORD) == (200, None) and server.identify(shared) == {}
+    (STATE / "clients.json").write_text("broken")
+    assert server.identify(shared) is None, "an unreadable list lets nobody in"
+    b.post("/api/clients/remove", id="shared", on=True, password=PASSWORD)
+
+
+def test_bearer_over_http() -> None:
+    """The real MCP endpoint: who is asking arrives in the tool, also in its worker thread."""
+    import uvicorn
+    port, seen = free_port(), []
+    key = "c" * 64
+    known = {"shared": True, "clients": {hashlib.sha256(key.encode()).hexdigest(): {"id": "1" * 16, "name": "Laptop", "read_only": True}}}
+    config = uvicorn.Config(server.secured, host="127.0.0.1", port=port, log_level="error")
+    running = uvicorn.Server(config)
+    with mock.patch.object(server, "load_clients", lambda: known), mock.patch.object(server, "note_seen", seen.append), \
+            mock.patch.object(server.mcp.settings.transport_security, "allowed_hosts", [f"127.0.0.1:{port}"]):
+        thread = threading.Thread(target=running.run, daemon=True)
+        thread.start()
+        wait_for(lambda: running.started, "MCP server")
+
+        def call(token: str, tool: str, **args) -> tuple[int, str]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+            conn.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}),
+                         {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+            res = conn.getresponse()
+            return res.status, res.read().decode()
+        assert call("wrong", "docker_status", vmid=105)[0] == 401
+        assert "monitoring only" in call(key, "restart_service", vmid=105, service="nginx")[1]
+        assert "healthy" in call("b" * 64, "restart_service", vmid=105, service="over-http")[1]
+        wait_for(lambda: set(seen) == {"1" * 16, ""}, "last activity")
+        running.should_exit = True
+        thread.join(10)
+
+
+def test_ai_seen() -> None:
+    """Only looking at the list of guests already counts as a connection."""
+    module = load("web_seen", ROOT / "web.py")
+    with mock.patch.object(module, "STATE", TMP):
+        store = module.Store(TMP / "seen.sqlite", b"x", guests.Guests("", CONFIG / "pve.pem"))
+        store.event("login", None, True, {})
+        assert not store.ai_seen()
+        store.seen("")
+        assert store.ai_seen()
+
+
+def test_session() -> None:
+    """The page asks for news by itself. That must not keep a forgotten tab signed in for ever."""
+    module = load("web_session", ROOT / "web.py")
+    sessions = module.Sessions("")
+    with mock.patch.object(module.time, "monotonic", lambda: now[0]):
+        now = [0.0]
+        token = sessions.open()
+        now[0] = module.SESSION_SECONDS - 10
+        assert sessions.valid(token, active=False)
+        now[0] += 20
+        assert not sessions.valid(token)
 
 
 def test_freeze(b: Browser) -> None:

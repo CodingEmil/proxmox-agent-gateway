@@ -6,6 +6,7 @@ Usage:
   python3 tests/selfcheck.py --live   # Also tests live MCP server on the gateway LXC over HTTPS
 """
 import ast
+import contextlib
 import http.client
 import importlib.machinery
 import importlib.util
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -332,6 +334,7 @@ def run_offline_tests():
     print("[PASS] 12. compose ps (NDJSON + JSON array) & pre/post service_diff")
 
     run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg)
+    run_file_edit_test(br, ops_cfg)
     print("\nALL 18 HOST-FREE BROKER SECURITY TESTS PASSED!")
 
 
@@ -501,6 +504,92 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
     print("[PASS] 12d. Cleanup previews by default, never volumes. Policy check accepts the journal group only with consent")
 
 
+def run_file_edit_test(br, ops_cfg):
+    """One text file: replace a passage, keep the old version, never follow a link, never touch protected places."""
+    def refused(fn, *args):
+        try:
+            fn(*args)
+        except (PermissionError, ValueError) as exc:
+            return str(exc)
+        raise AssertionError(f"not refused: {args[1:]}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(os.path.realpath(td))
+        conf, secret, link, folder = root / "app.conf", root / "locked" / "x.conf", root / "link.conf", root / "alias"
+        conf.write_text("a: 1\nworkers: 8\nb: ü\n", encoding="utf-8")
+        conf.chmod(0o640)
+        secret.parent.mkdir()
+        secret.write_text("key")
+        link.symlink_to(secret)
+        folder.symlink_to(secret.parent)
+        cfg = {**ops_cfg, "protect_paths": [str(secret.parent)]}
+        readable = [0]
+        with mock.patch.multiple(br, FILES_DIR=root / "kept", LOCK_FILE=root / "lock", audit=lambda *a, **k: None,
+                                 check_dir_safe_for_ai_ops=lambda p: (True, "ok"), run_cmd=lambda *a, **k: (readable[0], "", "")):
+            inode = conf.stat().st_ino
+            br._current_request_id = "a" * 16
+            assert br.handle_plan_edit(cfg, str(conf), "workers: 8", "workers: 2")["checked"]
+            assert "does not occur" in refused(br.handle_plan_edit, cfg, str(conf), "workers: 9", "x")
+            assert "occurs 3 times" in refused(br.handle_plan_edit, cfg, str(conf), ": ", "=")
+            readable[0] = 1  # ai-ops cannot read it: no hint about its content
+            assert br.handle_plan_edit(cfg, str(conf), "guess", "x") == {"ok": True, "checked": False}
+            res = br.handle_file_edit(cfg, str(conf), "workers: 8", "workers: 2")
+            assert res["undo"] and conf.read_text(encoding="utf-8") == "a: 1\nworkers: 2\nb: ü\n"
+            assert conf.stat().st_ino == inode and conf.stat().st_mode & 0o777 == 0o640, "same file, same rights"
+            assert (root / "kept" / f"{'a' * 16}.json").stat().st_mode & 0o077 == 0
+            # Undo only as long as nobody else has changed the file
+            conf.write_text("changed by the admin")
+            assert "changed again" in refused(br.handle_file_undo, cfg, "a" * 16) and conf.read_text() == "changed by the admin"
+            conf.write_text("a: 1\nworkers: 2\nb: ü\n", encoding="utf-8")
+            br.handle_file_undo(cfg, "a" * 16)
+            assert conf.read_text(encoding="utf-8") == "a: 1\nworkers: 8\nb: ü\n" and "no longer" in refused(br.handle_file_undo, cfg, "a" * 16)
+            # A new file, and its removal
+            br._current_request_id = "b" * 16
+            br.handle_file_edit(cfg, str(root / "new.conf"), "", "hello\n")
+            assert (root / "new.conf").read_text() == "hello\n" and "exists already" in refused(br.handle_file_edit, cfg, str(root / "new.conf"), "", "x")
+            br.handle_file_undo(cfg, "b" * 16)
+            assert not (root / "new.conf").exists()
+            # A full disk leaves the old content
+            br._current_request_id = "c" * 16
+            real, calls = br.write_text_file, []
+
+            def full(path, text, create=False):
+                calls.append(text)
+                if len(calls) == 1:
+                    Path(path).write_text("half")
+                    raise OSError(28, "No space left on device")
+                real(path, text, create)
+            with mock.patch.object(br, "write_text_file", full):
+                try:
+                    br.handle_file_edit(cfg, str(conf), "a: 1", "a: 2")
+                    raise AssertionError("error swallowed")
+                except OSError:
+                    pass
+            assert conf.read_text(encoding="utf-8").startswith("a: 1\nworkers: 8")
+            # Links, locked folders and protected places
+            br._current_request_id = "d" * 16
+            for path in (secret, link, folder / "x.conf"):
+                refused(br.handle_file_edit, cfg, str(path), "key", "x")
+            for path in ("/etc/shadow", "/etc/sudoers.d/x", "/etc/ssh/sshd_config", "/etc/ct-ops-broker/config.json", "/root/.ssh/authorized_keys",
+                         "/proc/sysrq-trigger", "/etc/../etc/shadow", "etc/x", "//etc/x", "/", "/etc/a\nb", None):
+                refused(br.check_edit_path, cfg, path)
+            refused(br.check_edit_path, {"ops_enabled": False}, "/etc/app.conf")
+            (root / "bin").write_bytes(b"\xff\xfe\x00")
+            refused(br.handle_file_edit, cfg, str(root / "bin"), "a", "b")
+            assert secret.read_text() == "key"
+        br._current_request_id = None
+        ran = []
+        with mock.patch.multiple(br, run_cmd=lambda args, **k: ran.append(args) or (0, "", ""), run_change=lambda cfg, verb, cmd, timeout: ran.append(cmd) or {"exit_code": 0}):
+            br.handle_install(ops_cfg, "htop g++ libc6")
+            assert "--no-remove install -- htop g++ libc6" in ran[-1][-1], ran
+            for bad in ("", "-y", "htop;id", "htop-", "a  b", "$(id)", None, " ".join(["ab"] * 21)):
+                refused(br.handle_install, ops_cfg, bad)
+        for service, action in (("ssh", "stop"), ("nginx", "mask"), ("dbus", "disable"), ("x.timer", "stop")):
+            refused(br.handle_service, ops_cfg, service, action)
+        assert all(br.changes_something({"verb": v}) for v in ("service", "install", "file-edit", "file-undo")) and not br.changes_something({"verb": "plan-file-edit"})
+    print("[PASS] 12g. File changes with undo, no links, no protected places, packages and services by name only")
+
+
 def run_pve_mcp_selftest():
     for lang in ("en", "de"):
         proc = subprocess.run([sys.executable, "-I", str(ROOT / "pve-mcp"), "--selftest"], env={**os.environ, "MCP_LANG": lang},
@@ -655,6 +744,32 @@ def run_upgrade_test():
              mock.patch.object(sys, "stdout", io.StringIO()) as out:
             assert cli.upgrade_containers() is False and done == [1], done
             assert "pve-mcp add 2" in out.getvalue() and "pve-mcp add 3" in out.getvalue() and "pve-mcp add 5" not in out.getvalue()
+        # Releases: the newest one, never back to an older version, a branch only if the admin has chosen it
+        answers = {"releases/latest": {"tag_name": "v1.2"}, "compare/": {"status": "behind"}, "commits/": {"sha": "c" * 40}}
+        with mock.patch.object(cli, "fetch", lambda url, _limit: json.dumps(next(v for k, v in answers.items() if k in url)).encode()):
+            assert cli.newest_release() == "v1.2" and cli.newer("", "c" * 40) and not cli.newer("a" * 40, "c" * 40)
+            version = Path(td) / "version"
+            assert not cli.update_available(), "an unknown version is not outdated"
+            version.write_text(json.dumps({"commit": "a" * 40, "ref": "master"}))
+            assert not cli.update_available()
+            answers["compare/"] = {"status": "ahead"}
+            assert cli.update_available()
+            answers["releases/latest"] = {"tag_name": "../evil"}
+            assert cli.newest_release() == "master"
+        # What the website learns
+        status = {"containers": {"1": {"ok": False}, "2": {"ok": True, "new_open": ["/opt/x"]}, "9": {"ok": False}}}
+        with mock.patch.multiple(cli, load_targets=lambda: targets, load_status=lambda: status):
+            cli.write_health([{"check": "a", "status": "OK", "detail": "x"}, {"check": "b", "status": "FAIL", "detail": "broken"}], True)
+            cli.write_health([{"check": "freeze_state", "status": "WARN", "detail": "x"}])
+        health = json.loads((Path(td) / "health.json").read_text())
+        assert health["problems"] == [] and health["update"] is True and health["open"] == [2] and health["offline"] == [1], health
+        # A new address: certificate for it, signed by a CA whose key is not kept
+        certs = Path(td) / "certs"
+        certs.mkdir()
+        cli.new_certificate("192.0.2.77", certs)
+        shown = subprocess.run(["openssl", "verify", "-CAfile", certs / "mcp-ca.crt", "-verify_ip", "192.0.2.77", certs / "server.crt"], capture_output=True, text=True)
+        assert shown.returncode == 0, shown
+        assert cli.is_own_ip("127.0.0.1") and not cli.is_own_ip("192.0.2.77")
     print("[PASS] 13b. pve-mcp upgrade: archive, file list, rollback, rights of the containers")
 
 
@@ -1108,11 +1223,11 @@ def run_host_tests():
         "NODE_RE", "HOST_SERVICE_RE", "GUEST_CONFIG_KEYS", "GUEST_DEVICE_RE", "validate_vmid",
         "online_nodes", "_require_online_node", "_host_timing", "get_host_diagnostics", "get_disk_smart",
         "get_host_journal", "get_guest_details", "get_disk_health", "_api_error", "pick", "sanitize_text", "MAX_OUTPUT_CHARS",
-        "_STRIP_RE", "REDACT_PATTERNS",
-    }, fetch=fetch, pve_get=request, http=http, datetime=datetime, ZoneInfo=ZoneInfo)
+        "_STRIP_RE", "REDACT_PATTERNS", "JOURNAL_PAGES",
+    }, fetch=fetch, pve_get=request, http=http, contextlib=contextlib, datetime=datetime, ZoneInfo=ZoneInfo)
     journal, smart = ns["get_host_journal"], ns["get_disk_smart"]
     for fn, args in [(journal, ("../pve",)), (journal, ("pve", "recent&service=ssh")),
-                     (journal, ("pve", "recent", 201)), (journal, ("pve", "recent", 50, "bad;svc")),
+                     (journal, ("pve", "recent", 201)), (journal, ("pve", "recent", 50, "", 25)), (journal, ("pve", "recent", 50, "bad;svc")),
                      (smart, ("pve", "/dev/../etc/passwd"))]:
         try:
             fn(*args)
@@ -1158,6 +1273,18 @@ def run_host_tests():
     request.side_effect = [(entries, len(entries))]
     filtered = journal("pve", "recent", 10, "pveproxy")
     assert filtered["available"] and filtered["lines"] == [prefix + "pveproxy[2]: worker started"] and filtered["service"] == "pveproxy"
+    # A rare service in a noisy hour: search further back, not only in the last 500 rows
+    noisy = [{"t": prefix + "sshd[7]: session closed"}] + [{"t": prefix + "pvestatd[9]: noise"}] * 1700
+
+    def rows(path, with_total=False):
+        q = urllib.parse.parse_qs(path.split("?")[1])
+        assert with_total and q["limit"] == ["500"]
+        found = [] if "service" in q else noisy
+        return found[int(q["start"][0]):][:500], len(found)
+    request.side_effect = rows
+    assert journal("pve", "recent", 10, "sshd")["lines"] == [prefix + "sshd[7]: session closed"]
+    nothing = journal("pve", "recent", 10, "nothing", 3)
+    assert nothing["lines"] == [] and nothing["available"] and nothing["since"] == "2023-11-14 20:13:20", nothing
     print("[PASS] 27. Host journal permission denial, time bounds, paging, filtering and redaction")
 
 
@@ -1232,7 +1359,7 @@ drop_key
 """
     with tempfile.TemporaryDirectory() as tmp:
         script, log = Path(tmp) / "t.sh", Path(tmp) / "log"
-        script.write_text(src.replace('\nmain "$@"\n', "\n" + stub), encoding="utf-8")
+        script.write_text(src.replace('\nnewest_release "$@"\nmain "$@"\n', "\n" + stub), encoding="utf-8")
 
         def run_link(key, rc=0, target_fp=fp):
             log.write_text("")
@@ -1261,7 +1388,7 @@ uninstall "$ID"
 """
     with tempfile.TemporaryDirectory() as tmp:
         script, log = Path(tmp) / "t.sh", Path(tmp) / "log"
-        script.write_text(src.replace('\nmain "$@"\n', "\n" + fakes), encoding="utf-8")
+        script.write_text(src.replace('\nnewest_release "$@"\nmain "$@"\n', "\n" + fakes), encoding="utf-8")
 
         def run_uninstall(answers, number="200", tokens="[]", rc=0):
             log.write_text("")
@@ -1275,6 +1402,28 @@ uninstall "$ID"
         for answers, number, rc in (("\n", "121", 0), ("\nn\n", "200", 0), ("\ny\nn\n", "200", 1)):
             out, calls = run_uninstall(answers, number, rc=rc)
             assert out.returncode != 0 and "destroy" not in calls and "stop" not in calls, (out, calls)
+    # Connect later from the host: only running, unprivileged containers, the key always disappears
+    fakes = """pct() {
+  echo "pct $*" >> "$LOG"
+  case "$1 $2" in
+    "config 200") echo "description: proxmox-agent-gateway%3A MCP-Gateway" ;; "config 121") echo "unprivileged: 1" ;; "config 122") echo "unprivileged: 0" ;;
+    "status 123") return 1 ;; status*) echo "status: running" ;;
+  esac
+  case "$*" in *"sed -n"*) echo 192.0.2.1 ;; *ssh-keygen\\ -q*) echo "$KEY" ;; "exec 121 -- sh"*) echo "256 $FP root@app" ;; esac
+}
+add $ID
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        script, log = Path(tmp) / "t.sh", Path(tmp) / "log"
+        script.write_text(src.replace('\nnewest_release "$@"\nmain "$@"\n', "\n" + fakes), encoding="utf-8")
+        for number, good in (("121", True), ("122", False), ("123", False), ("200", False), ("1;x", False)):
+            log.write_text("")
+            out = subprocess.run(["bash", str(script)], capture_output=True, text=True, input="200\n",
+                                 env={"PATH": "/usr/bin:/bin", "LOG": str(log), "ID": number, "KEY": good_key, "FP": fp})
+            calls = log.read_text()
+            assert (out.returncode == 0) is good and (f"pve-mcp add {number} --host-fingerprint {fp}" in calls) is good, (number, out, calls)
+            assert not good or calls.count("exec 121 -- sed -i /pve-mcp-enroll/d") == 1, calls
+    assert src.index("printf '\\n%s\\n' \"$web\"\n    die") > src.index("doctor_ok=0"), "the password is shown also if the check fails"
     print("[PASS] 30. Host enrollment rejects malformed keys and always removes the temporary key")
 
 
@@ -1310,6 +1459,7 @@ def run_live_mcp_tests():
         "run_in_container", "restart_service", "update_container",
         "compose_action", "check_container_policy",
         "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app", "run_as_root", "guest_power", "set_guest_resources",
+        "edit_config", "set_service", "install_packages", "guest_snapshot", "guest_backup", "grow_disk", "get_vm_info", "run_in_vm",
     }
     assert set(tools) == expected_tools, f"Tool mismatch: {set(tools) ^ expected_tools}"
     # Verify MCP tool annotations and read-only diagnostics.
@@ -1331,6 +1481,7 @@ def run_live_mcp_tests():
         "run_in_container", "restart_service", "update_container",
         "compose_action", "check_container_policy",
         "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app", "run_as_root", "guest_power", "set_guest_resources",
+        "edit_config", "set_service", "install_packages", "guest_snapshot", "guest_backup", "grow_disk", "get_vm_info", "run_in_vm",
     }
     ro_results = {}
     for name in sorted(ro_no_args):

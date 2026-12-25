@@ -31,11 +31,11 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-agent
 
 At the end you get the address and password of the website.
 
-**2. Connect your AI.** Open the website, click **Connect AI**, copy the prompt and paste it into your AI agent.
+**2. Connect your AI.** Open the website, click **Connect AI**, create an access, copy the prompt and paste it into your AI agent. Every AI gets a key of its own that you can block.
 
 **3. Try it.** Ask your AI: *Which containers are running on my Proxmox?*
 
-**4. Choose containers.** The installer already offers to connect some. To add one later or change its rights, run `pve-mcp add` on the gateway. It suggests which folders to lock, for example photos, databases and passwords.
+**4. Choose containers.** The installer already offers to connect some. To add one later, paste the same command with `bash add` at the end. It suggests which folders to lock, for example photos, databases and passwords.
 
 ## What you can allow
 
@@ -72,9 +72,11 @@ These are the tools your AI gets. You do not call them yourself, you just ask in
 | Free disk space | `cleanup` | Maintenance | No* |
 | Manage Docker Compose | `compose_action` | Maintenance | Only for `up`* |
 | Update apps from [community scripts](https://community-scripts.org) | `update_app` | Maintenance | Yes* |
+| Change a text file, with an undo button for you | `edit_config` | Maintenance | **Always** |
+| Install packages, turn services on and off | `install_packages` `set_service` | Maintenance | **Always** |
 | Run one command as root | `run_as_root` | Maintenance | **Always** |
 
-\* This is the default. On the website you can choose *without asking*, *always ask* or *never* for each container.
+\* This is the default. On the website you can choose *without asking*, *always ask* or *never* for each container, or for all at once. You can also allow something for one hour.
 
 ### Optional extras
 
@@ -84,6 +86,10 @@ These are off until you set them up.
 |---|---|---|---|
 | Start, shut down and restart containers and VMs | `guest_power` | Installer or `pve-mcp guest-control` | Yes |
 | Change memory and CPU | `set_guest_resources` | Installer or `pve-mcp guest-control` | Yes |
+| Make a snapshot, go back to one | `guest_snapshot` | Installer or `pve-mcp guest-control` | Yes, going back needs your password |
+| Start a backup | `guest_backup` | `pve-mcp guest-control --add backup` | Yes |
+| Make a disk larger | `grow_disk` | `pve-mcp guest-control --add disk` | Yes |
+| Look into a VM and run commands there | `get_vm_info` `run_in_vm` | `pve-mcp guest-control --add vm`, then each VM on the website | **Always** for commands |
 | Snapshot before risky changes | none, the gateway does it | Installer or `pve-mcp guest-control` | You decide |
 | Read Proxmox Backup Server | `get_pbs_status` `get_pbs_backups` `get_pbs_task_log` | `pve-mcp pbs-init` | No |
 | Read the logs of a container | `run_in_container` `compose_action` | `pve-mcp add` asks you | No |
@@ -95,7 +101,7 @@ These are off until you set them up.
 
 Here you allow or deny requests, set the rules and see what the AI has done. The **emergency stop** locks the AI out of all containers at once.
 
-<img src="assets/website.png" width="100%" alt="Website with three requests: update an app, change the memory of a VM and run a root command">
+<img src="assets/website.png" width="100%" alt="Website with four requests: update an app, change the memory of a VM, change a file and run a root command">
 
 ## Useful commands
 

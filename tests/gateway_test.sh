@@ -30,6 +30,14 @@ check "website is up" "$(curl "${ca[@]}" "$web/")" 200
 check "website needs a login" "$(curl "${ca[@]}" "$web/api/state")" 401
 check "generated password works" "$(post /api/login "{\"password\":\"$password\"}")" 200
 check "session works" "$(curl "${ca[@]}" -b /tmp/cookies "$web/api/state")" 200
+key="$(curl --silent --cacert /etc/proxmox-mcp/mcp-ca.crt -b /tmp/cookies -H 'Content-Type: application/json' -H "Origin: $web" \
+  -d '{"name":"Test","read_only":true}' "$web/api/clients" | grep -oE '"secret": ?"[0-9a-f]{64}"' | grep -oE '[0-9a-f]{64}')"
+mcp() { curl "${ca[@]}" -H "Authorization: Bearer $1" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' https://127.0.0.1:8443/mcp; }
+check "every AI has a key of its own" "$(mcp "$key") $(mcp "$(cat /etc/proxmox-mcp/bearer)") $(mcp wrong)" "200 200 401"
+check "website user cannot read the shared key" "$(runuser -u proxmox-mcp-web -- cat /etc/proxmox-mcp/bearer 2>/dev/null | wc -c)" 0
+MCP_UPDATE_CHECK=off pve-mcp check --all --health >/dev/null
+check "website learns the state of the gateway" "$(curl --silent --cacert /etc/proxmox-mcp/mcp-ca.crt -b /tmp/cookies "$web/api/state" | grep -c '"problems"')" 1
 check "MCP user reaches the approval service" "$(as_mcp /usr/bin/python3 -c "
 import json, socket
 s = socket.socket(socket.AF_UNIX); s.connect('/run/proxmox-mcp-web/requests.sock'); s.sendall(b'{\"op\":\"running\"}\n')

@@ -37,6 +37,7 @@ STATIC = Path(__file__).resolve().parent / "web"
 BIND_HOST = os.environ.get("MCP_BIND_HOST", "0.0.0.0")
 PORT = int(os.environ.get("MCP_WEB_PORT") or "8444")
 HOST_IP = os.environ.get("MCP_HOST_IP", "127.0.0.1").strip()
+GATEWAY_VMID = int(os.environ.get("MCP_GATEWAY_VMID") or 0)
 # More names for this website, e.g. behind a reverse proxy: "gateway.lan:8444"
 HOSTS = {f"{HOST_IP}:{PORT}", f"127.0.0.1:{PORT}", f"localhost:{PORT}",
          *(h.strip().lower() for h in os.environ.get("MCP_WEB_HOSTS", "").split(",") if h.strip())}
@@ -49,8 +50,15 @@ PENDING_SECONDS = 24 * 3600   # how long a question stays open
 APPROVED_SECONDS = 600        # how long an answer is valid
 SESSION_SECONDS = 12 * 3600   # without activity
 MAX_PENDING = 30
-KEEP_REQUESTS = 500
-KEEP_EVENTS = 2000
+KEEP_REQUESTS = 3000
+KEEP_OUTPUT = 100             # newest requests that keep their full output
+SHORT_OUTPUT = 2000
+KEEP_EVENTS = 3000            # for reads and for everything else each, so that reads never push out a decision
+PAGE = 200
+LOOP_SECONDS, LOOP_SAME = 600, 5      # the same automatic action again and again: ask
+BUSY_SECONDS, BUSY_ACTIONS = 3600, 40  # many automatic actions in one guest: ask
+GRANT_MINUTES = (60, 480)
+MAX_CLIENTS = 20
 MAX_LINE = 1_000_000
 MAX_BODY = 16_384
 
@@ -59,13 +67,22 @@ CATEGORIES = {
     "restart": ("auto", ("auto", "ask", "never")),
     "system": ("auto", ("auto", "ask", "never")),
     "app": ("ask", ("auto", "ask", "never")),
+    "setup": ("ask", ("ask", "never")),
+    "config": ("ask", ("ask", "never")),
     "root": ("ask", ("ask", "never")),
     # Containers and VMs from the outside, also those that are not connected
     "start": ("ask", ("auto", "ask", "never")),
     "stop": ("ask", ("ask", "never")),
     "resources": ("ask", ("ask", "never")),
+    "save": ("ask", ("auto", "ask", "never")),
+    "rollback": ("ask", ("ask", "never")),
+    # Commands in a VM run as its administrator. Off until the admin turns it on for this VM
+    "vm": ("never", ("ask", "never")),
 }
-GUEST_CATEGORIES = ("start", "stop", "resources")
+GUEST_CATEGORIES = ("start", "stop", "resources", "save", "rollback", "vm")
+AS_ROOT = ("root", "config")  # can change anything in the container: off with "fixed actions only"
+WITH_PASSWORD = ("root", "config", "rollback", "vm")
+DEFAULTS = 0                  # rules of this number apply to every guest without a rule of its own
 STRICTNESS = {"auto": 0, "ask": 1, "never": 2, "off": 0, "on": 1}
 # Snapshot before larger changes. on: make one without a question, ask: the admin chooses with every approval, off: never.
 # A change that runs without a question gets one whenever that is possible, unless it is off.
@@ -89,21 +106,34 @@ def category_of(action: dict) -> str:
         return "restart"
     if verb in ("update", "repair", "cleanup") or verb == "compose" and action.get("action") == "pull":
         return "system"
+    if verb in ("service", "install"):
+        return "setup"
+    if verb in ("file-edit", "file-undo"):
+        return "config"
     if verb == "guest-power":
         return "start" if action.get("action") == "start" else "stop"
-    if verb == "guest-resources":
+    if verb in ("guest-resources", "guest-disk"):
         return "resources"
+    if verb == "guest-backup" or verb == "guest-snapshot" and action.get("action") == "create":
+        return "save"
+    if verb == "guest-snapshot":
+        return "rollback"
+    if verb == "vm-exec":
+        return "vm"
     raise ValueError("Unknown action")
 
 
 FIELDS = {"update": set(), "repair": set(), "app-update": set(), "restart": {"service"}, "cleanup": {"target", "dry_run"},
           "compose": {"project", "action", "service"}, "root-exec": {"command"},
-          "guest-power": {"action"}, "guest-resources": {"memory", "cores"}}
+          "service": {"service", "action"}, "install": {"packages"}, "file-edit": {"path", "old", "new"}, "file-undo": {"edit"},
+          "guest-power": {"action"}, "guest-resources": {"memory", "cores"}, "guest-disk": {"disk", "add_gib"},
+          "guest-snapshot": {"action", "name"}, "guest-backup": {"storage"}, "vm-exec": {"command"}}
+LINES = ("command", "old", "new")  # fields that may have several lines
 
 
 def wants_snapshot(action: dict) -> bool:
     verb = action["verb"]
-    return verb in ("update", "repair", "app-update", "root-exec") or verb == "compose" and action.get("action") == "up"
+    return verb in ("update", "repair", "app-update", "root-exec", "install", "vm-exec") or verb == "compose" and action.get("action") == "up"
 
 
 def has_hidden_text(text: str) -> bool:
@@ -121,12 +151,50 @@ def validate_action(action) -> dict:
     for key, value in action.items():
         if not isinstance(value, bool if key == "dry_run" else str) or isinstance(value, str) and len(value) > 4000:
             raise ValueError(f"Invalid {key}")
-        if isinstance(value, str) and (has_hidden_text(value) or key != "command" and "\n" in value):
+        if isinstance(value, str) and (has_hidden_text(value) or key not in LINES and "\n" in value):
             raise ValueError(f"{key} contains hidden or control characters, they are not allowed")
-    if action["verb"] == "root-exec" and not action.get("command", "").strip():
+    if action["verb"] in ("root-exec", "vm-exec") and not action.get("command", "").strip():
         raise ValueError("Empty command")
     category_of(action)
     return action
+
+
+def event_kind(verb: str) -> str:
+    """What an entry of the history is about, so that the page can filter it."""
+    if verb == "login":
+        return "login"
+    if verb in ("rule", "grant", "client", "freeze", "unfreeze"):
+        return "decision"
+    if verb.startswith("denied:") or verb == "snapshot-left":
+        return "refused"
+    return "read"
+
+
+# View of the history -> (condition for requests, condition for events)
+VIEWS = {
+    "important": ("1", "kind IN ('decision', 'refused') OR kind='login' AND ok=0"),
+    "changes": ("state IN ('done', 'failed', 'running', 'approved')", "0"),
+    "decisions": ("auto=0", "kind='decision'"),
+    "errors": ("state='failed'", "ok=0"),
+    "all": ("1", "1"),
+}
+OUTPUT_KEYS = ("stdout", "stderr", "output", "logs")
+
+
+def brief(row: dict) -> dict:
+    """A request without its long output. The page loads that when somebody opens it."""
+    result = row["result"]
+    if isinstance(result, dict):
+        long = {k for k in OUTPUT_KEYS if isinstance(result.get(k), str) and result[k].strip()}
+        row = {**row, "result": {k: v for k, v in result.items() if k not in OUTPUT_KEYS}, "has_output": bool(long)}
+    return row
+
+
+def client_name(text) -> str:
+    name = "".join(c for c in str(text) if c.isprintable() and not has_hidden_text(c)).strip()[:40]
+    if not name:
+        raise ValueError("Empty name")
+    return name
 
 
 def container_key(master: bytes, vmid: int) -> str:
@@ -159,6 +227,9 @@ class Store:
         self.tasks: set[asyncio.Task] = set()
         self.pushed = -1000.0
         self.push_problem = ""
+        self.targets: tuple = (None, {})
+        self.saved: dict | None = None  # rules, read once after every change
+        self.version = 0  # tells the page that the history has something new
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         os.chmod(path, 0o600)
@@ -171,18 +242,41 @@ class Store:
             CREATE TABLE IF NOT EXISTS snapshots (vmid INTEGER, name TEXT, created REAL, PRIMARY KEY (vmid, name));
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE IF NOT EXISTS rules (vmid INTEGER, category TEXT, mode TEXT, PRIMARY KEY (vmid, category));
+            CREATE TABLE IF NOT EXISTS grants (vmid INTEGER, category TEXT, until REAL, PRIMARY KEY (vmid, category));
+            CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, name TEXT, sha256 TEXT, read_only INTEGER, created REAL, seen REAL);
         """)
-        if "context" not in [r["name"] for r in self.db.execute("PRAGMA table_info(requests)")]:
+        if "context" not in self.columns("requests"):
             self.db.execute("ALTER TABLE requests ADD COLUMN context TEXT")
+        if "kind" not in self.columns("events"):
+            self.db.execute("ALTER TABLE events ADD COLUMN kind TEXT")
+            self.adopt_old_events()
+        self.db.execute("CREATE INDEX IF NOT EXISTS by_kind ON events (kind, n)")
         # Guest actions run in this process, so a restart has cut them off
         marks = ",".join("?" * len(GUEST_CATEGORIES))
         self.db.execute(f"UPDATE requests SET state='failed', finished=?, result=? WHERE state='running' AND category IN ({marks})",
                         (time.time(), json.dumps({"error": "The website was restarted during this action, look at the guest in Proxmox"}), *GUEST_CATEGORIES))
         self.db.commit()
         self.changed = asyncio.Event()
+        self.write_clients()
+
+    def columns(self, table: str) -> list[str]:
+        return [r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")]
+
+    def adopt_old_events(self) -> None:
+        """Earlier versions wrote up to four events for a change that also has a request. One entry is enough."""
+        first = self.db.execute("SELECT min(created) FROM requests").fetchone()[0] or time.time()
+        for row in self.db.execute("SELECT n, ts, verb FROM events").fetchall():
+            verb = row["verb"]
+            double = (verb in ("allowed", "denied", "restart", "update", "repair", "app-update", "cleanup", "root-exec", "guest-power",
+                               "guest-resources", "compose-up", "compose-pull", "compose-restart"))
+            if verb.startswith("ask:") or verb.endswith("-start") or double and row["ts"] >= first:
+                self.db.execute("DELETE FROM events WHERE n=?", (row["n"],))
+            else:
+                self.db.execute("UPDATE events SET kind=? WHERE n=?", ("decision" if verb in ("allowed", "denied") else event_kind(verb), row["n"]))
 
     def notify(self) -> None:
         self.db.commit()
+        self.version += 1
         self.changed.set()
         self.changed = asyncio.Event()
 
@@ -193,49 +287,98 @@ class Store:
             pass
 
     def containers(self) -> dict[int, dict]:
+        path = CONFIG / "targets.json"
         try:
-            data = json.loads((CONFIG / "targets.json").read_text(encoding="utf-8")).get("containers", {})
+            st = os.stat(path)
+            stamp = (st.st_mtime_ns, st.st_ino, st.st_size)
+            if self.targets[0] == stamp:  # asked several times for every guest
+                return self.targets[1]
+            data = json.loads(path.read_text(encoding="utf-8")).get("containers", {})
         except (OSError, ValueError, AttributeError):
             return {}
-        return {int(k): v for k, v in data.items() if str(k).isdigit() and isinstance(v, dict)
+        self.targets = stamp, {int(k): v for k, v in data.items() if str(k).isdigit() and isinstance(v, dict)
                 and v.get("access") in ("unprivileged", "ops")}
+        return self.targets[1]
+
+    def available(self, vmid: int, category: str) -> bool:
+        """Does this kind of action exist for this guest at all?"""
+        if vmid == DEFAULTS:
+            return category != "vm" or self.guests.features["vm"]
+        if category in GUEST_CATEGORIES:
+            guest = self.guests.known.get(vmid)
+            return bool(guest) and (category != "vm" or guest["type"] == "qemu" and self.guests.features["vm"])
+        entry = self.containers().get(vmid)
+        return bool(entry and entry["access"] == "ops")
+
+    def own_rule(self, vmid: int, category: str) -> str | None:
+        if self.saved is None:
+            self.saved = {(r["vmid"], r["category"]): r["mode"] for r in self.db.execute("SELECT * FROM rules")}
+        mode = self.saved.get((vmid, category))
+        return mode if mode in (SNAPSHOT_MODES if category == "snapshot" else CATEGORIES[category][1]) else None
 
     def mode(self, vmid: int, category: str) -> str:
+        """The rule for this guest, else the one for all guests, else the built-in one."""
+        if not self.available(vmid, category):
+            return "never"
+        if own := self.own_rule(vmid, category):
+            return own
         entry = self.containers().get(vmid)
-        if category in GUEST_CATEGORIES:
-            if vmid not in self.guests.known:
-                return "never"
-        elif not entry or entry.get("access") != "ops":
+        if category in AS_ROOT and entry and entry.get("shell") is False:  # "fixed actions only" was the choice
             return "never"
-        row = self.db.execute("SELECT mode FROM rules WHERE vmid=? AND category=?", (vmid, category)).fetchone()
-        if row and row["mode"] in CATEGORIES[category][1]:
-            return row["mode"]
-        if category == "root" and entry and entry.get("shell") is False:  # "fixed actions only" was the choice
-            return "never"
-        return CATEGORIES[category][0]
+        return self.own_rule(DEFAULTS, category) or CATEGORIES[category][0]
+
+    def granted(self, vmid: int, category: str) -> float | None:
+        """End of a permission for a limited time."""
+        row = self.db.execute("SELECT until FROM grants WHERE vmid=? AND category=? AND until>?", (vmid, category, time.time())).fetchone()
+        return row["until"] if row else None
+
+    def mode_now(self, vmid: int, category: str) -> str:
+        mode = self.mode(vmid, category)
+        return "auto" if mode == "ask" and "auto" in CATEGORIES[category][1] and self.granted(vmid, category) else mode
+
+    def grant(self, vmid: int, category: str, minutes: int) -> None:
+        """Without asking until then. 0 ends it at once."""
+        if minutes:
+            self.db.execute("INSERT OR REPLACE INTO grants VALUES (?,?,?)", (vmid, category, time.time() + minutes * 60))
+        else:
+            self.db.execute("DELETE FROM grants WHERE vmid=? AND category=?", (vmid, category))
+        self.event("grant", vmid, True, {"category": category, "minutes": minutes})
+
+    def grants(self, vmid: int) -> dict[str, float]:
+        return {r["category"]: r["until"] for r in self.db.execute("SELECT * FROM grants WHERE vmid=? AND until>?", (vmid, time.time()))
+                if self.mode(vmid, r["category"]) == "ask"}
 
     def rules(self, vmid: int) -> dict[str, str]:
         """The rules that make sense for this guest."""
-        entry = self.containers().get(vmid)
-        ops = bool(entry and entry["access"] == "ops")
-        rules = {c: self.mode(vmid, c) for c in CATEGORIES if (vmid in self.guests.known if c in GUEST_CATEGORIES else ops)}
-        return rules | ({"snapshot": self.snapshot_mode(vmid)} if ops else {})
+        rules = {c: self.mode(vmid, c) for c in CATEGORIES if self.available(vmid, c)}
+        guest = self.guests.known.get(vmid, {})
+        snapshots = vmid == DEFAULTS or "restart" in rules or "vm" in rules and guest.get("type") == "qemu"
+        return rules | ({"snapshot": self.snapshot_mode(vmid)} if snapshots else {})
+
+    def own_rules(self, vmid: int) -> list[str]:
+        return [r["category"] for r in self.db.execute("SELECT category FROM rules WHERE vmid=?", (vmid,))]
 
     def snapshot_mode(self, vmid: int) -> str:
-        row = self.db.execute("SELECT mode FROM rules WHERE vmid=? AND category='snapshot'", (vmid,)).fetchone()
-        return row["mode"] if row else "ask"
+        return self.own_rule(vmid, "snapshot") or self.own_rule(DEFAULTS, "snapshot") or "ask"
 
     async def snapshot(self, request_id: str) -> dict:
         """Asked by the MCP server right before it starts an allowed change."""
         row = self.get(request_id)
         if not row or row["state"] != "running" or row["category"] in GUEST_CATEGORIES:
             raise ValueError("Snapshots belong to an allowed change that is about to start")
+        return {"snapshot": await self.snapshot_before(row)}
+
+    async def snapshot_before(self, row: dict) -> dict:
         snap = await self.snapshot_for(row)
-        if snap.get("created"):
-            self.db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?)", (row["vmid"], snap["name"], time.time()))
-        self.db.execute("UPDATE requests SET context=? WHERE id=?", (json.dumps({**row["context"], "snapshot": snap}), request_id))
+        self.db.execute("UPDATE requests SET context=? WHERE id=?", (json.dumps({**row["context"], "snapshot": snap}), row["id"]))
         self.notify()
-        return {"snapshot": snap}
+        return snap
+
+    async def make_snapshot(self, vmid: int, name: str, description: str) -> None:
+        # Written down first: also one that is finished only after the time limit has to be deleted some day
+        self.db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?)", (vmid, name, time.time()))
+        self.db.commit()
+        await self.guests.take_snapshot(vmid, name, description)
 
     async def snapshot_for(self, row: dict) -> dict:
         """The admin decides: a snapshot is recommended, never forced."""
@@ -248,7 +391,9 @@ class Store:
         if found["state"] == "recent":
             return {"name": found["name"], "created": False, "age_hours": found["age_hours"]}
         if found["state"] == "possible":
-            return {"name": await self.guests.make_snapshot(row["vmid"], row["action"]["verb"]), "created": True, "age_hours": 0.0}
+            name = pve.snapshot_name(row["action"]["verb"])
+            await self.make_snapshot(row["vmid"], name, "Before a change by the AI")
+            return {"name": name, "created": True, "age_hours": 0.0}
         if found["reason"] in ("setup", "storage") and not choice:
             return {"name": None, "note": "Snapshots are not set up" if found["reason"] == "setup" else "The storage cannot make snapshots"}
         raise RuntimeError(f"The snapshot before the change was not possible: {found.get('detail') or found['reason']}")
@@ -258,8 +403,9 @@ class Store:
             try:
                 await self.guests.delete_snapshot(row["vmid"], row["name"])
             except RuntimeError as exc:
-                if time.time() - row["created"] < 10 * SNAPSHOT_SECONDS and "not exist" not in str(exc):
-                    continue  # locked or offline: next time
+                if time.time() - row["created"] < 10 * SNAPSHOT_SECONDS:
+                    continue  # locked, offline or refused: next time
+                self.event("snapshot-left", row["vmid"], False, {"name": row["name"], "reason": pve.plain(exc)})
             self.db.execute("DELETE FROM snapshots WHERE vmid=? AND name=?", (row["vmid"], row["name"]))
             self.db.commit()
 
@@ -300,12 +446,17 @@ class Store:
         self.tasks.add(task)  # the event loop keeps only a weak reference
         task.add_done_callback(self.tasks.discard)
 
-    def set_modes(self, vmid: int, changes: dict[str, str]) -> None:
+    def set_modes(self, vmid: int, changes: dict[str, str | None]) -> None:
+        """None: back to the rule for all guests."""
         # A profile and its audit entries must take effect together.
         with self.db:
             for category, mode in changes.items():
-                self.db.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?)", (vmid, category, mode))
+                if mode is None:
+                    self.db.execute("DELETE FROM rules WHERE vmid=? AND category=?", (vmid, category))
+                else:
+                    self.db.execute("INSERT OR REPLACE INTO rules VALUES (?,?,?)", (vmid, category, mode))
                 self._record("rule", vmid, True, {"category": category, "mode": mode})
+        self.saved = None
         self.notify()
 
     def event(self, verb: str, vmid: int | None, ok: bool, detail: dict) -> None:
@@ -313,9 +464,101 @@ class Store:
         self.notify()
 
     def _record(self, verb: str, vmid: int | None, ok: bool, detail: dict) -> None:
-        self.db.execute("INSERT INTO events (ts, verb, vmid, ok, detail) VALUES (?,?,?,?,?)",
-                        (time.time(), verb[:60], vmid, int(ok), json.dumps(detail)[:2000]))
-        self.db.execute("DELETE FROM events WHERE n <= (SELECT max(n) FROM events) - ?", (KEEP_EVENTS,))
+        kind = event_kind(verb)
+        text = json.dumps(detail)
+        self.db.execute("INSERT INTO events (ts, verb, vmid, ok, detail, kind) VALUES (?,?,?,?,?,?)",
+                        (time.time(), verb[:60], vmid, int(ok), text if len(text) <= 4000 else "{}", kind))
+        same = "kind='read'" if kind == "read" else "kind<>'read'"
+        self.db.execute(f"DELETE FROM events WHERE {same} AND n <= (SELECT n FROM events WHERE {same} ORDER BY n DESC LIMIT 1 OFFSET ?)", (KEEP_EVENTS,))
+
+    def history(self, view: str, vmid: int | None = None, days: int = 0, text: str = "", before: float = 0) -> dict:
+        """One page, newest first. Requests and events in one list, a change is one entry."""
+        for_requests, for_events = VIEWS[view]
+        words = [w.lower() for w in text.split()[:5]]
+        pages = []
+        for table, stamp, condition, fields in (
+                ("requests", "coalesce(finished, decided, created)", f"state<>'pending' AND ({for_requests})", ("action", "reason", "context")),
+                ("events", "ts", f"({for_events})", ("verb", "detail"))):
+            where, values = [condition], []
+            if vmid is not None:
+                where.append("vmid=?")
+                values.append(vmid)
+            if days:
+                where.append(f"{stamp}>?")
+                values.append(time.time() - days * 86400)
+            if before:
+                where.append(f"{stamp}<?")
+                values.append(before)
+            for word in words:
+                named = [v for v, g in self.names().items() if word in g.lower()] or [-1]
+                # JSON writes umlauts as \\u00fc
+                where.append("(" + " OR ".join([*(f"instr(lower({f}), ?)" for f in fields), f"vmid IN ({','.join(map(str, named))})"]) + ")")
+                values += [json.dumps(word)[1:-1] if f != "reason" else word for f in fields]
+            pages.append([(r["stamp"], table, r) for r in self.db.execute(
+                f"SELECT *, {stamp} AS stamp FROM {table} WHERE {' AND '.join(where)} ORDER BY stamp DESC LIMIT ?", (*values, PAGE + 1))])
+        rows = sorted(pages[0] + pages[1], key=lambda r: r[0], reverse=True)
+        items = []
+        for stamp, table, r in rows[:PAGE]:
+            if table == "requests":
+                items.append({"type": "request", "ts": stamp, **brief(self.as_dict(r))})
+            else:
+                items.append({"type": "event", "ts": stamp, "n": r["n"], "verb": r["verb"], "vmid": r["vmid"], "ok": bool(r["ok"]),
+                              "kind": r["kind"], "detail": json.loads(r["detail"]) if r["detail"][-1:] == "}" else {}})
+        return {"items": items, "before": rows[PAGE - 1][0] if len(rows) > PAGE else None}
+
+    def names(self) -> dict[int, str]:
+        return {**{v: g["name"] for v, g in self.guests.known.items()}, **{v: str(e.get("name") or "") for v, e in self.containers().items()}}
+
+    # ---- AI programs with a key of their own ----
+
+    def clients(self) -> list[dict]:
+        return [{**dict(r), "read_only": bool(r["read_only"])} for r in
+                self.db.execute("SELECT id, name, read_only, created, seen FROM clients ORDER BY created")]
+
+    def add_client(self, name: str, read_only: bool) -> tuple[str, str]:
+        if self.db.execute("SELECT count(*) FROM clients").fetchone()[0] >= MAX_CLIENTS:
+            raise ValueError("Too many clients")
+        client_id, key = secrets.token_hex(8), secrets.token_hex(32)
+        self.db.execute("INSERT INTO clients VALUES (?,?,?,?,?,NULL)",
+                        (client_id, name, hashlib.sha256(key.encode()).hexdigest(), int(read_only), time.time()))
+        self.write_clients()
+        self.event("client", None, True, {"name": name, "action": "add", "read_only": read_only})
+        return client_id, key
+
+    def remove_client(self, client_id: str) -> bool:
+        row = self.db.execute("SELECT name FROM clients WHERE id=?", (client_id,)).fetchone()
+        if row:
+            self.db.execute("DELETE FROM clients WHERE id=?", (client_id,))
+            self.write_clients()
+            self.event("client", None, True, {"name": row["name"], "action": "remove"})
+        return bool(row)
+
+    def set_shared(self, on: bool) -> None:
+        self.setting("shared_off", "" if on else "1")
+        self.write_clients()
+        self.event("client", None, True, {"name": "", "action": "add" if on else "remove"})
+
+    def write_clients(self) -> None:
+        """For the MCP server, which has no access to the database. Holds only hashes of random keys."""
+        data = {"shared": not self.setting("shared_off"),
+                "clients": {r["sha256"]: {"id": r["id"], "name": r["name"], "read_only": bool(r["read_only"])} for r in self.db.execute("SELECT * FROM clients")}}
+        tmp = STATE / ".clients.json"
+        tmp.write_text(json.dumps(data))
+        tmp.chmod(0o644)
+        os.replace(tmp, STATE / "clients.json")
+
+    def seen(self, client_id: str) -> None:
+        now = time.time()
+        self.setting("ai_seen", str(int(now)))
+        if client_id:
+            self.db.execute("UPDATE clients SET seen=? WHERE id=?", (now, client_id))
+        else:
+            self.setting("shared_seen", str(int(now)))
+        self.notify()
+
+    def ai_seen(self) -> bool:
+        return bool(self.setting("ai_seen") or self.db.execute("SELECT 1 FROM requests LIMIT 1").fetchone()
+                    or self.db.execute("SELECT 1 FROM events WHERE kind IN ('read', 'refused') LIMIT 1").fetchone())
 
     def expire(self) -> None:
         now = time.time()
@@ -323,6 +566,8 @@ class Store:
                             "OR state='approved' AND decided<?", (now, now - PENDING_SECONDS, now - APPROVED_SECONDS)).rowcount
         if n:
             self.notify()
+        else:
+            self.db.commit()  # the UPDATE has opened a transaction, it would lock the database until the next change
 
     def get(self, request_id: str) -> dict | None:
         self.expire()
@@ -351,9 +596,12 @@ class Store:
         action = validate_action(action)
         category = category_of(action)
         text = json.dumps(action, sort_keys=True)
-        mode = self.mode(vmid, category)
+        mode, context = self.mode_now(vmid, category), dict(context or {})
         if mode == "never":
             return {"id": request_id, "state": "denied", "detail": "The admin does not allow this action in this container"}
+        if mode == "auto" and (loop := self.too_often(vmid, text)):
+            context["loop"] = loop
+            ask = True
         if ask:  # normally without a question, but this time something speaks against it
             mode = "ask"
         self.expire()
@@ -368,7 +616,7 @@ class Store:
         auto = mode == "auto"
         self.db.execute("INSERT INTO requests (id, vmid, category, action, reason, state, auto, created, decided, context) VALUES (?,?,?,?,?,?,?,?,?,?)",
                         (request_id, vmid, category, text, reason, "running" if auto else "pending", int(auto), now, now if auto else None,
-                         json.dumps(context or {})))
+                         json.dumps(context)))
         self.db.execute("DELETE FROM requests WHERE state NOT IN ('pending','approved','running') AND id NOT IN "
                         "(SELECT id FROM requests ORDER BY created DESC LIMIT ?)", (KEEP_REQUESTS,))
         self.notify()
@@ -380,23 +628,40 @@ class Store:
         return {"id": request_id, "state": "approved", "approval": self.approval(request_id, vmid, action)} if auto \
             else {"id": request_id, "state": "pending"}
 
+    def too_often(self, vmid: int, action: str) -> int:
+        """How often this has run without a question lately, 0 if that is fine."""
+        now = time.time()
+        same = self.db.execute("SELECT count(*) FROM requests WHERE auto=1 AND vmid=? AND action=? AND created>?", (vmid, action, now - LOOP_SECONDS)).fetchone()[0]
+        total = self.db.execute("SELECT count(*) FROM requests WHERE auto=1 AND vmid=? AND created>?", (vmid, now - BUSY_SECONDS)).fetchone()[0]
+        return same if same >= LOOP_SAME else total if total >= BUSY_ACTIONS else 0
+
+    def undo(self, row: dict) -> str:
+        """The admin takes back a change of a file. Runs like an approved request, the MCP server picks it up."""
+        request_id, now = secrets.token_hex(8), time.time()
+        action = {"verb": "file-undo", "edit": row["id"]}
+        self.db.execute("INSERT INTO requests (id, vmid, category, action, reason, state, auto, created, decided, context) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (request_id, row["vmid"], "config", json.dumps(action, sort_keys=True), "", "approved", 0, now, now,
+                         json.dumps({"by_admin": True, "path": row["action"]["path"]})))
+        self.notify()
+        return request_id
+
     def approval(self, request_id: str, vmid: int, action: dict) -> dict:
         expires = int(time.time()) + APPROVED_SECONDS
         return {"expires": expires, "mac": sign(container_key(self.master, vmid), request_id, action, expires)}
 
-    def decide(self, request_id: str, allow: bool, snapshot: str | None = None) -> bool:
+    def decide(self, request_id: str, allow: bool, snapshot: str | None = None, note: str = "") -> bool:
         self.expire()
         row = self.db.execute("SELECT * FROM requests WHERE id=? AND state='pending'", (request_id,)).fetchone()
         if not row or allow and self.mode(row["vmid"], row["category"]) == "never":
             return False
         now = time.time()
         here = row["category"] in GUEST_CATEGORIES
-        if allow and snapshot:
-            self.db.execute("UPDATE requests SET context=? WHERE id=?",
-                            (json.dumps({**json.loads(row["context"] or "{}"), "snapshot_choice": snapshot}), request_id))
+        extra = {"snapshot_choice": snapshot} if allow and snapshot else {"note": note} if note and not allow else {}
+        if extra:
+            self.db.execute("UPDATE requests SET context=? WHERE id=?", (json.dumps({**json.loads(row["context"] or "{}"), **extra}), request_id))
         self.db.execute("UPDATE requests SET state=?, decided=?, finished=? WHERE id=?",
                         (("running" if here else "approved") if allow else "denied", now, None if allow else now, request_id))
-        self.event("allowed" if allow else "denied", row["vmid"], True, {"action": json.loads(row["action"])})
+        self.notify()
         if allow and here:
             self.start_guest_action(request_id)
         return True
@@ -407,12 +672,17 @@ class Store:
             try:
                 if frozen_by_web() or frozen_by_cli():
                     raise RuntimeError("The emergency stop is active")
-                result = await self.guests.run(row["vmid"], row["action"], row["context"])
+                action = row["action"]
+                if wants_snapshot(action):
+                    await self.guests.refresh(force=True)
+                    await self.snapshot_before(row)
+                if action["verb"] == "guest-snapshot" and action["action"] == "create":  # so that it is deleted after a while
+                    self.db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?)", (row["vmid"], action["name"], time.time()))
+                result = await self.guests.run(row["vmid"], action, row["context"])
             except Exception as exc:  # whatever happens, the request must not stay open
                 result = {"error": pve.plain(exc)}
             good = result.get("exit_code") == 0
             self.finish(request_id, good, result)
-            self.event(row["action"]["verb"], row["vmid"], good, {"action": row["action"], "name": row["context"].get("name")})
         self.in_background(run())
 
     def claim(self) -> dict | None:
@@ -435,6 +705,14 @@ class Store:
                                "error": str(result.get("error", ""))[:2000] or None})
         self.db.execute("UPDATE requests SET state=?, finished=?, result=? WHERE id=? AND state='running'",
                         ("done" if ok else "failed", time.time(), text, request_id))
+        row = self.db.execute("SELECT action FROM requests WHERE id=?", (request_id,)).fetchone()
+        action = json.loads(row["action"]) if row else {}
+        if ok and action.get("verb") == "file-undo" and (edited := self.db.execute("SELECT context FROM requests WHERE id=?", (action["edit"],)).fetchone()):
+            self.db.execute("UPDATE requests SET context=? WHERE id=?", (json.dumps({**json.loads(edited["context"] or "{}"), "undone": True}), action["edit"]))
+        for row in self.db.execute("SELECT id, result FROM requests WHERE length(result)>? AND id NOT IN "
+                                   "(SELECT id FROM requests ORDER BY created DESC LIMIT ?)", (4 * SHORT_OUTPUT, KEEP_OUTPUT)).fetchall():
+            short = {k: v[-SHORT_OUTPUT:] if isinstance(v, str) else v for k, v in json.loads(row["result"]).items()}
+            self.db.execute("UPDATE requests SET result=? WHERE id=?", (json.dumps(short), row["id"]))
         self.notify()
 
 
@@ -458,6 +736,15 @@ def frozen_by_cli() -> bool:
         return True
 
 
+def read_health() -> dict | None:
+    """Written by `pve-mcp`, which runs as root and can check what this process cannot."""
+    try:
+        data = json.loads((CONFIG / "health.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 # ==================== Unix socket for the MCP server ====================
 
 async def socket_reply(store: Store, req: dict) -> dict:
@@ -468,12 +755,26 @@ async def socket_reply(store: Store, req: dict) -> dict:
             context = await store.guests.prepare(req.get("vmid"), action)
         # Without a question there is nobody who could choose. So ask after all if the usual snapshot does not work.
         vmid, ask = req.get("vmid"), False
-        if type(vmid) is int and wants_snapshot(action) and store.mode(vmid, category_of(action)) == "auto" and store.snapshot_mode(vmid) != "off":
+        if type(vmid) is int and wants_snapshot(action) and store.mode_now(vmid, category_of(action)) == "auto" and store.snapshot_mode(vmid) != "off":
             found = await store.guests.snapshot_state(vmid)
             ask = found["state"] == "impossible" and found["reason"] != "setup"
-            context = {"no_snapshot": found} if ask else None
+            context = {**(context or {}), **({"no_snapshot": found} if ask else {})}
+        if isinstance(req.get("client"), str) and req["client"]:
+            context = {**(context or {}), "client": client_name(req["client"])}
         return store.request(req.get("id", ""), vmid, action, req.get("reason", ""), context, ask)
+    if op == "seen":
+        store.seen(str(req.get("client") or ""))
+        return {}
+    if op == "vm-info":
+        vmid = req.get("vmid")
+        if type(vmid) is not int or store.mode(vmid, "vm") == "never":
+            raise ValueError("The admin has not allowed access to this VM")
+        return {"info": await store.guests.vm_info(vmid)}
     if op == "event":
+        # The request already is the entry for this change
+        if isinstance(req.get("request_id"), str) and store.db.execute("SELECT 1 FROM requests WHERE id=?", (req["request_id"],)).fetchone() \
+                or str(req.get("verb")).startswith("ask:"):
+            return {}
         store.event(str(req.get("verb")), req.get("vmid") if type(req.get("vmid")) is int else None, bool(req.get("ok")),
                     req.get("detail") if isinstance(req.get("detail"), dict) else {})
         return {}
@@ -497,7 +798,7 @@ async def socket_reply(store: Store, req: dict) -> dict:
                 if row is None:
                     return {"state": "unknown"}
                 if row["state"] not in OPEN_STATES:
-                    return {k: row[k] for k in ("id", "vmid", "action", "state", "result")}
+                    return {**{k: row[k] for k in ("id", "vmid", "action", "state", "result")}, "note": row["context"].get("note")}
             left = deadline - time.monotonic()
             if left <= 0:
                 return {} if op == "claim" else {k: row[k] for k in ("id", "vmid", "action", "state")}
@@ -556,13 +857,15 @@ class Sessions:
         self.active[hashlib.sha256(token.encode()).hexdigest()] = time.monotonic()
         return token
 
-    def valid(self, token: str | None) -> bool:
+    def valid(self, token: str | None, active: bool = True) -> bool:
+        """active=False: the page asks by itself every few seconds, that must not keep the session alive."""
         now = time.monotonic()
         self.active = {k: t for k, t in self.active.items() if now - t < SESSION_SECONDS}
         key = hashlib.sha256((token or "").encode()).hexdigest()
         if key not in self.active:
             return False
-        self.active[key] = now
+        if active:
+            self.active[key] = now
         return True
 
     def close(self, token: str | None) -> None:
@@ -627,31 +930,73 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
                 "app_update": e.get("app_update") is True, "logs": not e.get("deny_logs"), "journal": e.get("journal") is True,
                 "protect": [str(p) for p in e.get("protect_paths") or []], "open": [str(p) for p in e.get("open_paths") or []],
                 "compose": sorted(map(str, e.get("compose") or {})),
-                "rules": store.rules(vmid), "type": "lxc", "status": store.guests.known.get(vmid, {}).get("status"),
+                "rules": store.rules(vmid), "own": store.own_rules(vmid), "grants": store.grants(vmid), "type": "lxc", "status": store.guests.known.get(vmid, {}).get("status"),
             })
-        others = [{"vmid": vmid, **{k: g[k] for k in ("name", "type", "status")}, "rules": store.rules(vmid)}
+        others = [{"vmid": vmid, **{k: g[k] for k in ("name", "type", "status")}, "rules": store.rules(vmid), "own": store.own_rules(vmid), "grants": store.grants(vmid)}
                   for vmid, g in sorted(store.guests.known.items()) if vmid not in connected]
-        events = [{**dict(r), "detail": json.loads(r["detail"]) if r["detail"][-1:] == "}" else {}} for r in
-                  store.db.execute("SELECT * FROM events ORDER BY n DESC LIMIT 200")]
         return JSONResponse({
-            "now": time.time(), "frozen": "cli" if frozen_by_cli() else "web" if frozen_by_web() else None,
+            "now": time.time(), "version": store.version, "frozen": "cli" if frozen_by_cli() else "web" if frozen_by_web() else None,
             # Oldest first: a new request must not move the buttons under the finger
             "pending": store.by_state("pending")[::-1], "running": store.by_state("approved", "running"),
-            "recent": store.by_state("done", "failed", "denied", "expired", limit=50),
+            "recent": [brief(r) for r in store.by_state("done", "failed", "denied", "expired", limit=50)],
             "containers": containers, "guests": others, "guest_control": store.guests.configured, "guest_problem": store.guests.problem,
-            "events": events,
-            "ai_seen": any(e["verb"] not in ("login", "rule", "freeze", "unfreeze", "allowed", "denied") for e in events),
+            "ai_seen": store.ai_seen(), "clients": store.clients(), "defaults": store.rules(DEFAULTS), "features": store.guests.features,
+            "shared": {"on": not store.setting("shared_off"), "seen": int(store.setting("shared_seen") or 0) or None},
+            "gateway": GATEWAY_VMID or store.guests.gateway or None, "health": read_health(), "grantable": [c for c, v in CATEGORIES.items() if "auto" in v[1]],
+            "with_password": WITH_PASSWORD,
             "choices": {**{c: list(v[1]) for c, v in CATEGORIES.items()}, "snapshot": SNAPSHOT_MODES},
             "notify": {"topic": store.setting("topic"), "server": NTFY_SERVER, "problem": store.push_problem} if store.setting("topic") else None,
         })
 
-    async def connect_guide(request: Request) -> Response:
-        """The bearer is the password of the AI for the MCP server. The page shows it covered, but copies it."""
+    async def history(request: Request) -> Response:
         q = request.query_params
-        bearer = (CREDS / "bearer").read_text().strip()
+        vmid, days = q.get("vmid", ""), q.get("days", "0")
+        if q.get("view", "important") not in VIEWS or not re.fullmatch(r"[0-9]{0,9}", vmid) or not re.fullmatch(r"[0-9]{1,4}", days):
+            return error("invalid", 400)
+        return JSONResponse(store.history(q.get("view", "important"), int(vmid) if vmid else None, int(days), q.get("q", "")[:100], float(q.get("before") or 0)))
+
+    async def details(request: Request) -> Response:
+        row = store.get(request.path_params["id"])
+        return JSONResponse(row) if row else error("gone", 404)
+
+    async def add_client(request: Request) -> Response:
+        """The key is shown once, inside the prompt for the agent. The website keeps only its hash."""
+        data = await body(request)
+        client_id, key = store.add_client(client_name(data.get("name", "")), data.get("read_only") is True)
         url = f"https://{HOST_IP}:{os.environ.get('MCP_PORT') or '8443'}/mcp"
-        ca = (CONFIG / "mcp-ca.crt").read_text()
-        return JSONResponse({**connect.guide(q.get("lang", "en"), url, ca, bearer), "secret": bearer})
+        prompt = connect.prompt("de" if data.get("lang") == "de" else "en", url, (CONFIG / "mcp-ca.crt").read_text(), key)
+        return JSONResponse({"id": client_id, "prompt": prompt, "secret": key})
+
+    async def remove_client(request: Request) -> Response:
+        data = await body(request)
+        if data.get("id") != "shared":
+            return JSONResponse({"ok": True}) if store.remove_client(str(data.get("id"))) else error("gone", 409)
+        if data.get("on") is True and (fail := await confirm(request, data)):
+            return fail
+        store.set_shared(data.get("on") is True)
+        return JSONResponse({"ok": True})
+
+    async def undo(request: Request) -> Response:
+        data = await body(request)
+        row = store.get(request.path_params["id"])
+        if not row or row["action"]["verb"] != "file-edit" or row["state"] != "done" or row["context"].get("undone") or not store.available(row["vmid"], "config"):
+            return error("gone", 409)
+        if frozen_by_web() or frozen_by_cli():
+            return error("frozen", 409)
+        if fail := await confirm(request, data):
+            return fail
+        return JSONResponse({"id": store.undo(row)})
+
+    async def grant(request: Request) -> Response:
+        data = await body(request)
+        vmid, category, minutes = data.get("vmid"), data.get("category"), data.get("minutes")
+        if type(vmid) is not int or vmid == DEFAULTS or category not in store.rules(vmid) or category == "snapshot" \
+                or "auto" not in CATEGORIES[category][1] or minutes not in (0, *GRANT_MINUTES) or type(minutes) is not int:
+            return error("invalid", 400)
+        if minutes and (fail := await confirm(request, data)):
+            return fail
+        store.grant(vmid, category, minutes)
+        return JSONResponse({"ok": True})
 
     async def decide(request: Request) -> Response:
         data = await body(request)
@@ -661,12 +1006,22 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         allow = data["decision"] == "allow"
         if allow and (frozen_by_web() or frozen_by_cli()):
             return error("frozen", 409)
-        if allow and row["category"] == "root" and (fail := await confirm(request, data)):
+        minutes = data.get("grant")
+        if minutes is not None and (minutes not in GRANT_MINUTES or type(minutes) is not int or not allow or "auto" not in CATEGORIES[row["category"]][1]):
+            return error("invalid", 400)
+        if allow and (row["category"] in WITH_PASSWORD or minutes) and (fail := await confirm(request, data)):
             return fail
         choice = data.get("snapshot")
         if choice not in (None, "make", "skip"):
             return error("invalid", 400)
-        return JSONResponse({"ok": True}) if store.decide(row["id"], allow, choice) else error("gone", 409)
+        note = data.get("note") or ""
+        if not isinstance(note, str) or len(note) > 300 or has_hidden_text(note):
+            return error("invalid", 400)
+        if not store.decide(row["id"], allow, choice, note.strip()):
+            return error("gone", 409)
+        if minutes:
+            store.grant(row["vmid"], row["category"], minutes)
+        return JSONResponse({"ok": True})
 
     async def way_back(request: Request) -> Response:
         """Before the admin allows something: is there a snapshot, or can there be one?"""
@@ -696,9 +1051,11 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         else:
             return error("invalid", 400)
         for category, mode in changes.items():
-            if category not in current or mode not in (SNAPSHOT_MODES if category == "snapshot" else CATEGORIES[category][1]):
+            if category not in current or not (mode is None and vmid != DEFAULTS) and mode not in (SNAPSHOT_MODES if category == "snapshot" else CATEGORIES[category][1]):
                 return error("invalid", 400)
-        if any(STRICTNESS[m] < STRICTNESS[current[c]] for c, m in changes.items()) and (fail := await confirm(request, data)):
+        # None: back to the rule for all guests. A new rule for all can loosen many guests at once.
+        after = {c: m or store.rules(DEFAULTS).get(c, "never") for c, m in changes.items()}
+        if any(STRICTNESS[m] < STRICTNESS[current[c]] for c, m in after.items()) and (fail := await confirm(request, data)):
             return fail
         if store.rules(vmid) != current:  # password verification can yield to another admin
             return error("rules_changed", 409)
@@ -740,7 +1097,10 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
     app = Starlette(routes=[
         *(Route(path, static) for path in FILES),
         Route("/api/login", login, methods=["POST"]), Route("/api/logout", logout, methods=["POST"]),
-        Route("/api/state", state), Route("/api/connect", connect_guide), Route("/api/requests/{id}", decide, methods=["POST"]), Route("/api/requests/{id}/snapshot", way_back),
+        Route("/api/state", state), Route("/api/history", history), Route("/api/clients", add_client, methods=["POST"]),
+        Route("/api/clients/remove", remove_client, methods=["POST"]), Route("/api/grant", grant, methods=["POST"]),
+        Route("/api/requests/{id}", details), Route("/api/requests/{id}", decide, methods=["POST"]),
+        Route("/api/requests/{id}/snapshot", way_back), Route("/api/requests/{id}/undo", undo, methods=["POST"]),
         Route("/api/rule", rule, methods=["POST"]), Route("/api/freeze", freeze, methods=["POST"]),
         Route("/api/notify", notify, methods=["POST"]),
     ], exception_handlers={ValueError: invalid})
@@ -767,7 +1127,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         elif request.method == "POST" and (request.headers.get("origin", "").lower() != f"https://{host}"
                                            or request.headers.get("content-type") != "application/json"):
             fail = error("origin", 403)
-        elif path.startswith("/api/") and path != "/api/login" and not sessions.valid(request.cookies.get(COOKIE)):
+        elif path.startswith("/api/") and path != "/api/login" and not sessions.valid(request.cookies.get(COOKIE), path != "/api/state"):
             fail = error("login", 401)
         await (fail or app)(scope, receive, send_with_headers)
 

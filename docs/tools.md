@@ -2,7 +2,7 @@
 
 # Tools
 
-All **33 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
+All **41 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
 
 ## Cluster monitoring · 15
 
@@ -15,7 +15,7 @@ All **33 tools** require an authenticated MCP connection and carry standard MCP 
 | `get_node_health()` | PVE version, kernel, load, RAM, swap, rootfs and cached pending updates (if permitted; `None` under stock `PVEAuditor`) | `PVEAuditor` |
 | `get_host_services()` | Host service states | `PVEAuditor` |
 | `get_host_diagnostics(node)` | Estimated boot time, missing CPU samples over 24 hours, up to six pre-boot RRD averages and up to 128 PCI devices | `PVEAuditor` |
-| `get_host_journal(node, window="pre_boot", max_lines=80)` | Selected kernel, storage and shutdown messages from the hour before estimated boot or the last hour (`recent`), up to 100 lines | Existing `Sys.Syslog` on that node, otherwise unavailable |
+| `get_host_journal(node, window="pre_boot", max_lines=80, service="", hours=1)` | Newest journal lines of the last 1 to 24 `hours` before the estimated boot or before now (`recent`), up to 200 lines, optionally of one `service`. Lines that look like secrets are left out and counted in `redacted_lines` | `Sys.Syslog` on that node, otherwise unavailable. `pve-mcp host-logs` shows how to allow it |
 | `get_disk_health()` | Disk health, wear and ZFS pools | `PVEAuditor` |
 | `get_disk_smart(node, disk)` | SMART attributes or text for a physical `devpath` from `get_disk_health()` | `PVEAuditor` |
 | `get_backup_status()` | Jobs, uncovered guests, up to 30 recent backup runs, latest backup age/PBS verification per VMID, `partial`, `errors` and `storages_checked` | `PVEAuditor` |
@@ -28,7 +28,7 @@ All **33 tools** require an authenticated MCP connection and carry standard MCP 
 
 Start with `list_nodes()` and `get_host_diagnostics(node)`. The boot estimate uses the node clock and uptime. RRD timestamps are Unix seconds. Missing CPU samples can also indicate a monitoring gap. They cannot distinguish power loss from a lockup. For GPU issues, compare PCI inventory with `devN`, `mpN` and `hostpciN` in `get_guest_details(vmid)`. These fields describe configuration. They cannot confirm host device files or their permissions.
 
-The gateway uses the existing monitoring token for GET requests. Keep its audit-only scope. If the [Proxmox syslog API](https://github.com/proxmox/pve-manager/blob/master/PVE/API2/Nodes.pm) denies access, `get_host_journal` returns `available=false`. There is no SSH or privileged fallback. Where already permitted, the gateway filters the last 500 journal rows by source and applies best-effort redaction. Treat returned logs as sensitive. The time window can miss a previous boot, especially after extended downtime or when the journal is volatile.
+The gateway uses the existing monitoring token for GET requests. Keep its audit-only scope. If the [Proxmox syslog API](https://github.com/proxmox/pve-manager/blob/master/PVE/API2/Nodes.pm) denies access, `get_host_journal` returns `available=false`. There is no SSH or privileged fallback. Where permitted, the gateway reads the last 500 journal rows, for one service up to 10,000, and applies best-effort redaction. Treat returned logs as sensitive. The time window can miss a previous boot, especially after extended downtime or when the journal is volatile.
 
 If `get_backup_status()` reports `partial=true`, review `errors` and `storages_checked` before assessing coverage. An empty inventory does not rule out backups on inaccessible storage. Cross-check with `get_pbs_backups()` when available.
 
@@ -56,7 +56,7 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 |---|---|---|
 | `run_in_container(vmid, command)` | Exit code, `request_id` and bounded output as `ai-ops`. Reads the system journal with `journalctl` if you allowed it. Maximum 2,000 command characters, long output keeps the end. Blocked during `FREEZE`. | `unprivileged` or `ops` |
 
-## Safe maintenance broker · 11
+## Safe maintenance broker · 14
 
 All changes follow the rules on the [website](website.md). If one has to wait for you, the tool returns `state: waiting_for_approval` with a `job_id`.
 
@@ -72,16 +72,26 @@ All changes follow the rules on the [website](website.md). If one has to wait fo
 | `repair_packages(vmid)` | Finish an interrupted package update (`dpkg --configure -a`, `apt-get -f install`), never removes packages | `ops` |
 | `job_status(vmid, job_id="")` | State of a change that waits for approval or takes long: `waiting_for_approval`, `running`, `finished` with the full result, `denied`, `expired` or `interrupted`. Waits up to 40 seconds. Without `job_id` it reports the last job | `ops` |
 | `run_as_root(vmid, command, reason)` | Ask for one command as root, for example to edit a configuration file. Runs only after you have read and allowed exactly this command on the website | `ops` + approval |
+| `edit_config(vmid, path, old_text, new_text, reason)` | Replace one passage of a text file as root, or create a file. You see both texts. The old version is kept for the undo button. Symbolic links are not followed. Locked folders, accounts, SSH, sudo and the files of the gateway are refused | `ops` + approval |
+| `set_service(vmid, service, action, reason)` | `start`, `stop`, `enable` or `disable` a service. Protected units as in `restart_service` | `ops` + approval |
+| `install_packages(vmid, packages, reason)` | Install up to 20 packages with apt, never removes one. Runs as a job | `ops` + approval |
 | `check_container_policy(vmid)` | Check account groups, ACLs, parent directories and Compose permissions | `ops` |
 
-**Long changes run as jobs.** `update_container`, `update_app`, `repair_packages` and Compose `pull` and `up` run in their own systemd unit inside the container, for up to one hour, app updates for up to three. They survive a lost connection and a restart of the gateway. The tool waits up to 40 seconds and returns the result, or `state: running` with a `job_id` for `job_status`. While a job runs, the broker refuses other changes in that container. `pve-mcp freeze` does not stop a running job.
+**Long changes run as jobs.** `update_container`, `update_app`, `repair_packages`, `install_packages`, `run_as_root` and Compose `pull` and `up` run in their own systemd unit inside the container, for up to one hour, app updates for up to three. They survive a lost connection and a restart of the gateway. The tool waits up to 40 seconds and returns the result, or `state: running` with a `job_id` for `job_status`. While a job runs, the broker refuses other changes in that container. `pve-mcp freeze` does not stop a running job.
 
-## Containers and VMs from the outside · 2
+## Containers and VMs from the outside · 7
 
 | Signature | Action | Access |
 |---|---|---|
 | `guest_power(vmid, action, reason)` | `start`, `shutdown`, `reboot` or `stop` (like pulling the plug) a container or VM, also one that is not connected | approval |
 | `set_guest_resources(vmid, reason, memory_mib=0, cores=0)` | Change memory and CPU cores. `after_restart: true` means a VM needs a restart | approval |
+| `guest_snapshot(vmid, action, reason, name="")` | `create` a snapshot, which is deleted after three days, or `rollback` to one | approval, rollback with password |
+| `guest_backup(vmid, storage, reason)` | Start a backup to an allowed storage | approval + extra right |
+| `grow_disk(vmid, disk, add_gib, reason)` | Make a disk 1 to 100 GiB larger | approval + extra right |
+| `get_vm_info(vmid)` | System, file systems and addresses of a VM through the QEMU guest agent | VM opened on the website |
+| `run_in_vm(vmid, command, reason)` | One command in a VM, as root or in PowerShell | approval with password + extra right |
+
+The extra rights come from `pve-mcp guest-control --add backup`, `disk` or `vm`.
 
 ## MCP prompts & resources · 3 + 2
 

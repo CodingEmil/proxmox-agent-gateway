@@ -3,7 +3,7 @@
 #
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-agent-gateway/master/install.sh)"
 #
-# Wieder entfernen: hinter die letzte Klammer und das Anführungszeichen noch   bash uninstall   schreiben.
+# Dahinter passt noch:   bash add [NUMMER]   verbindet weitere Container,   bash uninstall   entfernt alles wieder.
 #
 # Auf dem Host entstehen nur der Container, sein Debian-Template und ein lesender API-Token.
 # Aus einem Checkout gestartet (bash install.sh) werden dessen Dateien statt der von GitHub verwendet.
@@ -13,7 +13,9 @@ set -euo pipefail
 L() { if [[ "$UI" == de ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
 export LC_ALL=C.UTF-8
 
-TARBALL=https://github.com/CodingEmil/proxmox-agent-gateway/archive/refs/heads/master.tar.gz
+REPO=CodingEmil/proxmox-agent-gateway
+REF="${PVE_MCP_REF:-master}"   # set by newest_release
+TARBALL="https://codeload.github.com/$REPO/tar.gz/$REF"
 FILES=(server.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer
   web.py guests.py connect.py web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 proxmox-mcp-web.service)
 API_USER=ai-agent@pve
@@ -79,7 +81,7 @@ menu() {
   REPLY="${keys[0]:-}"
   [[ ${#keys[@]} -gt 1 ]] || return 0
   if has_tui; then
-    h=$(( ${#keys[@]} + 8 ))
+    h=$(( ${#keys[@]} + 8 + ${#text} / 60 ))   # long texts need more lines
     (( h > 20 )) && h=20
     REPLY="$(whiptail --title "$TITLE" --backtitle "$TITLE" \
       --menu "$text" "$h" 68 "${#keys[@]}" "${items[@]}" 3>&1 1>&2 2>&3)" \
@@ -300,15 +302,65 @@ cleanup() {
   fi
 }
 
-# uninstall [NUMBER]: disconnects all containers and removes the gateway, its users and its role from this host
-uninstall() {
-  local user left id="${1:-}"
-  [[ -n "$id" ]] || id="$(grep -lsE '^#.*proxmox-agent-gateway' /etc/pve/lxc/*.conf | head -n1 | grep -oE '[0-9]+' | tail -n1)" || true
-  ask "$(L "Nummer des Gateway-Containers" "Number of the gateway container")" "$id" '[1-9][0-9]{2,8}'
-  CTID="$REPLY"
-  # Never delete some other container because of a typing error
+# newest_release ARGS...: goes on with the installer of the newest release. As long as there is none, with this one.
+newest_release() {
+  local tag script
+  [[ -z "${PVE_MCP_REF:-}" && ! -f "${BASH_SOURCE[0]:-}" ]] || return 0
+  tag="$(curl -fsSL -m 15 "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null | grep -oE '"tag_name": *"[^"]+"' | cut -d'"' -f4)" || return 0
+  [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$ ]] || return 0
+  script="$(curl -fsSL -m 30 "https://raw.githubusercontent.com/$REPO/$tag/install.sh")" || return 0
+  PVE_MCP_REF="$tag" exec bash -c "$script" bash "$@"
+}
+
+# find_gateway: asks for the gateway container of this host and checks that it really is one, result in $CTID
+find_gateway() {
+  local id="$1" found
+  found="$(grep -lsE '^#.*proxmox-agent-gateway' "/etc/pve/nodes/$(hostname)"/lxc/*.conf | grep -oE '[0-9]+\.conf$' | cut -d. -f1)" || true
+  if [[ -z "$id" && "$found" =~ ^[0-9]+$ ]]; then
+    CTID="$found"
+  else
+    ask "$(L "Nummer des Gateway-Containers" "Number of the gateway container")" "${id:-${found%%$'\n'*}}" '[1-9][0-9]{2,8}'
+    CTID="$REPLY"
+  fi
+  # Never touch some other container because of a typing error
   pct config "$CTID" 2>/dev/null | grep -E '^description:.*proxmox-agent-gateway' >/dev/null \
     || die "$(L "Container $CTID ist kein Gateway aus diesem Installer." "Container $CTID is not a gateway from this installer.")"
+}
+
+# add [NUMBER...]: connects containers to an existing gateway, without pasting keys
+add() {
+  local ip id bad=0
+  trap drop_key EXIT
+  DONE=1
+  find_gateway ""
+  [[ "$(pct status "$CTID")" == *running* ]] || die "$(L "Das Gateway $CTID läuft nicht. Starten mit: pct start $CTID" "The gateway $CTID is not running. Start it with: pct start $CTID")"
+  ip="$(ct sed -n 's/^MCP_HOST_IP=//p' /etc/proxmox-mcp/env </dev/null)"
+  [[ "$ip" =~ ^$IPV4$ ]] || die "$(L "Die IP des Gateways ist nicht lesbar." "Cannot read the IP of the gateway.")"
+  if [[ $# -eq 0 ]]; then link_all "$ip"; return; fi
+  for id in "$@"; do
+    [[ "$id" =~ ^[1-9][0-9]{2,8}$ && "$id" != "$CTID" ]] || die "$(L "Ungültige Nummer: $id" "Invalid number: $id")"
+    pct status "$id" >/dev/null 2>&1 || die "$(L "Container $id gibt es auf diesem Host nicht." "There is no container $id on this host.")"
+    grep -q '^unprivileged: 1' <<<"$(pct config "$id")" || die "$(L "Container $id ist privilegiert. Die KI bekommt nur in unprivilegierte Container Zugang." "Container $id is privileged. The AI only gets access to unprivileged containers.")"
+    [[ "$(pct status "$id")" == *running* ]] || die "$(L "Container $id läuft nicht. Starten mit: pct start $id" "Container $id is not running. Start it with: pct start $id")"
+    link "$id" "$ip" || { bad=1; msg_warn "$(L "Container $id wurde nicht verbunden." "Container $id was not connected.")"; }
+    drop_key
+  done
+  return "$bad"
+}
+
+# free_ip NETWORK ROUTER: an address at the end of the network that does not answer. Only a proposal.
+free_ip() {
+  local base="${1%.*}" i
+  for i in 250 249 248 247 246 245 244 243 242 241 240; do
+    [[ "$base.$i" != "$2" ]] || continue
+    ping -c1 -W1 "$base.$i" >/dev/null 2>&1 || { printf '%s' "$base.$i"; return 0; }
+  done
+}
+
+# uninstall [NUMBER]: disconnects all containers and removes the gateway, its users and its role from this host
+uninstall() {
+  local user left role
+  find_gateway "${1:-}"
   yes "$(L "Gateway $CTID wirklich löschen? Die KI verliert jeden Zugang." "Really delete gateway $CTID? The AI loses all access.")" \
     || die "$(L "Abgebrochen. Es wurde nichts verändert." "Cancelled. Nothing was changed.")"
   if [[ "$(pct status "$CTID")" == *running* ]]; then
@@ -325,7 +377,10 @@ uninstall() {
     # Another gateway may use the same user
     if [[ "$left" == "[]" ]]; then
       pveum user delete "$user"
-      [[ "$user" != "$CONTROL_USER" ]] || pveum role delete "$CONTROL_ROLE"
+      if [[ "$user" == "$CONTROL_USER" ]]; then
+        pveum role delete "$CONTROL_ROLE"
+        for role in AIGuestBackup AIGuestDisk AIGuestAgent; do pveum role delete "$role" >/dev/null 2>&1 || true; done
+      fi
       [[ "$user" != "$API_USER" ]] || pveum role delete "$LOGS_ROLE" >/dev/null 2>&1 || true
     fi
   done
@@ -334,7 +389,7 @@ uninstall() {
 
 # Wrapped in main() so that an incomplete download never runs half a script
 main() {
-  local host_ip cert sni mode storage tmpl_storage arch template bridge vlan="" ip="dhcp" gw="" root_pw="" net secret i web summary
+  local doctor_ok=1 host_ip cert sni mode storage tmpl_storage arch template bridge vlan="" ip="dhcp" gw="" root_pw="" net secret i web summary
 
   printf '\n%s╭%s╮%s\n   %sProxmox MCP%s  •  %s\n%s╰%s╯%s\n\n' \
     "$BL" "$RULE" "$CL" "$BD" "$CL" "$(L "Gateway einrichten" "Set up the gateway")" "$BL" "$RULE" "$CL"
@@ -348,6 +403,7 @@ main() {
   fi
   UI="$REPLY"
   if [[ "${1:-}" == uninstall ]]; then uninstall "${2:-}"; return; fi
+  if [[ "${1:-}" == add ]]; then shift; add "$@"; return; fi
 
   host_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | cut -d' ' -f2)" || true
   [[ -n "$host_ip" ]] || host_ip="$(getent ahostsv4 "$(hostname)" | awk '$1 !~ /^127\./ {print $1; exit}')" \
@@ -360,8 +416,8 @@ main() {
   sni="${sni/#\*/pve}"   # any name matches a wildcard certificate
 
   menu "$(L "Wie möchtest du das Gateway einrichten?" "How would you like to set up the gateway?")" \
-    "default" "$(L "Standard (nächste freie ID, DHCP, kein VLAN)" "Default (next free ID, DHCP, no VLAN)")" \
-    "advanced" "$(L "Erweitert (Container-ID, VLAN, feste IP wählen)" "Advanced (choose container ID, VLAN, static IP)")"
+    "default" "$(L "Standard (fragt nur nach Speicher und IP)" "Default (asks only for storage and IP)")" \
+    "advanced" "$(L "Erweitert (auch Container-ID, Bridge und VLAN)" "Advanced (also container ID, bridge and VLAN)")"
   mode="$REPLY"
 
   CTID="$(pvesh get /cluster/nextid | tr -d '"')"
@@ -384,25 +440,28 @@ main() {
     bridge="${REPLY:?$(L "Keine Netzwerk-Bridge gefunden" "Found no network bridge")}"
     ask "$(L "VLAN-Tag (leer lassen für keins)" "VLAN tag (leave empty for none)")" "" '([1-9][0-9]{0,3})?'
     vlan="$REPLY"
-    menu "$(L "IP-Adresse des Gateways" "IP address of the gateway")" \
-      "static" "$(L "Feste IP-Adresse (empfohlen)" "Static IP address (recommended)")" \
-      "dhcp" "$(L "Automatisch per DHCP" "Automatic via DHCP")"
-    if [[ "$REPLY" == static ]]; then
-      ask "$(L "IP-Adresse (z. B. 192.168.1.50 oder 192.168.1.50/24)" "IP address (e.g. 192.168.1.50 or 192.168.1.50/24)")" "" "$IPV4(/([89]|[12][0-9]|3[0-2]))?"
-      ip="$REPLY"
-      [[ "$ip" == */* ]] || ip="$ip/24"
-      ! ping -c1 -W1 "${ip%/*}" >/dev/null 2>&1 || die "$(L "Die Adresse ${ip%/*} wird schon benutzt." "The address ${ip%/*} is already in use.")"
-      [[ -n "$vlan" ]] || gw="$(ip -4 route show default | awk 'NR == 1 {print $3}')"
-      [[ -n "$gw" ]] || gw="${ip%.*}.1"
-      ask "$(L "Router (Standard-Gateway)" "Router (default gateway)")" "$gw" "$IPV4"
-      gw="$REPLY"
-    fi
   else
+    # The bridge that the host itself uses for the way out, otherwise the first one
     bridge="$(pvesh get "/nodes/$(hostname)/network" --type any_bridge --output-format json \
-      | grep -oE '"iface" ?: ?"[^"]+"' | cut -d'"' -f4 | sort | head -n1)"
+      | grep -oE '"iface" ?: ?"[^"]+"' | cut -d'"' -f4 | sort)"
+    net="$(ip -4 route show default | awk 'NR == 1 {for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}')"
+    if grep -qxF -- "${net:-none}" <<<"$bridge"; then bridge="$net"; else bridge="${bridge%%$'\n'*}"; fi
     [[ -n "$bridge" ]] || die "$(L "Keine Netzwerk-Bridge gefunden" "Found no network bridge")"
   fi
-  if [[ "$ip" == dhcp ]]; then
+  menu "$(L "IP-Adresse des Gateways. Zertifikat und Schlüssel hängen an ihr, sie sollte sich nie ändern." "IP address of the gateway. Its certificate and keys depend on it, so it should never change.")" \
+    "static" "$(L "Feste IP-Adresse (empfohlen)" "Static IP address (recommended)")" \
+    "dhcp" "$(L "Per DHCP, ich reserviere sie im Router" "Via DHCP, I reserve it in my router")"
+  if [[ "$REPLY" == static ]]; then
+    # Only without a VLAN the network of the host says something about the one of the gateway
+    [[ -n "$vlan" ]] || gw="$(ip -4 route show default dev "$bridge" 2>/dev/null | awk 'NR == 1 {print $3}')"
+    ask "$(L "Freie IP-Adresse außerhalb des DHCP-Bereichs deines Routers (z. B. 192.168.1.50 oder 192.168.1.50/24)" "Free IP address outside the DHCP range of your router (e.g. 192.168.1.50 or 192.168.1.50/24)")" "${gw:+$(free_ip "$gw" "$gw")}" "$IPV4(/([89]|[12][0-9]|3[0-2]))?"
+    ip="$REPLY"
+    [[ "$ip" == */* ]] || ip="$ip/24"
+    ! ping -c1 -W1 "${ip%/*}" >/dev/null 2>&1 || die "$(L "Die Adresse ${ip%/*} wird schon benutzt." "The address ${ip%/*} is already in use.")"
+    [[ -n "$gw" ]] || gw="${ip%.*}.1"
+    ask "$(L "Router (Standard-Gateway)" "Router (default gateway)")" "$gw" "$IPV4"
+    gw="$REPLY"
+  else
     msg_warn "$(L "Reserviere die IP danach im Router. Zertifikat und Schlüssel gelten nur für diese Adresse." "Reserve this IP in your router afterwards. Certificate and keys are only valid for this address.")"
   fi
   ask_password "$(L "Root-Passwort für die Container-Konsole (optional, leer = keins)" "Root password for the container console (optional, empty = none)")"
@@ -468,6 +527,7 @@ PVE_PORT=8006
 PVE_SERVER_HOSTNAME=$sni
 PVE_TOKEN_ID=$API_USER!$TOKEN
 MCP_HOST_IP=$ip
+MCP_GATEWAY_VMID=$CTID
 MCP_PORT=$PORT
 MCP_ALLOWED_HOSTS=$ip:$PORT,127.0.0.1:$PORT,localhost:$PORT
 MCP_ALLOWED_CLIENTS=lan
@@ -509,7 +569,18 @@ Enable?')"; then host_logs || msg_warn "$(L "Nicht eingerichtet. Später im Gate
     sleep 1
   done
   printf '\n\n'
-  ct pve-mcp doctor </dev/null || die "$(L "Der Container $CTID steht, aber die Prüfung oben meldet Fehler. Nach der Korrektur: pct exec $CTID -- pve-mcp doctor" "Container $CTID is there, but the check above reports errors. After fixing them: pct exec $CTID -- pve-mcp doctor")"
+  ct pve-mcp doctor </dev/null || doctor_ok=0
+  ct pve-mcp upgrade --check </dev/null >/dev/null 2>&1 || true   # remembers which version this is
+
+  if [[ "$doctor_ok" -eq 0 ]]; then
+    # Never stop here without the password: it is shown only this once
+    printf '\n%s\n' "$web"
+    die "$(L "Der Container $CTID steht, aber die Prüfung oben meldet Fehler. Die Adresse und das Passwort der Website gelten trotzdem.
+   Nach der Korrektur prüfen:   pct exec $CTID -- pve-mcp doctor
+   Danach Container verbinden:  denselben Befehl wie eben starten, mit   bash add   am Ende" "Container $CTID is there, but the check above reports errors. The address and password of the website are valid all the same.
+   Check after fixing them:  pct exec $CTID -- pve-mcp doctor
+   Then connect containers:  start the same command as before, with   bash add   at the end")"
+  fi
 
   if yes "$(L "Jetzt Container verbinden? Du kannst mehrere auswählen." "Connect containers now? You can select several.")"; then link_all "$ip"; fi
 
@@ -521,11 +592,13 @@ Enable?')"; then host_logs || msg_warn "$(L "Nicht eingerichtet. Später im Gate
    ${BD}$(L "Nächster Schritt: Öffne die Website oben und klick auf: KI verbinden" "Next step: open the website above and click: Connect AI")${CL}
 
    $(L "Diese Befehle führst du hier auf dem Host aus:" "Run these commands here on the host:")
-   pct exec $CTID -- pve-mcp add                    $(L "Weiteren Container verbinden" "Connect another container")
+   bash -c "\$(curl -fsSL https://raw.githubusercontent.com/$REPO/master/install.sh)" bash add
+                                                   $(L "Weitere Container verbinden" "Connect more containers")
    pct exec $CTID -- pve-mcp host-logs              $(L "Proxmox-Host-Journal ein-/ausschalten" "Turn Proxmox host journal on or off")
    pct exec $CTID -- pve-mcp web-password           $(L "Neues Passwort für die Website" "New password for the website")
 
 EOF
 }
 
+newest_release "$@"
 main "$@"

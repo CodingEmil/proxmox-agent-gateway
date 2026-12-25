@@ -3,48 +3,41 @@
 CA_FILE = "proxmox-mcp-ca.crt"
 
 
-def guide(lang: str, url: str, ca: str, bearer: str) -> dict:
-    """{"steps": [{"title", "text", "code"}]}. Contains the bearer: only for the signed-in admin."""
-    def t(de: str, en: str) -> str:
-        return de if lang == "de" else en
-
+def prompt(lang: str, url: str, ca: str, key: str) -> str:
+    """Contains the key of this client: only for the signed-in admin."""
     ca = ca.strip()
-    prompt = t(
-        f"Richte den Proxmox-MCP-Server namens \"proxmox\" für dich bzw. dieses KI-Programm ein, "
-        f"damit du auf mein Proxmox-Agent-Gateway zugreifen kannst.\n\n"
-        f"Verbindungsdaten:\n"
-        f"- Name: proxmox\n"
-        f"- Transport: Streamable HTTP\n"
-        f"- URL: {url}\n"
-        f"- Header: Authorization: Bearer {bearer}\n\n"
-        f"Schritte:\n"
-        f"1. Speichere das folgende CA-Zertifikat als ~/{CA_FILE} und hinterlege es so, dass dein Client dem Zertifikat vertraut "
-        f"(z. B. NODE_EXTRA_CA_CERTS / SSL_CERT_FILE oder System-Zertifikatsspeicher).\n"
-        f"2. Füge den MCP-Server \"proxmox\" mit URL und Authorization-Header zu deiner eigenen MCP-Konfiguration hinzu "
-        f"(falls bereits ein Eintrag \"proxmox\" existiert, ersetze ihn).\n"
-        f"3. Gib das Bearer-Passwort in deiner Antwort nicht wieder aus.\n"
-        f"4. Sag mir am Ende Bescheid, ob ich dich kurz neu starten muss, und prüfe nach dem Verbinden, welche Container laufen.\n\n"
-        f"CA-Zertifikat:\n{ca}",
-        f"Set up the Proxmox MCP server named \"proxmox\" for yourself / this AI client "
-        f"so you can connect to my Proxmox Agent Gateway.\n\n"
-        f"Connection details:\n"
-        f"- Name: proxmox\n"
-        f"- Transport: Streamable HTTP\n"
-        f"- URL: {url}\n"
-        f"- Header: Authorization: Bearer {bearer}\n\n"
-        f"Steps:\n"
-        f"1. Save the CA certificate below as ~/{CA_FILE} and configure trust for your client "
-        f"(e.g. NODE_EXTRA_CA_CERTS / SSL_CERT_FILE or system trust store).\n"
-        f"2. Register the MCP server \"proxmox\" with the URL and Authorization header in your MCP configuration "
-        f"(replace any existing \"proxmox\" entry).\n"
-        f"3. Do not repeat the bearer token in your reply.\n"
-        f"4. Tell me if a restart is needed, and once connected verify by listing running containers.\n\n"
-        f"CA certificate:\n{ca}",
-    )
-    return {"steps": [
-        {"title": t("Prompt an deinen KI-Agenten schicken", "Send this prompt to your AI agent"),
-         "text": t("Kopiere diesen Text und füge ihn einfach in deinen KI-Agenten ein — er richtet Zertifikat und MCP-Verbindung selbst ein. "
-                   "Das Passwort steckt schon darin, zeig den Text also niemandem.",
-                   "Copy this text and paste it into your AI agent — it will set up the certificate and MCP connection itself. "
-                   "The password is already in it, so do not show this text to anybody."),
-         "code": prompt}]}
+    if lang == "de":
+        return f"""Richte den MCP-Server "proxmox" für dieses KI-Programm ein, damit du auf mein Proxmox-Gateway zugreifen kannst.
+
+Verbindungsdaten:
+- Name: proxmox
+- Transport: Streamable HTTP
+- URL: {url}
+- Header: Authorization: Bearer {key}
+
+Schritte:
+1. Speichere das CA-Zertifikat unten als ~/{CA_FILE} und sorge dafür, dass dieses KI-Programm ihm zusätzlich vertraut. Programme auf Basis von Node (z. B. Claude Code, Cursor, VS Code): Umgebungsvariable NODE_EXTRA_CA_CERTS auf den vollen Pfad setzen. Andere Programme: Zertifikat in den Zertifikatsspeicher des Systems aufnehmen, frag mich vorher.
+2. Setze nicht SSL_CERT_FILE oder REQUESTS_CA_BUNDLE auf diese Datei allein. Das ersetzt alle anderen Zertifikate und stört andere Verbindungen. Schalte die Zertifikatsprüfung niemals ab.
+3. Trage den MCP-Server mit URL und Header in deine eigene MCP-Konfiguration ein. Gibt es schon einen Eintrag "proxmox", ersetze ihn.
+4. Gib den Schlüssel in deinen Antworten nicht wieder aus und speichere ihn nur in der Konfiguration.
+5. Sag mir, ob ich dich neu starten muss. Prüfe danach die Verbindung und nenne mir die laufenden Container.
+
+CA-Zertifikat:
+{ca}"""
+    return f"""Set up the MCP server "proxmox" for this AI program, so that you can use my Proxmox gateway.
+
+Connection details:
+- Name: proxmox
+- Transport: Streamable HTTP
+- URL: {url}
+- Header: Authorization: Bearer {key}
+
+Steps:
+1. Save the CA certificate below as ~/{CA_FILE} and make this AI program trust it in addition to the others. Programs based on Node (such as Claude Code, Cursor, VS Code): set the environment variable NODE_EXTRA_CA_CERTS to the full path. Other programs: add the certificate to the trust store of the system, ask me first.
+2. Do not point SSL_CERT_FILE or REQUESTS_CA_BUNDLE to this file alone. That replaces all other certificates and breaks other connections. Never turn off certificate checks.
+3. Add the MCP server with the URL and the header to your own MCP configuration. If there already is an entry "proxmox", replace it.
+4. Do not repeat the key in your answers and store it only in the configuration.
+5. Tell me if I have to restart you. Then check the connection and tell me which containers are running.
+
+CA certificate:
+{ca}"""
