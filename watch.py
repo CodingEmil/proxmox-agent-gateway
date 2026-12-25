@@ -8,6 +8,7 @@ import http.client
 import re
 import socket
 import ssl
+import sys
 import threading
 import time
 import urllib.parse
@@ -152,7 +153,7 @@ class Watcher:
         """A list that this Proxmox version or this token may not have."""
         try:
             rows = self.fetch(path)
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError, OSError):  # OSError: e.g. sleeping disks answer too late
             return []
         return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
 
@@ -164,9 +165,8 @@ class Watcher:
             return [problem("backup_no_jobs", "all")]
         known = {int(g["vmid"]) for g in self.fetch("cluster/resources?type=vm") if not g.get("template")}
         found = [problem("backup_none", str(g["vmid"]), int(g["vmid"])) for g in state["not_backed_up"] if g.get("vmid") in known]
-        without = {p["vmid"] for p in found}
         found += [problem("backup_old", v, int(v), days=round(b["age_hours"] / 24)) for v, b in state["latest_backups"].items()
-                  if b["age_hours"] > OLD_BACKUP_HOURS and int(v) in known - without]
+                  if b["age_hours"] > OLD_BACKUP_HOURS and int(v) in known]  # also without a job: that may be on purpose, an old backup is not
         newest: dict[str, dict] = {}
         for run in state["recent_backups"]:  # newest first
             newest.setdefault(str(run.get("node")), run)
@@ -247,7 +247,8 @@ class Watcher:
         """Run one group and hand in its problems. now: somebody is asking, so do not wait for a second look."""
         try:
             found = getattr(self, group)()
-        except Exception:  # whatever a host or container answers, the watch goes on
+        except Exception as exc:  # whatever a host or container answers, the watch goes on
+            print(f"watch: {group} could not be checked: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr, flush=True)
             return False
         if group in ("cluster", "apps") and not now:
             # Something that restarts is away for a moment. Only what is still there five minutes later counts.

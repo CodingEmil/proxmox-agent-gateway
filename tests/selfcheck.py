@@ -1352,6 +1352,8 @@ def run_watch_test():
     def fetch(path):
         if path not in api:
             raise RuntimeError("Proxmox HTTP 403")
+        if isinstance(api[path], Exception):
+            raise api[path]
         return api[path]
     backup = {"storages_checked": 1, "errors": [], "jobs": [{"id": "x"}], "not_backed_up": [{"vmid": 300}, {"vmid": 999}],
               "latest_backups": {"105": {"age_hours": 24 * 20}, "300": {"age_hours": 999}, "777": {"age_hours": 9999}},
@@ -1369,10 +1371,14 @@ def run_watch_test():
     assert {p["code"]: p["level"] for p in reports["cluster"]}["storage_full"] == "critical"
     assert {p["code"] for p in reports["hosts"]} == {"host_disk", "host_service", "disk_health", "disk_worn", "zfs", "cert", "host_updates", "host_reboot"}, reports["hosts"]
     assert next(p for p in reports["hosts"] if p["code"] == "host_reboot")["params"] == {"node": "pve", "running": "6.8.12-4-pve", "installed": "6.8.12-9-pve"}
-    assert keys("backups") == {"backup_none:300", "backup_old:105", "backup_failed:pve", "pbs_verify:s//ct/105"}, reports["backups"]
+    assert keys("backups") == {"backup_none:300", "backup_old:300", "backup_old:105", "backup_failed:pve", "pbs_verify:s//ct/105"}, reports["backups"]
     assert keys("containers") == {"ct_units:105", "ct_docker:105", "ct_disk:105/data", "ct_oom:105"} and keys("snapshots") == {"snapshot_old:105"}
     assert keys("vms") == {"vm_disk:300/"}, reports["vms"]
     assert all("{" not in watch.text_of(p) for found in reports.values() for p in found), "every text gets its values"
+    # Disks that answer too late hide only themselves
+    disks, api["nodes/pve/disks/list"] = api["nodes/pve/disks/list"], TimeoutError("timed out")
+    assert w.check("hosts") and "zfs:pve/tank" in keys("hosts") and not any(k.startswith("disk_") for k in keys("hosts")), reports["hosts"]
+    api["nodes/pve/disks/list"] = disks
     # A guest that restarts is no problem, one that stays away is
     guests[0]["status"] = "stopped"
     w.check("cluster")
@@ -1432,6 +1438,7 @@ def run_installer_test():
     needed = set(re.findall(r"^([A-Z_]+)=", (root / "env.example").read_text(encoding="utf-8"), re.M))
     written = set(re.findall(r"^([A-Z_]+)=", src.split("/etc/proxmox-mcp/env <<EOF\n", 1)[1].split("\nEOF\n", 1)[0], re.M))
     assert needed == written, needed ^ written
+    assert re.findall(r'"\$LOGS_ROLE" --privs "([^"]+)"', src) == ["Sys.Audit Sys.Syslog"] * 2, "a role on /nodes replaces the read rights from /"
     print("[PASS] 28. Installer ships existing files and writes every setting of env.example")
 
     if sys.platform != "linux":

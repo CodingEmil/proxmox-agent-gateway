@@ -282,9 +282,10 @@ guest_control() {
   msg_ok "$(L "Start, Stopp, RAM, CPU und Snapshots eingerichtet" "Start, stop, memory, CPU and snapshots are set up")"
 }
 
+# In Proxmox a role on /nodes replaces the read rights from /, so it has to bring Sys.Audit along
 host_logs() {
-  pveum role add "$LOGS_ROLE" --privs "Sys.Syslog" >/dev/null 2>&1 \
-    || pveum role modify "$LOGS_ROLE" --privs "Sys.Syslog" || return 1
+  pveum role add "$LOGS_ROLE" --privs "Sys.Audit Sys.Syslog" >/dev/null 2>&1 \
+    || pveum role modify "$LOGS_ROLE" --privs "Sys.Audit Sys.Syslog" || return 1
   pveum acl modify /nodes --users "$API_USER" --tokens "$API_USER!$TOKEN" --roles "$LOGS_ROLE" || return 1
   msg_ok "$(L "Leserecht für das Host-Journal eingerichtet" "Read access to the host journal is set up")"
 }

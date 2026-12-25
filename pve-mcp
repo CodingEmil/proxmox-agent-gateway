@@ -461,6 +461,11 @@ def non_audit_privs(perms) -> list[str]:
     return sorted(bad)
 
 
+def hidden_nodes(perms: dict) -> bool:
+    """A role on /nodes replaces the rights from /. Without Sys.Audit in it, nobody sees memory, disks and services of the host."""
+    return any((p == "/nodes" or p.startswith("/nodes/")) and "Sys.Audit" not in privs for p, privs in perms.items())
+
+
 def upsert_env(path: Path, updates: dict[str, str]) -> None:
     """Atomically upsert KEY=VALUE entries in an env file while keeping comments and other keys."""
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
@@ -1916,6 +1921,9 @@ def ensure_guest_token_file() -> None:
         atomic_write(CONFIG_DIR / "guest_token", "", 0o600)
 
 
+HOST_LOG_PRIVS = "Sys.Audit Sys.Syslog"
+
+
 def cmd_host_logs(a) -> int:
     tok = os.environ.get("PVE_TOKEN_ID", "").strip()
     if "!" not in tok:
@@ -1929,10 +1937,11 @@ def cmd_host_logs(a) -> int:
         return 0
     print(L("Damit darf die KI das Host-Journal von Proxmox lesen (nur lesend, Geheimnisse werden geschwärzt).\n",
             "This lets the AI read the Proxmox host journal (read-only, secrets are redacted).\n"))
-    print(paint(L("Füge das in die Shell des Proxmox-Hosts ein. Es vergibt nur das Leserecht Sys.Syslog:",
-                  "Paste this into the shell of the Proxmox host. It only grants the read-only Sys.Syslog right:"), "bold") + "\n")
+    print(paint(L("Füge das in die Shell des Proxmox-Hosts ein. Es vergibt nur Leserechte (Sys.Audit und Sys.Syslog):",
+                  "Paste this into the shell of the Proxmox host. It only grants read rights (Sys.Audit and Sys.Syslog):"), "bold") + "\n")
     print("\n".join([
-        f'pveum role add {role} --privs "Sys.Syslog" 2>/dev/null || pveum role modify {role} --privs "Sys.Syslog"',
+        # A role on /nodes replaces the read rights from /, so it has to bring Sys.Audit along
+        f'pveum role add {role} --privs "{HOST_LOG_PRIVS}" 2>/dev/null || pveum role modify {role} --privs "{HOST_LOG_PRIVS}"',
         f"pveum acl modify /nodes --users {user} --tokens '{tok}' --roles {role}",
     ]) + "\n")
     return 0
@@ -2394,7 +2403,7 @@ def cmd_upgrade(a) -> int:
             if re.fullmatch(r"[0-9a-f]{40}", old):
                 show_changes(old, commit)
         else:
-            ok(L(f"Das Gateway ist aktuell ({commit[:7]})", f"The gateway is up to date ({commit[:7]})"))
+            ok(L(f"Das Gateway ist aktuell ({(old or commit)[:7]})", f"The gateway is up to date ({(old or commit)[:7]})"))
         if a.check:
             waiting = outdated_containers()
             if waiting and not is_new:
@@ -2576,6 +2585,10 @@ def doctor_checks() -> list[dict]:
                 root_cnt = len(perms.get("/", {})) if isinstance(perms, dict) and isinstance(perms.get("/"), dict) else 0
                 add_check("token_least_privilege", "OK", L(f"nur Audit-Rechte über alle Pfade ({root_cnt} Rechte auf /)",
                     f"only audit rights on all paths ({root_cnt} rights on /)"))
+            if hidden_nodes(perms):
+                fix = f'pveum role modify AIHostLogs --privs "{HOST_LOG_PRIVS}"'
+                add_check("host_access", "FAIL", L(f"Das Gateway sieht den Zustand des Proxmox-Hosts nicht. In der Shell des Hosts: {fix}",
+                                                   f"The gateway cannot see the state of the Proxmox host. In the shell of the host: {fix}"))
         except (CliError, OSError, ValueError) as exc:
             add_check("token_least_privilege", "WARN", L(f"nicht prüfbar: {exc}", f"cannot be checked: {exc}"))
         blocked_ips = cluster_blocked_ips()
@@ -3250,6 +3263,9 @@ def selftest() -> int:
                 raise AssertionError(f"Must fail-closed on {bad_shape!r}")
             except ValueError:
                 pass
+        # A role on /nodes replaces the read rights from /
+        assert hidden_nodes({"/": {"Sys.Audit": 1}, "/nodes": {"Sys.Syslog": 1}}) and hidden_nodes({"/nodes/pve": {"Sys.Syslog": 1}})
+        assert not hidden_nodes({"/": {"Sys.Audit": 1}, "/nodes": {p: 1 for p in HOST_LOG_PRIVS.split()}, "/vms": {"VM.Audit": 1}})
         print("[PASS] 12. non_audit_privs (propagate=False/0, Subpfade & fail-closed bei leer/ungültig)")
 
         # 13. upsert_env, PBS drop-in, token-help PBS section, pbs_config_state & Anti-SSRF PBS_HOST
