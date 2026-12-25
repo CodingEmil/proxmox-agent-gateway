@@ -1331,7 +1331,8 @@ def run_watch_test():
     health = {"failed_units": ["nginx.service"], "docker": [{"name": "app", "why": "unhealthy"}], "disks": [{"path": "/data", "pct": 93}, {"path": "/", "pct": 20}], "oom_kills": 2}
     reports, frozen = {}, [False]
     w = watch.Watcher(fetch, lambda: {"containers": {"105": {"access": "ops"}, "110": {"access": "unprivileged"}, "120": {"access": "ops"}}}, lambda vmid: health,
-                      lambda: backup, lambda: {"problems": [{"store": "s", "ns": "", "group": "ct/105", "issues": ["verify_failed"]}]}, reports.__setitem__, lambda: frozen[0])
+                      lambda: backup, lambda: {"problems": [{"store": "s", "ns": "", "group": "ct/105", "issues": ["verify_failed"]}]}, reports.__setitem__, lambda: frozen[0], vms=lambda: [300, 301],
+                      vm_info=lambda vmid: {"filesystems": [{"mount": "/", "used_gib": 95, "total_gib": 100}, {"mount": "/boot/efi", "used_gib": 0.1, "total_gib": 0.1}]} if vmid == 300 else {})
 
     def keys(group):
         return {p["key"] for p in reports[group]}
@@ -1342,6 +1343,7 @@ def run_watch_test():
     assert next(p for p in reports["hosts"] if p["code"] == "host_reboot")["params"] == {"node": "pve", "running": "6.8.12-4-pve", "installed": "6.8.12-9-pve"}
     assert keys("backups") == {"backup_none:300", "backup_old:105", "backup_failed:pve", "pbs_verify:s//ct/105"}, reports["backups"]
     assert keys("containers") == {"ct_units:105", "ct_docker:105", "ct_disk:105/data", "ct_oom:105"} and keys("snapshots") == {"snapshot_old:105"}
+    assert keys("vms") == {"vm_disk:300/"}, reports["vms"]
     assert all("{" not in watch.text_of(p) for found in reports.values() for p in found), "every text gets its values"
     # A guest that restarts is no problem, one that stays away is
     guests[0]["status"] = "stopped"
@@ -1364,7 +1366,7 @@ def run_watch_test():
     frozen[0] = True
     w.asked_at = -100
     del api["nodes"], api["cluster/resources"]
-    assert w.check_all() == ["cluster", "hosts", "containers"] and set(reports) == {"snapshots", "backups", "apps"}, reports
+    assert w.check_all() == ["cluster", "hosts", "containers"] and set(reports) == {"snapshots", "backups", "apps", "vms"}, reports
     assert watch.reboot_needed([]) is None and watch.text_of({"code": "from_the_future", "params": {}}) == "from_the_future"
     print("[PASS] 26c. The watch finds problems, ignores restarts and forgets nothing when Proxmox is away")
 
@@ -1541,7 +1543,7 @@ def run_live_mcp_tests():
         "compose_action", "check_container_policy",
         "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app", "run_as_root", "guest_power", "set_guest_resources",
         "edit_config", "set_service", "install_packages", "guest_snapshot", "guest_backup", "grow_disk", "get_vm_info", "run_in_vm",
-        "container_health", "get_open_problems", "get_notes", "save_notes", "set_start_at_boot", "create_container",
+        "container_health", "get_open_problems", "get_notes", "save_notes", "set_start_at_boot", "create_container", "test_backup", "get_report",
     }
     assert set(tools) == expected_tools, f"Tool mismatch: {set(tools) ^ expected_tools}"
     # Verify MCP tool annotations and read-only diagnostics.
@@ -1564,7 +1566,7 @@ def run_live_mcp_tests():
         "compose_action", "check_container_policy",
         "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app", "run_as_root", "guest_power", "set_guest_resources",
         "edit_config", "set_service", "install_packages", "guest_snapshot", "guest_backup", "grow_disk", "get_vm_info", "run_in_vm",
-        "container_health", "get_open_problems", "get_notes", "save_notes", "set_start_at_boot", "create_container",
+        "container_health", "get_open_problems", "get_notes", "save_notes", "set_start_at_boot", "create_container", "test_backup", "get_report",
     }
     ro_results = {}
     for name in sorted(ro_no_args):
@@ -1619,7 +1621,7 @@ def run_live_mcp_tests():
 
     # Prompts & Resources
     prompts = {p["name"] for p in call("prompts/list", {})["prompts"]}
-    assert prompts == {"take_over", "solve_problems", "cluster_health_check", "backup_audit", "triage_ct_disk_full"}, prompts
+    assert prompts == {"take_over", "monthly_report", "solve_problems", "cluster_health_check", "backup_audit", "triage_ct_disk_full"}, prompts
     resources = {r["uri"] for r in call("resources/list", {})["resources"]}
     assert {"audit://recent", "targets://policy"} <= resources, resources
     pol_res = call("resources/read", {"uri": "targets://policy"})

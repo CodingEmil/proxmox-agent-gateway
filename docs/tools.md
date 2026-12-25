@@ -2,7 +2,7 @@
 
 # Tools
 
-All **47 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
+All **49 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
 
 ## Cluster monitoring · 15
 
@@ -44,12 +44,13 @@ Enabled when configured via `pve-mcp pbs-init` (returns `{"configured": false}` 
 
 To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.d/pbs.conf /etc/proxmox-mcp/pbs_token /etc/proxmox-mcp/pbs.pem`, remove `PBS_*` from `/etc/proxmox-mcp/env`, then run `systemctl daemon-reload && systemctl restart proxmox-mcp.service`.
 
-## Overview and memory · 4
+## Overview and memory · 5
 
 | Signature | Result | Access |
 |---|---|---|
 | `list_enrolled_containers()` | Policy, protected paths, projects, last check, last audit event and `frozen` | Gateway records only |
 | `get_open_problems(refresh=False)` | What the gateway has found, worst first, and how much waits for you. `refresh=True` looks again now | Gateway records only |
+| `get_report(days=30)` | Changes and their outcome, problems found and solved, tests of backups | Gateway records only |
 | `get_notes(vmid=0)` | Notes about a guest or the whole server | Gateway records only |
 | `save_notes(vmid, text)` | Replace these notes, up to 4,000 characters. Shown in the history | Not for keys that may only monitor |
 
@@ -83,7 +84,7 @@ All changes follow the rules on the [website](website.md). If one has to wait fo
 
 **Long changes run as jobs.** `update_container`, `update_app`, `repair_packages`, `install_packages`, `run_as_root` and Compose `pull` and `up` run in their own systemd unit inside the container, for up to one hour, app updates for up to three. They survive a lost connection and a restart of the gateway. The tool waits up to 40 seconds and returns the result, or `state: running` with a `job_id` for `job_status`. While a job runs, the broker refuses other changes in that container. `pve-mcp freeze` does not stop a running job.
 
-## Containers and VMs from the outside · 9
+## Containers and VMs from the outside · 10
 
 | Signature | Action | Access |
 |---|---|---|
@@ -91,6 +92,7 @@ All changes follow the rules on the [website](website.md). If one has to wait fo
 | `set_guest_resources(vmid, reason, memory_mib=0, cores=0)` | Change memory and CPU cores. `after_restart: true` means a VM needs a restart | approval |
 | `guest_snapshot(vmid, action, reason, name="")` | `create` a snapshot, which is deleted after three days, or `rollback` to one | approval, rollback with password |
 | `guest_backup(vmid, storage, reason)` | Start a backup to an allowed storage | approval + extra right |
+| `test_backup(vmid, reason)` | Restore the newest backup as a copy without network, start it, delete it | approval + extra rights |
 | `grow_disk(vmid, disk, add_gib, reason)` | Make a disk 1 to 100 GiB larger | approval + extra right |
 | `set_start_at_boot(vmid, on, reason)` | Start with the Proxmox host or not | approval + extra right |
 | `create_container(name, template, storage, reason, cores=1, memory_mib=1024, disk_gib=8, bridge="", vlan=0)` | New unprivileged container with DHCP in the pool `ai` | approval + extra right |
@@ -99,8 +101,8 @@ All changes follow the rules on the [website](website.md). If one has to wait fo
 
 The extra rights come from `pve-mcp guest-control --add backup`, `disk`, `vm`, `options` or `create`.
 
-## MCP prompts & resources · 5 + 2
+## MCP prompts & resources · 6 + 2
 
 - **Instructions:** when it connects, every AI gets the working rules of an administrator: look first, smallest change, check afterwards, write notes, never work around a denial.
-- **Prompts:** `take_over` (first day: inventory and notes), `solve_problems`, `cluster_health_check`, `backup_audit`, `triage_ct_disk_full(vmid)` (read-only guided workflows).
+- **Prompts:** `take_over` (first day: inventory and notes), `solve_problems`, `monthly_report`, `cluster_health_check`, `backup_audit`, `triage_ct_disk_full(vmid)` (read-only guided workflows).
 - **Resources:** `audit://recent` (last 50 sanitized gateway audit events, `cmd_preview` omitted) and `targets://policy` (sanitized enrollment tiers, limits and `FREEZE` state — zero secrets or compose directories).

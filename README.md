@@ -62,6 +62,7 @@ These are the tools your AI gets. You do not call them yourself, you just ask in
 | Check backups and failed tasks | `get_backup_status` `recent_tasks` `get_failed_task_log` |
 | See which containers are connected | `list_enrolled_containers` |
 | See what the gateway has found by itself | `get_open_problems` |
+| Write a monthly report | `get_report` |
 | Remember what each guest is for | `get_notes` `save_notes` |
 
 ### In containers you connect
@@ -91,6 +92,7 @@ These are off until you set them up.
 | Change memory and CPU | `set_guest_resources` | Installer or `pve-mcp guest-control` | Yes |
 | Make a snapshot, go back to one | `guest_snapshot` | Installer or `pve-mcp guest-control` | Yes, going back needs your password |
 | Start a backup | `guest_backup` | `pve-mcp guest-control --add backup` | Yes |
+| Test whether a backup really works | `test_backup` | Both rights: `--add backup` and `--add create` | Yes, or by itself with the maintenance |
 | Make a disk larger | `grow_disk` | `pve-mcp guest-control --add disk` | Yes |
 | Look into a VM and run commands there | `get_vm_info` `run_in_vm` | `pve-mcp guest-control --add vm`, then each VM on the website | **Always** for commands |
 | Choose what starts at boot | `set_start_at_boot` | `pve-mcp guest-control --add options` | Yes |

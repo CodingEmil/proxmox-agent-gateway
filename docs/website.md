@@ -44,7 +44,7 @@ Open **Permission profile** on a guest to change several rules together. **Diagn
 
 **Containers and VMs as a whole.** The rows from *Start a container or VM* on also cover guests that are not connected, VMs included. The AI cannot get into those, but it can ask to start them or to give them more memory. The request shows the old and the new value. This needs a token of its own, which only the website can read. The installer offers to set it up, `pve-mcp guest-control` does it later. The gateway cannot switch itself off.
 
-**Backups, larger disks, VMs, start at boot and new containers** need rights that the gateway does not have at first. **Default rules** shows the command for each of them. A backup goes only to the storage that you allow, and an old one is never deleted. A disk grows by at most 100 GiB per request and can never shrink. Commands in VMs run through the QEMU guest agent with full rights, so you also have to open each VM by itself. New containers go into the pool `ai`, and the right to create counts only there. It includes the right to delete, but the gateway has no function for that, and your other guests are not in the pool.
+**Backups, larger disks, VMs, start at boot and new containers** need rights that the gateway does not have at first. **Default rules** shows the command for each of them. A backup goes only to the storage that you allow, and an old one is never deleted. A disk grows by at most 100 GiB per request and can never shrink. Commands in VMs run through the QEMU guest agent with full rights, so you also have to open each VM by itself. New containers go into the pool `ai`, and the right to create counts only there. It includes the right to delete. The gateway uses that only for the copy of a [backup test](#does-a-backup-really-work), and your other guests are not in the pool.
 
 An unanswered request expires after 24 hours. You are signed out after 12 hours without using the page. Private networks can open the website by default. Set `MCP_WEB_CLIENTS` in `/etc/proxmox-mcp/env` to a list of addresses for less, and never forward the port to the internet. New password: `pve-mcp web-password` on the gateway.
 
@@ -62,9 +62,22 @@ It only reads for this, with the token for monitoring and the broker in connecte
 | Backups: jobs, guests without one, older than 8 days, errors, damaged ones on the Backup Server | 1 hour |
 | Host: system disk, memory, core services, SMART and wear of disks, ZFS, certificates, waiting updates, restart for a new kernel | 1 hour |
 | Connected containers with maintenance rights: failed services, Docker, disks, lack of memory | 1 hour |
+| VMs that you have opened for the AI: disks from 90 % | 1 hour |
 | Snapshots older than 14 days | 6 hours |
 
 Set `MCP_WATCH=off` in `/etc/proxmox-mcp/env` to turn it off.
+
+**Start an AI by itself.** Set `MCP_PROBLEM_HOOK` in `/etc/proxmox-mcp/env` to an address on your network and run `systemctl restart proxmox-mcp-web`. For every new problem the gateway sends a POST request with JSON there: the `problems` in words and a ready `prompt`. An automation such as n8n can start an AI agent with it. The agent needs an access to the gateway of its own, and its changes still wait for you. Without such an automation, a daily task in your AI program with *"Call get_open_problems and tell me what is new"* does a similar job.
+
+## Does a backup really work?
+
+A backup that nobody has ever restored is a hope. `test_backup`, or the box under **Automatic maintenance**, checks it: the gateway restores the newest backup as a copy into the pool `ai`, cuts the copy off from the network, starts it, looks whether it still runs after 45 seconds, and deletes it. The original is not touched. If the copy does not run, the website shows an urgent problem until a later test succeeds.
+
+- With the maintenance one guest is tested each time, the one whose last test is the oldest.
+- It needs the extra rights for backups and for new containers, and free storage for 1.2 times the disks of the guest.
+- The copy is deleted only if it carries the mark of this test. If that fails, the history says so.
+- Not possible for containers with bind mounts and for privileged ones, Proxmox allows that only to root. This does not count as a broken backup.
+- "It runs" means that the system starts. Whether the app and its data are complete, only you can tell.
 
 ## Automatic maintenance
 

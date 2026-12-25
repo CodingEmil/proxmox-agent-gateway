@@ -89,6 +89,7 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
     snapshots: dict[int, list] = {105: [], 121: []}
     fail_task = ""
     create = False
+    broken_copy = False
     extras = False  # rights that the admin adds later
 
     def answer(self, data, status: int = 200, reason: str = "") -> None:
@@ -120,6 +121,14 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
             return self.answer({"data": [{"storage": "backups", "content": "backup,vztmpl"}, {"storage": "local-lvm", "content": "rootdir,images"}, {"storage": "not-allowed", "content": "rootdir,vztmpl"}]})
         if path == "nodes/pve/storage/backups/content?content=vztmpl":
             return self.answer({"data": [{"volid": "backups:vztmpl/debian-13.tar.zst"}]})
+        if parts[2] == "storage" and "content=backup&vmid=" in path:
+            taken = {"105": [100, 300, 200]}.get(path.rpartition("=")[2], [])
+            return self.answer({"data": [{"volid": f"backups:backup/x-{c}.tar.zst", "ctime": c} for c in taken]})
+        if path == "nodes/pve/lxc" and "restore" in params:
+            FakeProxmox.writes.append((self.command, path, params))
+            if not self.fail_task:
+                self.guests[int(params["vmid"])] = {"type": "lxc", "name": "copy", "status": "stopped", "config": {"net0": "name=eth0,bridge=vmbr0,ip=dhcp"}, "broken": self.broken_copy}
+            return self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
         if path == "nodes/pve/lxc":
             FakeProxmox.writes.append((self.command, path, params))
             self.guests[int(params["vmid"])] = {"type": "lxc", "name": params["hostname"], "status": "running", "config": {}}
@@ -131,8 +140,16 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
             return self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
         if parts[2] == "tasks":
             return self.answer({"data": {"status": "stopped", "exitstatus": self.fail_task or "OK"}})
+        if self.command == "DELETE" and parts[3].endswith("?purge=1"):
+            FakeProxmox.writes.append((self.command, path, params))
+            del self.guests[int(parts[3].partition("?")[0])]
+            return self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
         guest = self.guests[int(parts[3])]
         assert parts[2] == guest["type"], path
+        if len(parts) == 4 or parts[3].endswith("?purge=1"):
+            raise AssertionError(path)
+        if self.command == "GET" and path.endswith("status/current"):
+            return self.answer({"data": {"status": guest["status"]}})
         if self.command == "GET" and parts[4].startswith("feature"):
             return self.answer({"data": {"hasFeature": 0 if guest.get("no_snapshots") else 1}})
         if parts[4] == "agent":
@@ -166,12 +183,12 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
             return self.answer({"data": guest["config"] if parts[4] == "config" else [{"key": "memory", "value": 2048, "pending": 4096}]})
         FakeProxmox.writes.append((self.command, path, params))
         if parts[4] == "config":
-            if params.pop("digest") != guest["config"]["digest"]:
+            if "digest" in params and params.pop("digest") != guest["config"]["digest"]:
                 return self.answer({"data": None}, 500, "detected modified configuration - file changed by other user? Try again.")
             guest["config"].update(params)
             return self.answer({"data": None})
         if not self.fail_task:
-            guest["status"] = "running" if parts[5] in ("start", "reboot") else "stopped"
+            guest["status"] = "running" if parts[5] in ("start", "reboot") and not guest.get("broken") else "stopped"
         self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
 
     do_GET = do_POST = do_PUT = do_DELETE = handle_request
@@ -189,7 +206,7 @@ PUSHED: list[dict] = []
 
 class FakeNtfy(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
-        PUSHED.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        (HOOKED if self.path == "/hook" else PUSHED).append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         self.send_response(200)
         self.end_headers()
 
@@ -205,7 +222,8 @@ tls.load_cert_chain(CONFIG / "server.crt", CREDS / "key")
 proxmox.socket = tls.wrap_socket(proxmox.socket, server_side=True)
 threading.Thread(target=proxmox.serve_forever, daemon=True).start()
 guests.PORT = proxmox.server_port
-ENV = {**os.environ, "MCP_NTFY_SERVER": f"http://127.0.0.1:{ntfy.server_port}", "PVE_HOST": "127.0.0.1", "PVE_PORT": str(proxmox.server_port), "PVE_SERVER_HOSTNAME": "127.0.0.1", "PVE_AGENT_CONFIG_DIR": str(CONFIG), "CREDENTIALS_DIRECTORY": str(CREDS), "STATE_DIRECTORY": str(STATE),
+HOOKED: list[dict] = []
+ENV = {**os.environ, "MCP_PROBLEM_HOOK": f"http://127.0.0.1:{ntfy.server_port}/hook", "MCP_NTFY_SERVER": f"http://127.0.0.1:{ntfy.server_port}", "PVE_HOST": "127.0.0.1", "PVE_PORT": str(proxmox.server_port), "PVE_SERVER_HOSTNAME": "127.0.0.1", "PVE_AGENT_CONFIG_DIR": str(CONFIG), "CREDENTIALS_DIRECTORY": str(CREDS), "STATE_DIRECTORY": str(STATE),
        "MCP_WEB_SOCKET": str(TMP / "sock"), "MCP_WEB_PORT": str(PORT), "MCP_HOST_IP": "127.0.0.1", "MCP_BIND_HOST": "127.0.0.1",
        "PYTHONDONTWRITEBYTECODE": "1"}
 web = subprocess.Popen([sys.executable, str(ROOT / "web.py")], env=ENV)
@@ -880,6 +898,9 @@ def test_problems(b: Browser) -> None:
     report("cluster", full)
     wait_for(lambda: PUSHED, "message about a problem")
     assert "Problem" in PUSHED[0]["message"] and "nas" not in str(PUSHED) and PUSHED[0]["click"].endswith("/#/problems"), PUSHED
+    wait_for(lambda: HOOKED, "webhook")
+    assert HOOKED[0]["problems"] == [{"level": "warning", "vmid": None, "problem": "Storage nas is 91 % full"}] and "get_open_problems" in HOOKED[0]["prompt"], HOOKED
+    HOOKED.clear()
     report("hosts", updates)
     report("cluster", {**full, "params": {"name": "nas", "pct": 93}}, server.watch.problem("backup_none", "110", 110))
     time.sleep(0.4)
@@ -952,7 +973,7 @@ def test_maintenance(b: Browser) -> None:
     module = load("web_plan", ROOT / "web.py")
     assert b.post("/api/maintenance", on=True, day=8, hour=4) == (400, "invalid") and b.post("/api/maintenance", on=True, day=7, hour=4) == (200, None)
     assert b.call("/api/state")[1]["maintenance"]["guests"] == [105, 121]
-    assert server.get_open_problems()["automatic_updates"] == {"on": True, "day": 7, "hour": 4}
+    assert server.get_open_problems()["automatic_updates"] == {"on": True, "day": 7, "hour": 4, "tests": False}
     b.post("/api/maintenance", on=False, day=7, hour=4)
 
     async def run() -> None:
@@ -1009,6 +1030,58 @@ def test_create(b: Browser) -> None:
     assert FakeProxmox.writes[-1][2]["onboot"] == "1" and "already" in denied(server.set_start_at_boot, 110, True, "x")
     FakeProxmox.guests.pop(131)
     FakeProxmox.writes.clear()
+
+
+def test_backup_test(b: Browser) -> None:
+    """Restore the newest backup as a copy, start it without network, and delete only what carries the mark of this test."""
+    module, writes = load("web_restore", ROOT / "web.py"), FakeProxmox.writes
+    FakeProxmox.extras = FakeProxmox.create = True
+    writes.clear()
+    assert "no backup of guest 110" in denied(server.test_backup, 110, "x")
+    b.post(f"/api/requests/{server.test_backup(105, 'x')['job_id']}", decision="deny")
+
+    async def run() -> None:
+        with mock.patch.object(module, "STATE", TMP), mock.patch.object(module, "CONFIG", CONFIG), mock.patch.object(guests, "TEST_RUN_SECONDS", 0):
+            store = module.Store(TMP / "restore.sqlite", b"x", guests.Guests(FakeProxmox.token, CONFIG / "pve.pem"))
+            await store.guests.refresh(force=True)
+
+            async def test() -> dict:
+                request_id = await store.test_next()
+                await asyncio.gather(*store.tasks)
+                return store.get(request_id)
+            row = await test()
+            assert row["vmid"] == 105 and row["state"] == "done" and row["result"]["started"], row
+            order = [(w[0], w[1].partition("131")[2]) for w in writes]
+            assert order == [("POST", ""), ("PUT", "/config"), ("PUT", "/config"), ("POST", "/status/start"), ("POST", "/status/stop"), ("DELETE", "?purge=1")], writes
+            restore, isolate = writes[0][2], writes[2][2]
+            assert restore["ostemplate"] == "backups:backup/x-300.tar.zst" and restore["pool"] == "ai" and restore["start"] == "0" and restore["unique"] == "1", restore
+            assert isolate["net0"].endswith("link_down=1") and isolate["onboot"] == "0" and 131 not in FakeProxmox.guests and 105 in FakeProxmox.guests
+            assert store.db.execute("SELECT ok FROM tests WHERE vmid=105").fetchone()[0] == 1 and not store.db.execute("SELECT 1 FROM copies").fetchone()
+            assert store.report(30)["changes"]["guest-test-backup"]["done"] == 1 and store.report(30)["backup_tests"][0]["ok"]
+            # A copy that does not run is a problem until a test succeeds
+            FakeProxmox.broken_copy = True
+            store.db.execute("DELETE FROM tests")
+            assert (await test())["state"] == "failed" and 131 not in FakeProxmox.guests
+            assert [(p["code"], p["vmid"], p["level"]) for p in store.problems()] == [("backup_test", 105, "critical")]
+            FakeProxmox.broken_copy = False
+            store.db.execute("DELETE FROM tests")
+            assert (await test())["state"] == "done" and not store.problems()
+            # Proxmox refuses the copy: that says nothing about the backup
+            FakeProxmox.fail_task = "Only root can pass arbitrary filesystem paths."
+            store.db.execute("DELETE FROM tests")
+            assert (await test())["state"] == "failed" and not store.problems()
+            FakeProxmox.fail_task = ""
+            # A leftover copy goes away later. A guest without the right mark never does, whatever the table says
+            for vmid, text in ((131, "gateway-test-" + "a" * 16), (300, "my VM")):
+                kind = "lxc" if vmid == 131 else "qemu"
+                FakeProxmox.guests.setdefault(vmid, {"type": kind, "name": "x", "status": "stopped", "config": {}})["config"]["description"] = text
+                store.db.execute("INSERT OR REPLACE INTO copies VALUES (?,?,?,?)", (vmid, "pve", kind, "gateway-test-" + "a" * 16))
+            store.db.execute("INSERT INTO copies VALUES (105,'pve','lxc','')")
+            await store.delete_old_copies()
+            assert 131 not in FakeProxmox.guests and {105, 300} <= set(FakeProxmox.guests)
+    asyncio.run(run())
+    assert server.get_report(30)["changes"] and denied(server.get_report, 0)
+    writes.clear()
 
 
 def test_freeze(b: Browser) -> None:

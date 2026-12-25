@@ -18,7 +18,7 @@ SLOW_SECONDS = 3600
 SNAPSHOT_SECONDS = 6 * 3600
 OLD_BACKUP_HOURS = 8 * 24
 OLD_SNAPSHOT_DAYS = 14
-GROUPS = ("snapshots", "cluster", "apps", "hosts", "backups", "containers")
+GROUPS = ("snapshots", "cluster", "apps", "hosts", "backups", "containers", "vms")
 CORE_SERVICES = ("pveproxy", "pvedaemon", "pvestatd", "pve-cluster", "pvescheduler")
 KERNEL_RE = re.compile(r"-(\d+\.\d+\.\d+-\d+-pve)")
 
@@ -40,6 +40,8 @@ PROBLEMS = {
     "backup_no_jobs": ("warning", "There is no backup job at all"),
     "backup_none": ("warning", "Guest {vmid} is in no backup job"),
     "backup_old": ("warning", "The newest backup of guest {vmid} is {days} days old"),
+    "backup_test": ("critical", "The backup of guest {vmid} did not pass the test: {why}"),
+    "vm_disk": ("warning", "{path} in VM {vmid} is {pct} % full"),
     "backup_failed": ("warning", "The last backup on node {node} had errors"),
     "pbs_verify": ("critical", "The backup {name} on the Backup Server is damaged"),
     "app_down": ("critical", "The app {name} does not answer at {url}: {why}"),
@@ -69,10 +71,10 @@ def percent(used, total) -> int | None:
 
 
 class Watcher:
-    def __init__(self, fetch, targets, broker_health, backup_status, pbs_backups, report, frozen, apps=list):
+    def __init__(self, fetch, targets, broker_health, backup_status, pbs_backups, report, frozen, apps=list, vms=list, vm_info=dict):
         self.fetch, self.targets, self.broker_health = fetch, targets, broker_health
         self.backup_status, self.pbs_backups, self.report, self.frozen = backup_status, pbs_backups, report, frozen
-        self.apps_to_check = apps
+        self.apps_to_check, self.open_vms, self.vm_info = apps, vms, vm_info
         self.asked_at = -60.0
         self.boot: dict[int, bool] = {}       # guests that should start with the host
         self.reported: dict[str, set] = {}    # group -> keys of the last report
@@ -200,6 +202,20 @@ class Watcher:
             return found
         with ThreadPoolExecutor(4) as pool:
             return [p for part in pool.map(look, [v for v in connected if v in up]) for p in part]
+
+    def vms(self) -> list[dict]:
+        """How full a VM is only its guest agent knows. Only VMs that the admin has opened."""
+        found = []
+        for vmid in self.open_vms():
+            try:
+                disks = self.vm_info(vmid)["filesystems"]
+            except (RuntimeError, ValueError, KeyError):  # the agent is not running
+                continue
+            for d in disks:
+                pct = percent(d.get("used_gib"), d.get("total_gib"))
+                if (d.get("total_gib") or 0) >= 0.5 and self.over("vm_disk", f"{vmid}{d['mount']}", pct, 90):
+                    found.append(problem("vm_disk", f"{vmid}{d['mount']}", vmid, path=d["mount"], pct=pct))
+        return found
 
     def snapshots(self) -> list[dict]:
         """Also learns which guests should start with the host, both need one look at every guest."""

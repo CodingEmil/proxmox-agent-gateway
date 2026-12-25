@@ -23,6 +23,7 @@ from pathlib import Path
 import connect
 import guests as pve
 import uvicorn
+import watch
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
@@ -89,6 +90,8 @@ STRICTNESS = {"auto": 0, "ask": 1, "never": 2, "off": 0, "on": 1}
 # A change that runs without a question gets one whenever that is possible, unless it is off.
 SNAPSHOT_MODES = ("on", "ask", "off")
 SNAPSHOT_SECONDS = 3 * 86400  # then a snapshot made by this website is deleted, it would grow with every change
+# Called with every new problem, for example to start an AI agent. Only root on the gateway can set it
+PROBLEM_HOOK = os.environ.get("MCP_PROBLEM_HOOK", "").strip()
 NTFY_SERVER = (os.environ.get("MCP_NTFY_SERVER") or "https://ntfy.sh").rstrip("/")
 NOTIFY_TEXT = {"de": ("Deine KI wartet auf eine Freigabe.", "Ansehen"), "en": ("Your AI is waiting for an approval.", "Take a look")}
 NOTIFY_PROBLEM = {"de": ("Dein Gateway hat ein Problem gefunden.", "Ansehen"), "en": ("Your gateway has found a problem.", "Take a look")}
@@ -101,6 +104,7 @@ MAX_NOTE = 4000
 KEEP_NOTES = 20
 MAX_APPS = 40
 APP_RE = re.compile(r"(?:https?://[A-Za-z0-9.-]{1,200}(?::[0-9]{1,5})?(?:/[!-~]{0,300})?|tcp://[A-Za-z0-9.-]{1,200}:[0-9]{1,5})")
+BACKUP_TEST_SECONDS = 8 * 3600  # more than an update
 MAINTENANCE_SECONDS = 4 * 3600  # for one container
 ID_RE = re.compile(r"[a-f0-9]{16}")
 OPEN_STATES = ("pending", "approved", "running")
@@ -125,7 +129,7 @@ def category_of(action: dict) -> str:
         return "start" if action.get("action") == "start" else "stop"
     if verb in ("guest-resources", "guest-disk"):
         return "resources"
-    if verb == "guest-backup" or verb == "guest-snapshot" and action.get("action") == "create":
+    if verb in ("guest-backup", "guest-test-backup") or verb == "guest-snapshot" and action.get("action") == "create":
         return "save"
     if verb == "guest-snapshot":
         return "rollback"
@@ -143,7 +147,7 @@ FIELDS = {"update": set(), "repair": set(), "app-update": set(), "restart": {"se
           "service": {"service", "action"}, "install": {"packages"}, "file-edit": {"path", "old", "new"}, "file-undo": {"edit"},
           "guest-power": {"action"}, "guest-resources": {"memory", "cores"}, "guest-disk": {"disk", "add_gib"},
           "guest-snapshot": {"action", "name"}, "guest-backup": {"storage"}, "vm-exec": {"command"},
-          "guest-options": {"onboot"}, "guest-create": {"name", "template", "storage", "cores", "memory", "disk_gib", "bridge", "vlan"}}
+          "guest-test-backup": set(), "guest-options": {"onboot"}, "guest-create": {"name", "template", "storage", "cores", "memory", "disk_gib", "bridge", "vlan"}}
 LINES = ("command", "old", "new")  # fields that may have several lines
 
 
@@ -266,6 +270,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS problems (key TEXT PRIMARY KEY, grp TEXT, code TEXT, level TEXT, vmid INTEGER, params TEXT, first REAL);
             CREATE TABLE IF NOT EXISTS ignored (key TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS apps (id INTEGER PRIMARY KEY, name TEXT, url TEXT, added REAL);
+            CREATE TABLE IF NOT EXISTS tests (vmid INTEGER PRIMARY KEY, ts REAL, ok INTEGER, taken REAL, detail TEXT);
+            CREATE TABLE IF NOT EXISTS copies (vmid INTEGER PRIMARY KEY, node TEXT, type TEXT, mark TEXT);
             CREATE TABLE IF NOT EXISTS notes (n INTEGER PRIMARY KEY, vmid INTEGER, text TEXT, author TEXT, ts REAL);
             CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, name TEXT, sha256 TEXT, read_only INTEGER, created REAL, seen REAL);
         """)
@@ -565,12 +571,93 @@ class Store:
             self.db.execute("DELETE FROM problems WHERE key=?", (key,))
             if key not in ignored and row["level"] != "info":
                 self._record("problem-gone", row["vmid"], True, {"code": row["code"], "params": json.loads(row["params"])})
+        fresh = [item for item in items if item["level"] != "info" and item["key"] not in ignored and
+                 self.db.execute("SELECT 1 FROM problems WHERE key=? AND first=?", (item["key"][:200], now)).fetchone()]
+        if fresh and PROBLEM_HOOK:
+            self.in_background(self.call_hook(fresh))
         self.setting("watched", str(int(now)))
         if group == "apps":
             self.setting("apps_checked", str(now))
         self.notify()
         if new and self.setting("problems_quiet") != "1":
             self.push_soon(NOTIFY_PROBLEM, "problems", PROBLEM_PAUSE)
+
+    async def call_hook(self, items: list[dict]) -> None:
+        data = {"event": "problem", "problems": [{"level": i["level"], "vmid": i["vmid"], "problem": watch.text_of(i)} for i in items],
+                "prompt": "The Proxmox gateway has found new problems. Call get_open_problems, find the cause and propose the smallest change that solves it."}
+
+        def send() -> None:
+            req = urllib.request.Request(PROBLEM_HOOK, json.dumps(data).encode(), {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=20) as res:
+                res.read(10_000)
+        try:
+            await asyncio.to_thread(send)
+        except (OSError, ValueError) as exc:
+            self.push_problem = f"MCP_PROBLEM_HOOK: {pve.plain(exc)}"
+
+    # ---- Tests of backups ----
+
+    async def run_test(self, row: dict) -> dict:
+        if self.db.execute("SELECT count(*) FROM requests WHERE state='running' AND action LIKE '%guest-test-backup%'").fetchone()[0] > 1:
+            raise RuntimeError("Another backup is being tested, please wait")
+        copy, mark = await self.guests.next_id(), f"gateway-test-{row['id']}"
+        # Written down first: a copy that survives a restart is deleted later
+        self.db.execute("INSERT OR REPLACE INTO copies VALUES (?,?,?,?)", (copy, row["context"]["node"], row["context"]["type"], mark))
+        self.db.commit()
+        try:
+            result = await self.guests.test_backup(copy, row["context"], mark)
+        except RuntimeError as exc:
+            self.tested(row["vmid"], None, None, str(exc))
+            raise
+        if "note" not in result:
+            self.db.execute("DELETE FROM copies WHERE vmid=?", (copy,))
+        self.tested(row["vmid"], None if result.get("testable") is False else result["exit_code"] == 0, row["context"]["taken"], result.get("error", ""))
+        return result
+
+    def tested(self, vmid: int, ok: bool | None, taken: float | None, detail: str) -> None:
+        """ok None: there was nothing to test. Failed tests are problems until one succeeds."""
+        self.db.execute("INSERT OR REPLACE INTO tests VALUES (?,?,?,?,?)", (vmid, time.time(), ok, taken, detail[:300]))
+        self.report_problems("tests", [watch.problem("backup_test", str(r["vmid"]), r["vmid"], why=r["detail"]) for r in self.db.execute("SELECT * FROM tests WHERE ok=0")])
+
+    async def delete_old_copies(self) -> None:
+        busy = self.db.execute("SELECT 1 FROM requests WHERE state='running' AND action LIKE '%guest-test-backup%'").fetchone()
+        for row in [] if busy else self.db.execute("SELECT * FROM copies").fetchall():
+            if await self.guests.delete_copy(dict(row), row["vmid"], row["mark"]):
+                self.db.execute("DELETE FROM copies WHERE vmid=?", (row["vmid"],))
+                self.db.commit()
+
+    async def test_next(self) -> str:
+        """The guest whose backup has not been tested for the longest time. Returns the id of the request, empty if nothing can be tested."""
+        done = {r["vmid"]: r["ts"] for r in self.db.execute("SELECT * FROM tests")}
+        for vmid in sorted(self.guests.known, key=lambda v: done.get(v, 0)):
+            if self.mode(vmid, "save") == "never":
+                continue
+            try:
+                context = await self.guests.prepare(vmid, {"verb": "guest-test-backup"})
+            except ValueError as exc:
+                if "not set up" in str(exc):
+                    return ""
+                self.tested(vmid, None, None, str(exc))
+                continue
+            request_id = self.enqueue(vmid, {"verb": "guest-test-backup"}, "save", {**context, "plan": True}, "running")
+            self.start_guest_action(request_id)
+            return request_id
+        return ""
+
+    def report(self, days: int) -> dict:
+        """What has happened lately, for the monthly report."""
+        since = time.time() - days * 86400
+        changes: dict[str, dict] = {}
+        for r in self.db.execute("SELECT action, state, auto, count(*) AS n FROM requests WHERE created>? AND state NOT IN ('pending','approved','running') GROUP BY action, state, auto", (since,)):
+            entry = changes.setdefault(json.loads(r["action"])["verb"], {"done": 0, "failed": 0, "denied": 0, "expired": 0, "without_asking": 0})
+            entry[r["state"]] += r["n"]
+            entry["without_asking"] += r["n"] if r["auto"] else 0
+        failed = [{"vmid": r["vmid"], "action": json.loads(r["action"])["verb"], "ts": int(r["finished"] or r["created"]), "error": str((json.loads(r["result"] or "null") or {}).get("error") or "")[:200]}
+                  for r in self.db.execute("SELECT * FROM requests WHERE state='failed' AND created>? ORDER BY created DESC LIMIT 20", (since,))]
+        found = [{"ts": int(r["ts"]), "vmid": r["vmid"], "problem": watch.text_of({**json.loads(r["detail"]), "vmid": r["vmid"]}), "solved": r["verb"] == "problem-gone"}
+                 for r in self.db.execute("SELECT * FROM events WHERE kind='problem' AND verb<>'maintenance' AND ts>? ORDER BY n DESC LIMIT 100", (since,))]
+        return {"days": days, "changes": changes, "failed_changes": failed, "problems": found, "open_problems": sum(not p["ignored"] for p in self.problems()),
+                "backup_tests": [{"vmid": r["vmid"], "ts": int(r["ts"]), "ok": bool(r["ok"]), "backup_from": int(r["taken"] or 0) or None} for r in self.db.execute("SELECT * FROM tests WHERE ok IS NOT NULL AND ts>?", (since,))]}
 
     def stopped_on_purpose(self, vmid: int) -> bool:
         """The admin has allowed to switch this guest off, so it is no surprise."""
@@ -636,7 +723,7 @@ class Store:
             plan = json.loads(self.setting("maintenance"))
         except ValueError:
             plan = {}
-        return {"on": plan.get("on") is True, "day": plan.get("day", 6), "hour": plan.get("hour", 4)}  # day 0 is Monday, 7 every day
+        return {"on": plan.get("on") is True, "day": plan.get("day", 6), "hour": plan.get("hour", 4), "tests": plan.get("tests") is True}  # day 0 is Monday, 7 every day
 
     def maintained(self) -> list[int]:
         """Connected containers whose system updates run without asking."""
@@ -673,6 +760,10 @@ class Store:
             vmid = run["left"].pop(0)
             if self.mode(vmid, "system") == "auto":  # the rule may have changed in the meantime
                 run |= {"id": self.enqueue(vmid, {"verb": "update"}, "system", {"plan": True}), "since": time.time()}
+        if not run["id"] and plan["on"] and plan["tests"] and not run.get("tested") and not frozen_by_web() and not frozen_by_cli():
+            run["tested"] = True
+            self.setting("maintenance_run", json.dumps(run))  # a test that brings the website down must not start again and again
+            run |= {"id": await self.test_next(), "since": time.time() + BACKUP_TEST_SECONDS}
         if run["id"]:
             self.setting("maintenance_run", json.dumps(run))
             return
@@ -681,11 +772,11 @@ class Store:
             self.event("maintenance", None, not run["failed"], {"ok": run["ok"], "failed": run["failed"]})
             self.push_soon(NOTIFY_DONE, "history", 0, ok=run["ok"], failed=run["failed"])
 
-    def enqueue(self, vmid: int, action: dict, category: str, context: dict) -> str:
+    def enqueue(self, vmid: int, action: dict, category: str, context: dict, state: str = "approved") -> str:
         """A change that comes from the admin or from the plan. The MCP server picks it up like an approved request."""
         request_id, now = secrets.token_hex(8), time.time()
         self.db.execute("INSERT INTO requests (id, vmid, category, action, reason, state, auto, created, decided, context) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                        (request_id, vmid, category, json.dumps(action, sort_keys=True), "", "approved", 0, now, now, json.dumps(context)))
+                        (request_id, vmid, category, json.dumps(action, sort_keys=True), "", state, 0, now, now, json.dumps(context)))
         self.notify()
         return request_id
 
@@ -852,7 +943,7 @@ class Store:
                     await self.snapshot_before(row)
                 if action["verb"] == "guest-snapshot" and action["action"] == "create":  # so that it is deleted after a while
                     self.db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?)", (row["vmid"], action["name"], time.time()))
-                result = await self.guests.run(row["vmid"], action, row["context"])
+                result = await (self.run_test(row) if action["verb"] == "guest-test-backup" else self.guests.run(row["vmid"], action, row["context"]))
             except Exception as exc:  # whatever happens, the request must not stay open
                 result = {"error": pve.plain(exc)}
             good = result.get("exit_code") == 0
@@ -958,6 +1049,13 @@ async def socket_reply(store: Store, req: dict) -> dict:
             raise ValueError("Invalid note")
         store.save_note(req["vmid"], req["text"], client_name(req.get("client") or "AI"))
         return {"saved": True, "vmid": req["vmid"]}
+    if op == "vms":  # opened by the admin and running, for the watch
+        return {"vms": [v for v, g in store.guests.known.items() if g["type"] == "qemu" and g["status"] == "running" and store.mode(v, "vm") != "never"]}
+    if op == "report":
+        days = req.get("days")
+        if type(days) is not int or not 1 <= days <= 366:
+            raise ValueError("days must be a number from 1 to 366")
+        return store.report(days)
     if op == "vm-info":
         vmid = req.get("vmid")
         if type(vmid) is not int or store.mode(vmid, "vm") == "never":
@@ -1129,7 +1227,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
                   for vmid, g in sorted(store.guests.known.items()) if vmid not in connected]
         return JSONResponse({
             "now": time.time(), "version": store.version, "problems": store.problems(), "apps": store.apps(), "watched": int(store.setting("watched") or 0) or None,
-            "noted": store.noted(), "maintenance": {**store.maintenance(), "guests": store.maintained(), "running": store.setting("maintenance_run") not in ("", "null")}, "frozen": "cli" if frozen_by_cli() else "web" if frozen_by_web() else None,
+            "noted": store.noted(), "tests": {r["vmid"]: {"ts": r["ts"], "ok": bool(r["ok"]), "taken": r["taken"]} for r in store.db.execute("SELECT * FROM tests WHERE ok IS NOT NULL")}, "maintenance": {**store.maintenance(), "guests": store.maintained(), "running": store.setting("maintenance_run") not in ("", "null")}, "frozen": "cli" if frozen_by_cli() else "web" if frozen_by_web() else None,
             # Oldest first: a new request must not move the buttons under the finger
             "pending": store.by_state("pending")[::-1], "running": store.by_state("approved", "running"),
             "recent": [brief(r) for r in store.by_state("done", "failed", "denied", "expired", limit=50)],
@@ -1178,7 +1276,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         on, day, hour = data.get("on"), data.get("day"), data.get("hour")
         if type(on) is not bool or type(day) is not int or not 0 <= day <= 7 or type(hour) is not int or not 0 <= hour <= 23:
             return error("invalid", 400)
-        store.setting("maintenance", json.dumps({"on": on, "day": day, "hour": hour}))
+        store.setting("maintenance", json.dumps({"on": on, "day": day, "hour": hour, "tests": data.get("tests") is True}))
         store.event("plan", None, True, {"on": on, "day": day, "hour": hour})
         return JSONResponse({"ok": True})
 
@@ -1371,6 +1469,7 @@ async def housekeeping(store: Store) -> None:
     while True:
         await asyncio.sleep(1800)
         await store.delete_old_snapshots()
+        await store.delete_old_copies()
 
 
 async def main() -> None:

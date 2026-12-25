@@ -2377,7 +2377,7 @@ def pbs_problems() -> dict[str, Any]:
 
 watcher = watch.Watcher(lambda path: fetch(path), lambda: load_targets(), lambda vmid: broker_health(vmid), lambda: get_backup_status(), pbs_problems,
                         lambda group, items: ask_website("problems", group=group, items=items), lambda: freeze_state()["frozen"],
-                        lambda: ask_website("apps")["apps"])
+                        lambda: ask_website("apps")["apps"], lambda: ask_website("vms")["vms"], lambda vmid: ask_website("vm-info", timeout=60, vmid=vmid)["info"])
 
 
 @tool(RO_ANN)
@@ -2388,6 +2388,12 @@ def get_open_problems(refresh: bool = False) -> dict[str, Any]:
     problems = [{"level": p["level"], "vmid": p["vmid"], "problem": sanitize_text(watch.text_of(p), 500), "since": p["since"],
                  **({"upid": p["params"]["upid"]} if p["params"].get("upid") else {})} for p in state["problems"]]
     return {**state, "problems": problems, **({"not_checked": failed} if failed else {})}
+
+
+@tool(RO_ANN)
+def get_report(days: int = 30) -> dict[str, Any]:
+    """What has happened on the server in the last days (1-366): changes with their outcome, failed ones with the error, problems found and solved, tests of backups. Together with get_backup_status, list_storage and get_open_problems this is the base for a monthly report."""
+    return sanitize_value(ask_website("report", timeout=20, days=days))
 
 
 @tool(RO_ANN)
@@ -2427,6 +2433,12 @@ def guest_snapshot(vmid: int, action: str, reason: str, name: str = "") -> dict[
 def guest_backup(vmid: int, storage: str, reason: str) -> dict[str, Any]:
     """Start a backup of a container or VM now, to a storage that the admin has allowed for this (an error names the allowed ones). Old backups are never deleted. The admin confirms it on the website. Takes long: ask job_status. reason: one plain sentence for the admin, in the user's language."""
     return guest_change(vmid, {"verb": "guest-backup", "storage": storage}, reason)
+
+
+@tool(RESTART_ANN)
+def test_backup(vmid: int, reason: str) -> dict[str, Any]:
+    """Find out whether the newest backup of a guest really works: the gateway restores it as a copy in its own pool, starts the copy without network for a moment and deletes it again. The original is not touched. The admin confirms it on the website. Can take hours: ask job_status. Not possible for containers with folders of the host (bind mounts). reason: one plain sentence for the admin, in the user's language."""
+    return guest_change(vmid, {"verb": "guest-test-backup"}, reason)
 
 
 @tool(RESTART_ANN)
@@ -2527,6 +2539,17 @@ def take_over() -> str:
         "Find out what each one is for, which other guests it needs and where its data is.\n"
         "3. Save what you have learned with save_notes for each guest, and an overview of the server with save_notes(0). Never write passwords.\n"
         "4. Tell me in plain words: what runs here, what works well, and the three to five things that need attention most, with your proposal for each. Then ask which one you should start with."
+    )
+
+
+@mcp.prompt()
+def monthly_report() -> str:
+    """A short report about the last month in plain words."""
+    return (
+        "Write me the monthly report about my Proxmox server, in plain words and at most one page:\n"
+        "1. Call get_report(days=30), get_open_problems(refresh=true), get_backup_status(), list_storage() and get_notes(0). Look at get_guest_metrics(vmid, 'month') for guests whose disk grows.\n"
+        "2. Tell me: what has been done, what went wrong, what will become scarce and when, whether the backups are current and tested, and the one to three things I should decide.\n"
+        "3. Change nothing."
     )
 
 

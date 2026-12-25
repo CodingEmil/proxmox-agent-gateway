@@ -112,6 +112,10 @@ const TEXT = {
     e_problem: "Problem gefunden", "e_problem-gone": "Problem gelöst", e_maintenance: "Wartung fertig: {ok} erfolgreich, {failed} fehlgeschlagen", e_note: "Notizen geändert", e_plan: "Automatische Wartung geändert", e_preview: "Vorschau",
     notes: "Notizen", serverNotes: "Notizen zum Server", notesHint: "Wofür ist dieser Gast da, was ist besonders? Die KI liest das vor der Arbeit und ergänzt es. Keine Passwörter.", noNotes: "Noch keine Notizen", serverHint: "Was sollte jemand wissen, der deinen Server verwaltet? Die KI liest das zuerst und ergänzt es. Keine Passwörter.",
     apps: "Apps überwachen", appsText: "Das Gateway ruft diese Adressen alle 5 Minuten auf und meldet sich, wenn eine App nicht antwortet.", appName: "Name, z. B. Immich", appUrl: "Adresse, z. B. http://192.168.1.20:2283", add: "Hinzufügen", remove: "Entfernen", works: "Antwortet", notYet: "Noch nicht geprüft", err_invalid: "Bitte prüfe die Eingabe.",
+    p_backup_test: "Backup hat den Test nicht bestanden: {why}", h_backup_test: "Verlass dich nicht auf dieses Backup. Lass die KI die Ursache suchen.", p_vm_disk: "{path} ist zu {pct} % voll",
+    "a_guest-test-backup": "Backup testen", n_test: "Das Gateway stellt das Backup vom {time} als Kopie wieder her, startet sie kurz ohne Netzwerk und löscht sie danach. Das Original bleibt unberührt.", copySize: "Platz für die Kopie", testedAt: "Backup getestet: {time}, in Ordnung", testFailed: "Backup-Test vom {time} fehlgeschlagen",
+    planTests: "Danach jedes Mal das Backup eines Gastes testen", planTestsNeed: "Dafür braucht das Gateway unter „Mehr erlauben“ die Rechte für Backups und neue Container.",
+    reportTitle: "Monatsbericht", reportText: "Die KI fasst zusammen, was passiert ist, was knapp wird und was du entscheiden solltest.", task_report: "Schreib mir den Monatsbericht über meinen Proxmox-Server, in einfachen Worten und höchstens eine Seite. Nutze get_report mit days=30, get_open_problems mit refresh=true, get_backup_status, list_storage und get_notes. Sag mir: Was wurde gemacht, was ging schief, was wird knapp und wann, sind die Backups aktuell und getestet, und welche ein bis drei Dinge soll ich entscheiden? Ändere nichts.",
     p_app_down: "{name} antwortet nicht ({why})", h_app_down: "Die App ist gerade nicht erreichbar.", keyPassword: "Ein weiterer Zugang, der etwas ändern darf, braucht dein Passwort.", edit: "Bearbeiten", save: "Speichern", editedBy: "Zuletzt geändert {time}, von {name}", you: "dir",
     maintenance: "Automatische Wartung", maintenanceText: "Installiert Systemupdates zu einer festen Zeit, auch wenn keine KI verbunden ist. Vorher macht das Gateway einen Snapshot, wo das geht. Es gilt für verbundene Container, bei denen Systemupdates ohne Nachfrage laufen.", maintenanceFor: "Zurzeit: {names}", maintenanceNone: "Zurzeit trifft das auf keinen Container zu.", maintenanceRuns: "Läuft gerade", byPlan: "geplante Wartung",
     turnOn: "Einschalten", turnOff: "Ausschalten", weekday: "Tag", hour: "Uhrzeit", day_0: "Montag", day_1: "Dienstag", day_2: "Mittwoch", day_3: "Donnerstag", day_4: "Freitag", day_5: "Samstag", day_6: "Sonntag", day_7: "Jeden Tag", oclock: "{h} Uhr",
@@ -228,6 +232,10 @@ const TEXT = {
     e_problem: "Problem found", "e_problem-gone": "Problem solved", e_maintenance: "Maintenance done: {ok} successful, {failed} failed", e_note: "Notes changed", e_plan: "Automatic maintenance changed", e_preview: "Preview",
     notes: "Notes", serverNotes: "Notes about the server", notesHint: "What is this guest for, what is special? The AI reads this before it works here and adds to it. No passwords.", noNotes: "No notes yet", serverHint: "What should somebody know who looks after your server? The AI reads this first and adds to it. No passwords.",
     apps: "Watch apps", appsText: "The gateway opens these addresses every 5 minutes and tells you when an app does not answer.", appName: "Name, e.g. Immich", appUrl: "Address, e.g. http://192.168.1.20:2283", add: "Add", remove: "Remove", works: "Answers", notYet: "Not checked yet", err_invalid: "Please check what you have entered.",
+    p_backup_test: "The backup did not pass the test: {why}", h_backup_test: "Do not rely on this backup. Let the AI find the cause.", p_vm_disk: "{path} is {pct} % full",
+    "a_guest-test-backup": "Test the backup", n_test: "The gateway restores the backup from {time} as a copy, starts it for a moment without network and deletes it again. The original is not touched.", copySize: "Space for the copy", testedAt: "Backup tested: {time}, works", testFailed: "Backup test from {time} failed",
+    planTests: "Afterwards test the backup of one guest each time", planTestsNeed: "For this the gateway needs the rights for backups and new containers under “Allow more”.",
+    reportTitle: "Monthly report", reportText: "The AI sums up what has happened, what will become scarce and what you should decide.", task_report: "Write me the monthly report about my Proxmox server, in plain words and at most one page. Use get_report with days=30, get_open_problems with refresh=true, get_backup_status, list_storage and get_notes. Tell me: what has been done, what went wrong, what will become scarce and when, whether the backups are current and tested, and the one to three things I should decide. Change nothing.",
     p_app_down: "{name} does not answer ({why})", h_app_down: "The app cannot be reached at the moment.", keyPassword: "Another access that may change things needs your password.", edit: "Edit", save: "Save", editedBy: "Last changed {time}, by {name}", you: "you",
     maintenance: "Automatic maintenance", maintenanceText: "Installs system updates at a fixed time, also when no AI is connected. The gateway makes a snapshot first where that is possible. It covers connected containers whose system updates run without asking.", maintenanceFor: "At the moment: {names}", maintenanceNone: "At the moment this is true for no container.", maintenanceRuns: "Running now", byPlan: "planned maintenance",
     turnOn: "Turn on", turnOff: "Turn off", weekday: "Day", hour: "Time", day_0: "Monday", day_1: "Tuesday", day_2: "Wednesday", day_3: "Thursday", day_4: "Friday", day_5: "Saturday", day_6: "Sunday", day_7: "Every day", oclock: "{h}:00",
@@ -463,6 +471,7 @@ function approval(r) {
   const values = keys.map((key) => [t(key), amount(key, r.context.before?.[key]), amount(key, a[key])]);
   if (a.verb === "guest-create") values.push([t("template"), a.template.split("/").pop()], [t("cores"), String(a.cores)], [t("memory"), amount("memory", a.memory)], [t("disk"), gib(a.disk_gib)], [t("storage"), a.storage],
     [t("network"), r.context.bridge + (a.vlan ? `, VLAN ${a.vlan}` : "")]);
+  if (a.verb === "guest-test-backup") values.push([t("copySize"), gib(r.context.size_gib)], [t("storage"), r.context.storage]);
   if (a.verb === "guest-disk") values.push([t("disk"), gib(r.context.before.disk), gib(r.context.before.disk + a.add_gib)]);
   return h("article", { class: "approval" + (secret ? " root" : ""), "aria-labelledby": "r" + r.id },
     h("header", {}, icon(KIND_ICON[r.category]), h("div", {},
@@ -480,7 +489,7 @@ function approval(r) {
     r.context.no_snapshot && warning(t("askedBecause"), " ", t("s_" + r.context.no_snapshot.reason), " ", r.context.no_snapshot.reason === "error" && r.context.no_snapshot.detail),
     risk && warning(risk, r.context.newer?.length > 0 && " " + t("newerSnapshots", { names: r.context.newer.join(", ") })),
     blocked ? h("p", { class: "muted" }, t(data.frozen ? "err_frozen" : "blocked"))
-      : !risk && h("p", { class: "muted" }, t(r.category === "setup" ? (a.verb === "install" ? "n_install" : ["stop", "disable"].includes(a.action) ? "n_service" : "n_service_on") : a.verb === "guest-options" ? "n_options" : "n_" + r.category + (keys.length && vm ? "_vm" : ""))),
+      : !risk && h("p", { class: "muted" }, t(r.category === "setup" ? (a.verb === "install" ? "n_install" : ["stop", "disable"].includes(a.action) ? "n_service" : "n_service_on") : a.verb === "guest-options" ? "n_options" : a.verb === "guest-test-backup" ? "n_test" : "n_" + r.category + (keys.length && vm ? "_vm" : ""), { time: r.context.taken && moment(r.context.taken) })),
     unlocking === r.id && !blocked
       ? passwordForm({ label: t("once"), kind: "primary", password: true, cancel: () => { unlocking = ""; render(true); }, run: async (pw) => { await decide(r, "allow", pw, unlockingSnapshot); unlocking = ""; await refresh(true); } })
       : h("div", { class: "actions" },
@@ -593,6 +602,7 @@ function problemsPage() {
     !open.length && !own.length && data.watched && empty("shield", t("noProblems")),
     h("p", { class: "muted small" }, data.watched ? t("checkedAt", { time: moment(data.watched) }) : t("notChecked")),
     appsBox(),
+    h("div", { class: "group row section" }, h("h2", {}, t("reportTitle")), h("p", { class: "muted" }, t("reportText")), h("div", {}, copyButton(t("task_report"), "copyTask"))),
     ignored.length > 0 && disclosure("ignored", t("ignoredTitle", { n: ignored.length }), h("p", { class: "muted small" }, t("ignoreHint")), h("div", { class: "group" }, ignored.map(problemRow)))];
 }
 function problemNotice() {
@@ -834,7 +844,7 @@ function ruleGroups(c) {
 function maintenanceBox() {
   const m = data.maintenance, set = (change) => async () => {
     problem = "";
-    try { await api("/api/maintenance", { on: m.on, day: m.day, hour: m.hour, ...change }); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
+    try { await api("/api/maintenance", { on: m.on, day: m.day, hour: m.hour, tests: m.tests, ...change }); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
     refresh(true);
   };
   const pick = (key, label, options) => h("select", { class: "input", "aria-label": t(label), "data-key": "plan-" + key, onchange: (e) => set({ [key]: Number(e.target.value) })() },
@@ -842,6 +852,8 @@ function maintenanceBox() {
   return section(t("maintenance"), h("div", { class: "group row section" }, h("p", { class: "muted" }, t("maintenanceText")),
     m.on && h("div", { class: "plan" }, pick("day", "weekday", [7, 0, 1, 2, 3, 4, 5, 6].map((d) => [d, t("day_" + d)])), pick("hour", "hour", Array.from({ length: 24 }, (_, x) => [x, t("oclock", { h: x })]))),
     h("p", { class: "small" }, m.guests.length ? t("maintenanceFor", { names: m.guests.map(nameOf).join(", ") }) : t("maintenanceNone")),
+    m.on && (data.features.backup.length && data.features.create ? h("label", { class: "check" }, h("input", { type: "checkbox", checked: m.tests, "data-key": "plan-tests", onchange: (e) => set({ tests: e.target.checked })() }), t("planTests"))
+      : h("p", { class: "muted small" }, t("planTests"), ". ", t("planTestsNeed"))),
     m.running && h("p", { class: "state wait" }, icon("restart"), t("maintenanceRuns")),
     h("div", {}, button(t(m.on ? "turnOff" : "turnOn"), set({ on: !m.on }), m.on ? "" : "primary", { "data-key": "plan-on" }))));
 }
@@ -868,6 +880,7 @@ function containerPage(c) {
       c.type !== "qemu" && [h("p", { class: "muted" }, t("onHost")), addCommand(c.vmid)]),
     data.problems.some((p) => p.vmid === c.vmid && !p.ignored) && section(t("problems"), h("div", { class: "group" }, data.problems.filter((p) => p.vmid === c.vmid && !p.ignored).map(problemRow))),
     noteBox(c.vmid),
+    data.tests[c.vmid] && h("p", { class: "state " + (data.tests[c.vmid].ok ? "good" : "bad") }, icon(data.tests[c.vmid].ok ? "check" : "x"), t(data.tests[c.vmid].ok ? "testedAt" : "testFailed", { time: moment(data.tests[c.vmid].ts) })),
     categories.length > 0 && profiles(c),
     ruleGroups(c),
     categories.length > 0 && h("div", { class: "title-row" }, own.length

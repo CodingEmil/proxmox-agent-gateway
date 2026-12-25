@@ -21,6 +21,7 @@ LIST_SECONDS = 15
 TASK_SECONDS = 300
 BACKUP_SECONDS = 12 * 3600
 VM_COMMAND_SECONDS = 600
+TEST_RUN_SECONDS = 45         # so long the restored copy has to keep running
 FEATURE_SECONDS = 300
 MAX_GROW_GIB = 100            # per request, a disk cannot shrink again
 MAX_VM_OUTPUT = 32_000
@@ -217,7 +218,7 @@ class Guests:
         guest = self.known.get(vmid)
         if not guest:
             raise ValueError("The gateway itself cannot be changed" if vmid == self.gateway else self.problem or f"There is no guest {vmid}")
-        context = {"name": guest["name"], "type": guest["type"], "status": guest["status"]}
+        context = {"name": guest["name"], "type": guest["type"], "status": guest["status"], "node": guest["node"]}
         if action["verb"] == "guest-power":
             if (action["action"] == "start") == (guest["status"] == "running"):
                 raise ValueError(f"Guest {vmid} is already {guest['status']}")
@@ -240,6 +241,8 @@ class Guests:
                 raise ValueError(f"Backups are allowed only to: {allowed}" if allowed else
                                  "Backups are not set up. The admin can run `pve-mcp guest-control --add backup` on the gateway.")
             return context
+        if action["verb"] == "guest-test-backup":
+            return {**context, **await self.prepare_test(vmid, guest)}
         if action["verb"] == "vm-exec":
             if guest["type"] != "qemu":
                 raise ValueError("This is a container, use run_as_root")
@@ -391,6 +394,70 @@ class Guests:
         return {"exit_code": 0 if good else 1, "task": status, "vmid": vmid, "status": self.known.get(vmid, {}).get("status"),
                 **({"note": f"The AI cannot enter it yet. The admin connects it with the command that the website shows for guest {vmid}."} if good else {})}
 
+    # ---- Does a backup really work? Restore it as a copy, start that without network, delete it again ----
+
+    async def prepare_test(self, vmid: int, guest: dict) -> dict:
+        can = self.features["create"]
+        if not can or not can["storages"] or not self.features["backup"]:
+            raise ValueError("Testing backups is not set up. The admin can run `pve-mcp guest-control --add backup` and `--add create` on the gateway.")
+        found = []
+        for storage in self.features["backup"]:
+            try:
+                rows = await self.api("GET", f"nodes/{guest['node']}/storage/{storage}/content?content=backup&vmid={vmid}")
+            except RuntimeError:  # not on this node
+                continue
+            found += [r for r in rows or [] if isinstance(r.get("ctime"), (int, float)) and r.get("volid")]
+        if not found:
+            raise ValueError(f"Found no backup of guest {vmid} on: {', '.join(self.features['backup'])}")
+        newest = max(found, key=lambda r: r["ctime"])
+        config = await self.config(vmid)
+        size = sum(size_gib(str(v)) or 0 for k, v in config.items() if DISK_RE.fullmatch(k) and "media=cdrom" not in str(v))
+        storage = can["storages"][0]
+        free = (await self.api("GET", f"nodes/{guest['node']}/storage/{storage}/status") or {}).get("avail")
+        if isinstance(free, (int, float)) and free / 1024 ** 3 < 1.2 * size:
+            raise ValueError(f"The storage {storage} has not enough space for a copy of {size:g} GiB")
+        return {"volid": str(newest["volid"]), "taken": newest["ctime"], "storage": storage, "pool": can["pool"], "size_gib": size}
+
+    async def test_backup(self, copy: int, context: dict, mark: str) -> dict:
+        """copy: free number for the copy. mark: is written into it, only a guest with it is ever deleted."""
+        guest = {"node": context["node"], "type": context["type"]}
+        base, started = f"nodes/{guest['node']}/{guest['type']}/{copy}", time.monotonic()
+        source = {"ostemplate": context["volid"], "restore": 1} if guest["type"] == "lxc" else {"archive": context["volid"]}
+        # "testable": False says that Proxmox refuses the copy, which tells nothing about the backup itself
+        task = await self.api("POST", f"nodes/{guest['node']}/{guest['type']}", {**source, "vmid": copy, "storage": context["storage"], "pool": context["pool"], "unique": 1, "start": 0})
+        status = await self.wait_task(guest["node"], str(task), BACKUP_SECONDS)
+        if status != "OK" and not status.startswith("WARNINGS"):
+            return {"exit_code": 1, "restored": False, "error": f"The backup could not be restored: {status}",
+                    **({"testable": False} if re.search(r"(?i)only .{0,40}root|permission|privileg", status) else {})}
+        await self.api("PUT", f"{base}/config", {"description": mark})
+        try:
+            config = await self.api("GET", f"{base}/config")
+            # Without network the copy cannot get in the way of the original
+            nets = {k: ",".join([*(p for p in str(v).split(",") if not p.startswith("link_down=")), "link_down=1"]) for k, v in config.items() if re.fullmatch(r"net[0-9]+", k)}
+            await self.api("PUT", f"{base}/config", {**nets, "onboot": 0})
+            status = await self.wait_task(guest["node"], str(await self.api("POST", f"{base}/status/start", {})))
+            runs = status == "OK" or status.startswith("WARNINGS")
+            if runs:
+                await asyncio.sleep(TEST_RUN_SECONDS)
+                runs = (await self.api("GET", f"{base}/status/current") or {}).get("status") == "running"
+            result = {"exit_code": 0 if runs else 1, "restored": True, "started": runs, **({} if runs else {"error": f"The restored copy does not run: {status}"})}
+        finally:
+            left = not await self.delete_copy(guest, copy, mark)
+        return {**result, "minutes": max(1, round((time.monotonic() - started) / 60)), **({"note": f"The copy {copy} could not be deleted, please delete it in Proxmox"} if left else {})}
+
+    async def delete_copy(self, guest: dict, copy: int, mark: str) -> bool:
+        """The only place that deletes a guest. It must carry the mark of this very test."""
+        base = f"nodes/{guest['node']}/{guest['type']}/{copy}"
+        try:
+            config = await self.api("GET", f"{base}/config")
+            if len(mark) < 20 or mark not in str(config.get("description") or ""):
+                return False
+            if (await self.api("GET", f"{base}/status/current") or {}).get("status") == "running":
+                await self.wait_task(guest["node"], str(await self.api("POST", f"{base}/status/stop", {})))
+            return await self.wait_task(guest["node"], str(await self.api("DELETE", f"{base}?purge=1"))) == "OK"
+        except RuntimeError:
+            return False
+
     async def snapshot_state(self, vmid: int) -> dict:
         """Is there a way back? state: recent (made in the last 24 hours, no matter by whom), possible or impossible.
         reason says why not: setup, storage, locked or error."""
@@ -469,6 +536,8 @@ def validate(action: dict) -> None:
             raise ValueError("disk must be e.g. rootfs, mp0 or scsi0")
         if type(action.get("add_gib")) is not int or not 1 <= action["add_gib"] <= MAX_GROW_GIB:
             raise ValueError(f"add_gib must be a number from 1 to {MAX_GROW_GIB}")
+        return
+    if action["verb"] == "guest-test-backup":
         return
     if action["verb"] == "guest-options":
         if type(action.get("onboot")) is not bool:
