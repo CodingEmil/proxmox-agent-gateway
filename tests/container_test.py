@@ -448,6 +448,10 @@ def check_services(c: Container) -> None:
     res = c.broker(verb="health")
     assert "demo-broken.service" in res["failed_units"] and type(res["oom_kills"]) is int and "error" not in res, res
     c.root("systemctl reset-failed")
+    # The cleanup after a command kills the session manager of ai-ops. This must not look like a crash.
+    c.ai("sleep 1")
+    wait_for(lambda: "KILL" in c.root("journalctl -u user@49150 --no-pager -n 20").stdout, "test setup: session manager killed")
+    wait_for(lambda: c.root("systemctl is-active user@49150", check=False).stdout.strip() != "active", "session manager ended")
     assert c.broker(verb="health")["failed_units"] == []
     c.root("printf '[Service]\\nExecStart=/bin/sleep 900\\n[Install]\\nWantedBy=multi-user.target\\n' > /etc/systemd/system/demo-sleep.service; systemctl daemon-reload")
     for i, (action, state, boot) in enumerate((("enable", "active", "enabled"), ("stop", "inactive", "enabled"), ("start", "active", "enabled"), ("disable", "inactive", "disabled"))):
@@ -493,7 +497,7 @@ def check_remote_uninstall(c: Container) -> None:
                             check=False).stdout == "", "nothing left")
     wait_for(lambda: c.root("systemctl list-units --no-legend 'ct-ops-job-*'").stdout == "", "job ended")
     assert "49150" not in c.root("getfacl -pn /srv/private /var/log/journal/.. 2>/dev/null").stdout, "lock left behind"
-    assert not c.root("ls -d /var/lib/ct-ops-broker 2>/dev/null", check=False).stdout, "files left behind"
+    assert not c.root("ls -d /var/lib/ct-ops-broker /etc/systemd/system/user@49150.service.d 2>/dev/null", check=False).stdout, "files left behind"
     c.enroll("--ops", "--protect", "/srv/private", "--allow-journal")  # connected again for the next checks
 
 
