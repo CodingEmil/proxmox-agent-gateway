@@ -425,7 +425,8 @@ def check_root_commands(c: Container) -> None:
 def check_file_edit(c: Container) -> None:
     """Change a file with a signature, take it back, and refuse links, locked folders and protected places."""
     c.enroll("--ops", "--protect", "/srv/private")
-    c.root("printf 'workers: 8\\n' > /etc/demo.conf; chmod 640 /etc/demo.conf; chown root:adm /etc/demo.conf; ln -sf /etc/shadow /etc/demo-link; install -d -m 777 /srv/open; echo a > /srv/open/f")
+    c.root("printf 'workers: 8\\n' > /etc/demo.conf; chmod 640 /etc/demo.conf; chown root:adm /etc/demo.conf; ln -sf /etc/shadow /etc/demo-link; install -d -m 777 /srv/writable; echo a > /srv/writable/f")
+    assert c.ai("touch /srv/writable/x").returncode == 0, "test setup: ai-ops must be able to write here"
     edit = {"verb": "file-edit", "path": "/etc/demo.conf", "old": "workers: 8", "new": "workers: 2"}
     assert c.broker(**edit, request_id="c1" * 8)["error"] == "policy_denied", "change without signature"
     # ai-ops cannot read this file, so the preview says nothing about it
@@ -435,10 +436,10 @@ def check_file_edit(c: Container) -> None:
     assert "error" in c.changed(edit, "c1" * 8), "approval used twice"
     c.changed({"verb": "file-undo", "edit": "c1" * 8}, "c2" * 8)
     assert c.root("cat /etc/demo.conf").stdout == "workers: 8\n"
-    for i, path in enumerate(("/etc/demo-link", "/etc/shadow", "/srv/private/f", "/etc/ct-ops-broker/config.json", "/srv/open/f")):
-        res = c.changed({**edit, "path": path, "old": "a", "new": "b"}, f"d{i}" * 8)
-        assert "error" in res, (path, res)
-    c.root("rm -rf /etc/demo.conf /etc/demo-link /srv/open")
+    for i, path in enumerate(("/etc/demo-link", "/etc/shadow", "/srv/private/f", "/etc/ct-ops-broker/config.json", "/srv/writable/f")):
+        res = c.changed({**edit, "path": path, "old": "a", "new": "b"}, f"f{i}" * 8)
+        assert "error" in res and "already exists" not in str(res), (path, res)
+    c.root("rm -rf /etc/demo.conf /etc/demo-link /srv/writable")
 
 
 def check_services(c: Container) -> None:
@@ -485,7 +486,8 @@ def check_remote_uninstall(c: Container) -> None:
     files = {f: base64.b64encode(zlib.compress((ROOT / f).read_bytes())).decode() for f in ("enroll-ct.sh", "ct-ops-broker")}
     job = {"verb": "upgrade", "files": files, "args": ["--uninstall", "--unprotect", "/srv/private"]}
     assert "error" in c.broker(verb="start", job=job, request_id="d1" * 8), "uninstall without signature"
-    assert c.approved(job, "d1" * 8).get("state") == "running"
+    res = c.approved(job, "d1" * 8)
+    assert res.get("state") == "running", res
     wait_for(lambda: c.ssh("broker", "ai-broker", stdin="{}\n").returncode == 255, "the broker removes itself")
     wait_for(lambda: c.root("getent passwd ai-ops ai-broker; ls -d /etc/ct-ops-broker /usr/local/sbin/ct-ops-broker 2>/dev/null",
                             check=False).stdout == "", "nothing left")
