@@ -448,10 +448,14 @@ def check_services(c: Container) -> None:
     res = c.broker(verb="health")
     assert "demo-broken.service" in res["failed_units"] and type(res["oom_kills"]) is int and "error" not in res, res
     c.root("systemctl reset-failed")
-    # The cleanup after a command kills the session manager of ai-ops. This must not look like a crash.
+    # The cleanup after a command kills the session manager of ai-ops. Without our setting that looks like a crash, with it not.
+    unit, conf = "user@49150.service", "/etc/systemd/system/user@49150.service.d/ai-ops.conf"
+    c.root(f"mv {conf} /root/ai-ops.conf; systemctl daemon-reload")
     c.ai("sleep 1")
-    wait_for(lambda: "KILL" in c.root("journalctl -u user@49150 --no-pager -n 20").stdout, "test setup: session manager killed")
-    wait_for(lambda: c.root("systemctl is-active user@49150", check=False).stdout.strip() != "active", "session manager ended")
+    wait_for(lambda: unit in c.broker(verb="health")["failed_units"], "test setup: session manager counts as crashed", 15)
+    c.root(f"mv /root/ai-ops.conf {conf}; systemctl daemon-reload; systemctl reset-failed")
+    c.ai("sleep 1")
+    wait_for(lambda: c.root(f"systemctl is-active {unit}", check=False).stdout.strip() in ("inactive", "failed"), "session manager ended", 15)
     assert c.broker(verb="health")["failed_units"] == []
     c.root("printf '[Service]\\nExecStart=/bin/sleep 900\\n[Install]\\nWantedBy=multi-user.target\\n' > /etc/systemd/system/demo-sleep.service; systemctl daemon-reload")
     for i, (action, state, boot) in enumerate((("enable", "active", "enabled"), ("stop", "inactive", "enabled"), ("start", "active", "enabled"), ("disable", "inactive", "disabled"))):
