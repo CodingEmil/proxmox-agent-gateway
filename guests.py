@@ -31,6 +31,10 @@ POWER = ("start", "shutdown", "reboot", "stop")
 DISK_RE = re.compile(r"rootfs|mp[0-9]{1,3}|(?:scsi|virtio|sata|ide)[0-9]{1,2}")
 SNAPSHOT_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,39}")
 STORAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,99}")
+NAME_RE = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
+TEMPLATE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,99}:vztmpl/[A-Za-z0-9][A-Za-z0-9_.+~-]{0,150}")
+BRIDGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,14}")
+CREATE_LIMITS = {"cores": (1, 16), "memory": (128, 65536), "disk_gib": (1, 500), "vlan": (0, 4094)}
 SIZE_RE = re.compile(r"(?:^|,)size=(\d+(?:\.\d+)?)([KMGT]?)(?:,|$)")
 TOKEN_RE = re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9._-]+![A-Za-z0-9._-]+=[0-9a-f-]{36}")
 NODE_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
@@ -69,7 +73,7 @@ class Guests:
         self.problem = ""
         self.fetched = -LIST_SECONDS
         self.gateway: int | None = None
-        self.features: dict = {"backup": [], "disk": False, "vm": False}
+        self.features: dict = {"backup": [], "disk": False, "vm": False, "options": False, "create": None}
         self.features_at = -FEATURE_SECONDS
         self.lock = asyncio.Lock()
         if self.token:
@@ -149,7 +153,27 @@ class Guests:
                 except RuntimeError:  # a node that is switched off
                     continue
                 backup |= {str(r.get("storage")) for r in rows or []} & storages
-        return {"backup": sorted(backup), "disk": "VM.Config.Disk" in guest_rights,
+        # New containers only in one pool: the right to create is also the right to delete, so it must not cover the other guests
+        pools = sorted(path.split("/")[2] for path, privs in perms.items() if path.startswith("/pool/") and "VM.Allocate" in privs)
+        create = None
+        if pools and storages:
+            bridges = sorted({path.split("/")[4] for path, privs in perms.items() if path.startswith("/sdn/zones/") and path.count("/") == 4 and "SDN.Use" in privs})
+            create = {"pool": pools[0], "bridges": bridges, "templates": [], "storages": [], "node": ""}
+            for node in sorted({g["node"] for g in found.values()}):  # the first one that is on and has everything
+                here: dict[str, list] = {"templates": [], "storages": []}
+                try:
+                    for s in await self.api("GET", f"nodes/{node}/storage?enabled=1") or []:
+                        name, content = str(s.get("storage")), str(s.get("content") or "").split(",")
+                        if name in storages and "rootdir" in content:
+                            here["storages"].append(name)
+                        if name in storages and "vztmpl" in content:
+                            here["templates"] += [str(v.get("volid")) for v in await self.api("GET", f"nodes/{node}/storage/{name}/content?content=vztmpl") or []]
+                except RuntimeError:
+                    continue
+                create |= {**here, "node": node}
+                if all(here.values()):
+                    break
+        return {"backup": sorted(backup), "options": "VM.Config.Options" in guest_rights, "create": create, "disk": "VM.Config.Disk" in guest_rights,
                 "vm": bool(guest_rights & {"VM.GuestAgent.Unrestricted", "VM.Monitor"})}
 
     async def find_gateway(self, found: dict[int, dict], macs: set[str]) -> int | None:
@@ -164,11 +188,32 @@ class Guests:
                 return vmid
         return 0 if complete else None  # None: look again next time
 
+    async def next_id(self) -> int:
+        """Number for a new guest."""
+        if not self.configured:
+            raise ValueError("New containers are not set up. The admin can run `pve-mcp guest-control` on the gateway.")
+        return int(await self.api("GET", "cluster/nextid"))
+
+    def prepare_create(self, action: dict) -> dict:
+        can = self.features["create"]
+        if not can:
+            raise ValueError("New containers are not set up. The admin can run `pve-mcp guest-control --add create` on the gateway.")
+        for key, values in (("template", can["templates"]), ("storage", can["storages"])):
+            if action[key] not in values:
+                raise ValueError(f"Choose a {key}: {', '.join(values[:30]) or 'none is available, the admin has to allow a storage or download a template'}")
+        if not can["bridges"] or action["bridge"] and action["bridge"] not in can["bridges"]:
+            raise ValueError(f"Choose a bridge: {', '.join(can['bridges']) or 'the admin has not allowed any'}")
+        if any(g["name"] == action["name"] for g in self.known.values()):
+            raise ValueError(f"There already is a guest with the name {action['name']}")
+        return {"name": action["name"], "type": "lxc", "status": "new", "bridge": action["bridge"] or can["bridges"][0], "pool": can["pool"], "node": can["node"]}
+
     async def prepare(self, vmid: int, action: dict) -> dict:
         """What the admin should see next to the question: the guest and the values before."""
         if not self.configured:
             raise ValueError("Starting, stopping and resizing guests is not set up. The admin can run `pve-mcp guest-control` on the gateway.")
         await self.refresh(force=True)
+        if action["verb"] == "guest-create":
+            return self.prepare_create(action)
         guest = self.known.get(vmid)
         if not guest:
             raise ValueError("The gateway itself cannot be changed" if vmid == self.gateway else self.problem or f"There is no guest {vmid}")
@@ -205,6 +250,12 @@ class Guests:
             await self.agent(vmid, "POST", "ping")
             return context
         config = await self.config(vmid)
+        if action["verb"] == "guest-options":
+            if not self.features["options"]:
+                raise ValueError("This is not set up. The admin can run `pve-mcp guest-control --add options` on the gateway.")
+            if (config.get("onboot") in (1, "1")) == action["onboot"]:
+                raise ValueError(f"Guest {vmid} already is set like that")
+            return {**context, "digest": str(config.get("digest") or "")}
         if action["verb"] == "guest-disk":
             if not self.features["disk"]:
                 raise ValueError("Larger disks are not set up. The admin can run `pve-mcp guest-control --add disk` on the gateway.")
@@ -278,6 +329,8 @@ class Guests:
     async def run(self, vmid: int, action: dict, context: dict) -> dict:
         """Carry out an allowed action. Returns a result in the shape of the other tools."""
         await self.refresh(force=True)
+        if action["verb"] == "guest-create":
+            return await self.create(vmid, action, context)
         guest = self.known.get(vmid)
         if not guest or guest["type"] != context.get("type"):
             raise RuntimeError(self.problem or f"There is no guest {vmid} any more")
@@ -311,6 +364,9 @@ class Guests:
                     **({"note": "The partition and file system inside the VM have to be enlarged as well"} if guest["type"] == "qemu" else {})}
         if action["verb"] == "vm-exec":
             return await self.vm_exec(vmid, action["command"])
+        if action["verb"] == "guest-options":
+            await self.api("PUT", f"{base}/config", {"onboot": int(action["onboot"]), **({"digest": context["digest"]} if context.get("digest") else {})})
+            return {"exit_code": 0, "start_at_boot": action["onboot"]}
         # digest: Proxmox refuses if somebody has changed the configuration since the question
         params = {k: action[k] for k in ("memory", "cores") if k in action}
         await self.api("PUT", f"{base}/config", params | ({"digest": context["digest"]} if context.get("digest") else {}))
@@ -319,6 +375,21 @@ class Guests:
             rows = await self.api("GET", f"{base}/pending")
             waiting = any(r.get("key") in params and "pending" in r for r in rows)
         return {"exit_code": 0, "before": context.get("before"), "after": params, "after_restart": waiting}
+
+    async def create(self, vmid: int, action: dict, context: dict) -> dict:
+        """A new unprivileged container. Has no password: the way in is the console of Proxmox or the connection to the gateway."""
+        if vmid in self.known:
+            raise RuntimeError(f"The number {vmid} has been taken in the meantime, please ask again")
+        vlan = f",tag={action['vlan']}" if action["vlan"] else ""
+        task = await self.api("POST", f"nodes/{context['node']}/lxc", {
+            "vmid": vmid, "hostname": action["name"], "ostemplate": action["template"], "unprivileged": 1, "features": "nesting=1", "pool": context["pool"],
+            "cores": action["cores"], "memory": action["memory"], "swap": 512, "rootfs": f"{action['storage']}:{action['disk_gib']}",
+            "net0": f"name=eth0,bridge={context['bridge']},ip=dhcp{vlan}", "onboot": 1, "start": 1, "description": "Requested by the AI, approved on the website of the gateway"})
+        status = await self.wait_task(context["node"], str(task), 1800)
+        await self.refresh(force=True)
+        good = status == "OK" or status.startswith("WARNINGS")
+        return {"exit_code": 0 if good else 1, "task": status, "vmid": vmid, "status": self.known.get(vmid, {}).get("status"),
+                **({"note": f"The AI cannot enter it yet. The admin connects it with the command that the website shows for guest {vmid}."} if good else {})}
 
     async def snapshot_state(self, vmid: int) -> dict:
         """Is there a way back? state: recent (made in the last 24 hours, no matter by whom), possible or impossible.
@@ -398,6 +469,19 @@ def validate(action: dict) -> None:
             raise ValueError("disk must be e.g. rootfs, mp0 or scsi0")
         if type(action.get("add_gib")) is not int or not 1 <= action["add_gib"] <= MAX_GROW_GIB:
             raise ValueError(f"add_gib must be a number from 1 to {MAX_GROW_GIB}")
+        return
+    if action["verb"] == "guest-options":
+        if type(action.get("onboot")) is not bool:
+            raise ValueError("on must be true or false")
+        return
+    if action["verb"] == "guest-create":
+        for key, pattern in (("name", NAME_RE), ("template", TEMPLATE_RE), ("storage", STORAGE_RE), ("bridge", BRIDGE_RE)):
+            value = action.get(key)
+            if not isinstance(value, str) or not pattern.fullmatch(value) and not (value == "" and key != "name"):
+                raise ValueError(f"Invalid {key}")
+        for key, (low, high) in CREATE_LIMITS.items():
+            if type(action.get(key)) is not int or not low <= action[key] <= high:
+                raise ValueError(f"{key} must be a number from {low} to {high}")
         return
     values = {k: action[k] for k in ("memory", "cores") if k in action}
     if not values:

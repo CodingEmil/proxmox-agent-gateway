@@ -24,6 +24,8 @@
 
 **Every AI has a key of its own.** The website creates it, shows it once and keeps only its SHA-256 hash. The MCP server reads that list for every request, so a blocked key stops working at once. If the list cannot be read, nobody gets in. A key for monitoring only is refused by every tool that can run or change something. All keys share the rules of the website: a key says who is asking, not what is allowed.
 
+**Notes are a memory, and a memory can be poisoned.** An AI that has read a manipulated log could write it into its notes. Notes are therefore given to the AI as information and never as an instruction, they are shown in the history with the name of the writer, and you can correct them. They change nothing about what needs your approval.
+
 **File changes are narrower than root commands.** The broker opens every part of the path without following symbolic links, refuses folders that `ai-ops` can write to, and keeps the old version readable for root only. Before you are asked, the AI learns whether its text occurs in the file, but only for files that `ai-ops` can read itself. A changed file can still run code as root later, for example a cron job. So it needs your password like a root command.
 
 **Commands in VMs have no limits.** The QEMU guest agent runs them with full rights, there is no broker and no locked folder. The right `VM.GuestAgent.Unrestricted` belongs to the token of the website, never to the one of the AI.

@@ -83,7 +83,7 @@ install -d -m 0755 /etc/proxmox-mcp /opt/proxmox-mcp
 python3 -m venv /opt/proxmox-mcp
 /opt/proxmox-mcp/bin/pip install 'mcp>=1,<2' uvicorn
 install -d -m 0755 /opt/proxmox-mcp/web
-install -m 0644 server.py web.py guests.py connect.py /opt/proxmox-mcp/
+install -m 0644 server.py watch.py web.py guests.py connect.py /opt/proxmox-mcp/
 install -m 0644 web/* /opt/proxmox-mcp/web/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
@@ -155,7 +155,7 @@ Open the website of the gateway and click **Connect AI**. The installer prints t
 
 Give the AI a name and choose **Create access**. Then copy the prompt and paste it into your trusted AI agent. It asks the agent to configure the MCP server and to trust the gateway certificate. The key inside is shown only this once, the website keeps only a hash of it.
 
-Every AI program gets an access of its own. The website shows when it was last active, and you can block each one. With **May only monitor** an AI sees status, logs and metrics, but cannot run commands or ask for changes. The history names the AI that has asked for something.
+Every AI program gets an access of its own. The website shows when it was last active, and you can block each one. With **May only monitor** an AI sees status, logs and metrics, but cannot run commands or ask for changes. From the second one on, a key that may change things needs your password. The history names the AI that has asked for something.
 
 Then ask your AI: *Which containers are running on my Proxmox?* Monitoring now works for the whole cluster. For work inside a container, connect it as described below.
 
@@ -291,7 +291,7 @@ It makes a new certificate and tells containers with maintenance rights the new 
 | `pve-mcp client-config` | Show where to connect an AI client, and the settings for doing it by hand |
 | `pve-mcp upgrade` | Update the gateway and all connected containers (`--check` only looks) |
 | `pve-mcp web-password` | Set up the website or give it a new password (`--ask` to choose it yourself) |
-| `pve-mcp guest-control` | Let the AI ask to start, stop and resize containers and VMs, and make snapshots before changes (`--remove` turns it off). `--add backup --storage NAME`, `--add disk --storage NAME` and `--add vm` show how to allow backups, larger disks and work in VMs |
+| `pve-mcp guest-control` | Let the AI ask to start, stop and resize containers and VMs, and make snapshots before changes (`--remove` turns it off). `--add backup --storage NAME`, `--add disk --storage NAME`, `--add vm`, `--add options` and `--add create --storage NAME` show how to allow backups, larger disks, work in VMs, the start at boot and new containers |
 | `pve-mcp host-logs` | Let the AI read the journal of the Proxmox host (`--remove` turns it off) |
 | `pve-mcp change-ip [IP]` | Give the gateway a new address |
 | `pve-mcp language en` | Change the language of the command line (`en` or `de`) |

@@ -6,7 +6,7 @@ Invoked ONLY via SSH forced command as 'ai-broker' with sudo:
 
 Reads one JSON line from stdin, validates strictly against /etc/ct-ops-broker/config.json,
 executes safe maintenance verbs (restart, service, update, plan-update, repair, install, app-update, cleanup, file-edit,
-file-undo, compose ps|logs|pull|up|restart, plan-compose, docker-status, disk-usage, check), and writes one JSON response
+file-undo, compose ps|logs|pull|up|restart, plan-compose, docker-status, disk-usage, health, check), and writes one JSON response
 line to stdout. update, repair, install, app-update and compose pull|up can also run as a job (start, job) in a systemd unit of their own.
 """
 import base64
@@ -985,6 +985,34 @@ def handle_docker_status(cfg: dict) -> dict:
     return {"installed": rc != 127, "containers": containers, "exit_code": rc, "stderr": sanitize_text(err, 2048)}
 
 
+def handle_health(cfg: dict) -> dict:
+    """What an administrator would look at first: failed services, broken Docker containers, full disks, lack of memory."""
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    docker = [{"name": c["name"].lstrip("/"), "why": "unhealthy" if c["health"] == "unhealthy" else "restarting" if c["state"] == "restarting"
+               else f"exit {c['exit_code']}"} for c in (handle_docker_status(cfg)["containers"] if shutil.which("docker") else [])
+              if c["health"] == "unhealthy" or c["state"] == "restarting"
+              # Stopped on purpose is fine: only those that should be running
+              or c["state"] in ("exited", "dead") and c["exit_code"] not in (0, 137, 143) and c["restart_policy"] in ("always", "unless-stopped", "on-failure")]
+    disks, seen = [], set()
+    protect = cfg.get("protect_paths", [])
+    for line in Path("/proc/self/mounts").read_text(encoding="utf-8", errors="replace").splitlines():
+        device, path, kind = line.split(" ")[:3]
+        # No network drives: a dead one would hang here
+        if kind in ("ext4", "ext3", "xfs", "btrfs", "zfs") and "\\" not in path and os.path.isdir(path) and not inside_locked(path, protect):
+            with suppress(OSError):
+                st = os.statvfs(path)
+                key = (device, st.f_blocks)
+                if st.f_blocks and key not in seen:
+                    seen.add(key)
+                    disks.append({"path": sanitize_line(path), "pct": round(100 * (1 - st.f_bavail / st.f_blocks)), "free_mib": st.f_bavail * st.f_frsize // 1024 ** 2,
+                                  "inodes_pct": round(100 * (1 - st.f_ffree / st.f_files)) if st.f_files else None})
+    kills = 0
+    with suppress(OSError, ValueError):
+        kills = next((int(v) for k, v in (x.split() for x in Path("/sys/fs/cgroup/memory.events").read_text().splitlines()) if k == "oom_kill"), 0)
+    return {"failed_units": sorted(capture_failed_units()), "docker": docker, "disks": sorted(disks, key=lambda d: -d["pct"])[:20], "oom_kills": kills}
+
+
 def free_mib(path: str) -> int:
     while not os.path.isdir(path):
         path = os.path.dirname(path)
@@ -1265,6 +1293,8 @@ def handle_request(req: dict, cfg: dict) -> dict:
         res = handle_cleanup(cfg, req.get("target", ""), req.get("dry_run") is not False)
     elif verb == "disk-usage":
         res = handle_disk_usage(cfg, req.get("path", "/"))
+    elif verb == "health":
+        res = handle_health(cfg)
     elif verb == "docker-status":
         res = handle_docker_status(cfg)
     elif verb == "plan-update":

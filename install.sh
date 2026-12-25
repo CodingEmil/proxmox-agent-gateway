@@ -16,7 +16,7 @@ export LC_ALL=C.UTF-8
 REPO=CodingEmil/proxmox-agent-gateway
 REF="${PVE_MCP_REF:-master}"   # set by newest_release
 TARBALL="https://codeload.github.com/$REPO/tar.gz/$REF"
-FILES=(server.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer
+FILES=(server.py watch.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer
   web.py guests.py connect.py web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 proxmox-mcp-web.service)
 API_USER=ai-agent@pve
 CONTROL_USER=ai-control@pve
@@ -176,7 +176,7 @@ python3 -m venv /opt/proxmox-mcp
 /opt/proxmox-mcp/bin/pip install -q "mcp>=1,<2" uvicorn
 cd /root/proxmox-mcp-src
 install -d -m 0755 /opt/proxmox-mcp/web
-install -m 0644 server.py web.py guests.py connect.py /opt/proxmox-mcp/
+install -m 0644 server.py watch.py web.py guests.py connect.py /opt/proxmox-mcp/
 install -m 0644 web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 /opt/proxmox-mcp/web/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
@@ -379,7 +379,7 @@ uninstall() {
       pveum user delete "$user"
       if [[ "$user" == "$CONTROL_USER" ]]; then
         pveum role delete "$CONTROL_ROLE"
-        for role in AIGuestBackup AIGuestDisk AIGuestAgent; do pveum role delete "$role" >/dev/null 2>&1 || true; done
+        for role in AIGuestBackup AIGuestDisk AIGuestAgent AIGuestOptions AIGuestCreate; do pveum role delete "$role" >/dev/null 2>&1 || true; done
       fi
       [[ "$user" != "$API_USER" ]] || pveum role delete "$LOGS_ROLE" >/dev/null 2>&1 || true
     fi

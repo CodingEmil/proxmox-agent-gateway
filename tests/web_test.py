@@ -88,6 +88,7 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
     writes: list[tuple] = []
     snapshots: dict[int, list] = {105: [], 121: []}
     fail_task = ""
+    create = False
     extras = False  # rights that the admin adds later
 
     def answer(self, data, status: int = 200, reason: str = "") -> None:
@@ -107,11 +108,22 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
         if path == "cluster/resources?type=vm":
             return self.answer({"data": [{"vmid": v, "node": g.get("node", "pve"), **{k: x for k, x in g.items() if k not in ("config", "node", "no_snapshots")}} for v, g in self.guests.items()]})
         if path == "access/permissions":
-            more = {"VM.Backup": 1, "VM.Config.Disk": 1, "VM.GuestAgent.Unrestricted": 1} if self.extras else {}
-            return self.answer({"data": {"/vms": {"VM.Audit": 1, **more}, **({"/storage/backups": {"Datastore.AllocateSpace": 1}, "/storage/local-lvm": {"Datastore.AllocateSpace": 1}} if self.extras else {})}})
+            more = {"VM.Backup": 1, "VM.Config.Disk": 1, "VM.GuestAgent.Unrestricted": 1, "VM.Config.Options": 1} if self.extras else {}
+            pool = {"/pool/ai": {"VM.Allocate": 1}, "/sdn/zones/localnetwork/vmbr0": {"SDN.Use": 1}} if self.create else {}
+            return self.answer({"data": {**pool, "/vms": {"VM.Audit": 1, **more}, **({"/storage/backups": {"Datastore.AllocateSpace": 1}, "/storage/local-lvm": {"Datastore.AllocateSpace": 1}} if self.extras else {})}})
         parts = path.split("/")
         if path == "nodes/pve/storage?content=backup&enabled=1":
             return self.answer({"data": [{"storage": "backups"}, {"storage": "not-allowed"}]})
+        if path == "cluster/nextid":
+            return self.answer({"data": "131"})
+        if path == "nodes/pve/storage?enabled=1":
+            return self.answer({"data": [{"storage": "backups", "content": "backup,vztmpl"}, {"storage": "local-lvm", "content": "rootdir,images"}, {"storage": "not-allowed", "content": "rootdir,vztmpl"}]})
+        if path == "nodes/pve/storage/backups/content?content=vztmpl":
+            return self.answer({"data": [{"volid": "backups:vztmpl/debian-13.tar.zst"}]})
+        if path == "nodes/pve/lxc":
+            FakeProxmox.writes.append((self.command, path, params))
+            self.guests[int(params["vmid"])] = {"type": "lxc", "name": params["hostname"], "status": "running", "config": {}}
+            return self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
         if parts[2] == "storage":
             return self.answer({"data": {"avail": 50 * 1024 ** 3}})
         if parts[2] == "vzdump":
@@ -762,10 +774,11 @@ def test_old_database() -> None:
 def test_clients(b: Browser) -> None:
     """Every AI has a key of its own, which the page shows once."""
     assert Browser().post("/api/clients", name="x") == (401, "login")
-    assert b.call("/api/clients", {"name": " "})[0] == 400
+    assert b.post("/api/clients", name="x") == (403, "password_wrong"), "a monitoring AI must not get more through the browser"
+    assert b.call("/api/clients", {"name": " ", "read_only": True})[0] == 400
     shared = b"Bearer " + b"b" * 64
     assert server.identify(shared) == {} and server.identify(b"") is None and server.identify(b"Bearer x") is None
-    prompts = {lang: b.call("/api/clients", {"name": f"Claude {lang}", "lang": lang, "read_only": lang == "en"})[1] for lang in ("de", "en")}
+    prompts = {lang: b.call("/api/clients", {"name": f"Claude {lang}", "lang": lang, "read_only": lang == "en", "password": PASSWORD})[1] for lang in ("de", "en")}
     for made in prompts.values():
         assert made["secret"] in made["prompt"] and (CONFIG / "mcp-ca.crt").read_text().strip() in made["prompt"] and connect.CA_FILE in made["prompt"]
         assert "b" * 64 not in made["prompt"] and made["secret"] not in (STATE / "clients.json").read_text() + str(b.call("/api/state")[1])
@@ -854,6 +867,147 @@ def test_session() -> None:
         assert sessions.valid(token, active=False)
         now[0] += 20
         assert not sessions.valid(token)
+
+
+def test_problems(b: Browser) -> None:
+    """What the gateway finds by itself reaches the admin once, and the AI in words."""
+    def report(group: str, *items) -> None:
+        server.ask_website("problems", group=group, items=list(items))
+
+    full, updates = server.watch.problem("storage_full", "nas", name="nas", pct=91), server.watch.problem("host_updates", "pve", node="pve", count=3)
+    PUSHED.clear()
+    b.post("/api/notify", on=True, lang="de")
+    report("cluster", full)
+    wait_for(lambda: PUSHED, "message about a problem")
+    assert "Problem" in PUSHED[0]["message"] and "nas" not in str(PUSHED) and PUSHED[0]["click"].endswith("/#/problems"), PUSHED
+    report("hosts", updates)
+    report("cluster", {**full, "params": {"name": "nas", "pct": 93}}, server.watch.problem("backup_none", "110", 110))
+    time.sleep(0.4)
+    assert len(PUSHED) == 1, "not a message for each problem"
+    shown = b.call("/api/state")[1]["problems"]
+    assert [p["code"] for p in shown] == ["backup_none", "storage_full", "host_updates"] and shown[1]["params"]["pct"] == 93, shown
+    said = server.get_open_problems()
+    assert "Storage nas is 93 % full" in [p["problem"] for p in said["problems"]] and said["waiting_for_the_user"] == 0, said
+    assert b.post("/api/ignore", key="backup_none:110", on=True) == (200, None)
+    said = server.get_open_problems()
+    assert said["ignored_by_admin"] == 1 and "110" not in str(said["problems"])
+    report("cluster")
+    assert [p["code"] for p in b.call("/api/state")[1]["problems"]] == ["host_updates"], "other groups stay"
+    events = [(i["verb"], i["detail"]["code"]) for i in b.call("/api/history")[1]["items"] if i.get("kind") == "problem"]
+    assert events[:3] == [("problem-gone", "storage_full"), ("problem", "backup_none"), ("problem", "storage_full")], events
+    # Switched off with the consent of the admin is no surprise
+    FakeProxmox.guests[110]["status"] = "running"
+    allow(b, server.guest_power(110, "shutdown", "x"), 110)
+    report("cluster", server.watch.problem("guest_down", "110", 110), server.watch.problem("guest_down", "121", 121))
+    assert [p["vmid"] for p in b.call("/api/state")[1]["problems"] if p["code"] == "guest_down"] == [121]
+    FakeProxmox.guests[110]["status"] = "running"
+    for bad in ({"key": 1}, {**full, "code": "X y"}, {**full, "level": "bad"}, {**full, "params": {"x": "y" * 3000}}, {**full, "vmid": "1"}):
+        denied(report, "cluster", bad)
+    report("cluster")
+    report("hosts")
+    assert b.post("/api/notify", quiet=True) == (200, None) and b.call("/api/state")[1]["notify"]["quiet"]
+    b.post("/api/notify", quiet=False)
+    b.post("/api/notify", on=False)
+
+
+def test_apps(b: Browser) -> None:
+    """Addresses that the admin wants to be watched. The AI cannot add one."""
+    for url in ("http://192.0.2.20:2283", "https://photos.example.lan/login?x=1", "tcp://192.0.2.20:1883"):
+        assert b.post("/api/apps", name="App", url=url) == (200, None), url
+    for url in ("", "file:///etc/passwd", "http://a b", "tcp://x", "http://x\r\nHost: y", "gopher://x:1", "http://user:pw@x/"):
+        assert b.post("/api/apps", name="App", url=url) == (400, "invalid"), url
+    apps = server.ask_website("apps")["apps"]
+    assert len(apps) == 3
+    server.ask_website("problems", group="apps", items=[server.watch.problem("app_down", str(apps[0]["id"]), name="App", url=apps[0]["url"], why="timeout")])
+    assert "does not answer" in server.get_open_problems()["problems"][0]["problem"]
+    for app in apps:
+        assert b.post("/api/apps", remove=app["id"]) == (200, None)
+    state = b.call("/api/state")[1]
+    assert not state["apps"] and not state["problems"], "a removed app has no problem"
+    # The check itself: any answer below 500 is fine, a server of its own certificate too
+    ok = server.watch.app_error
+    assert ok(f"http://127.0.0.1:{ntfy.server_port}/") == "HTTP 501" and ok(f"https://127.0.0.1:{proxmox.server_port}/api2/json/x") == ""
+    assert ok(f"tcp://127.0.0.1:{ntfy.server_port}") == "" and ok(f"tcp://127.0.0.1:{free_port()}") == "ConnectionRefusedError" and ok("http://127.0.0.1:99999/")
+
+
+def test_notes(b: Browser) -> None:
+    """Knowledge that stays between sessions. The AI writes it, the admin sees and corrects it."""
+    assert server.get_notes(105)["text"] == ""
+    server.save_notes(105, "Immich, photos of the family.\nPassword: hunter2\u202e")
+    note = server.get_notes(105)
+    assert "photos" in note["text"] and "hunter2" not in note["text"] and "\u202e" not in note["text"] and note["written_by"] == "AI", note
+    assert b.call("/api/notes/105", {"text": "Immich. Never update on Mondays."})[0] == 200
+    assert server.get_notes(105) | {"ts": 0} == {"vmid": 105, "text": "Immich. Never update on Mondays.", "written_by": "admin", "ts": 0}
+    server.save_notes(0, "One server.")
+    assert server.get_open_problems()["notes_exist_for"] == [0, 105] and set(b.call("/api/state")[1]["noted"]) == {"0", "105"}
+    denied(server.save_notes, 777, "unknown guest")
+    denied(server.save_notes, 105, "x" * 4001)
+    assert b.call("/api/notes/105", {"text": 5})[0] == 400 and Browser().call("/api/notes/105")[0] == 401
+    assert [i["verb"] for i in b.call("/api/history?view=changes")[1]["items"] if i["type"] == "event"][:3] == ["note"] * 3
+
+
+def test_maintenance(b: Browser) -> None:
+    """System updates at a fixed time: one container after the other, signed like everything else, also across a restart."""
+    module = load("web_plan", ROOT / "web.py")
+    assert b.post("/api/maintenance", on=True, day=8, hour=4) == (400, "invalid") and b.post("/api/maintenance", on=True, day=7, hour=4) == (200, None)
+    assert b.call("/api/state")[1]["maintenance"]["guests"] == [105, 121]
+    assert server.get_open_problems()["automatic_updates"] == {"on": True, "day": 7, "hour": 4}
+    b.post("/api/maintenance", on=False, day=7, hour=4)
+
+    async def run() -> None:
+        with mock.patch.object(module, "STATE", TMP), mock.patch.object(module, "CONFIG", CONFIG):
+            path = TMP / "plan.sqlite"
+            store = module.Store(path, b"x", guests.Guests("", CONFIG / "pve.pem"))
+            store.setting("maintenance", json.dumps({"on": True, "day": 2, "hour": 4}))
+            store.set_modes(121, {"restart": "ask"})
+            wednesday = time.struct_time((2026, 12, 23, 4, 10, 0, 2, 357, 0))
+
+            def waiting() -> list:
+                return [(r["vmid"], r["action"], r["context"]) for r in store.by_state("approved")]
+            for other in (time.struct_time((2026, 12, 23, 5, 0, 0, 2, 357, 0)), time.struct_time((2026, 12, 24, 4, 0, 0, 3, 358, 0))):
+                await store.maintenance_step(other)
+                assert not waiting(), "wrong time"
+            await store.maintenance_step(wednesday)
+            await store.maintenance_step(wednesday)
+            assert waiting() == [(105, {"verb": "update"}, {"plan": True})], "one after the other"
+            claimed = store.claim()
+            store.finish(claimed["id"], True, {"exit_code": 0})
+            store = module.Store(path, b"x", guests.Guests("", CONFIG / "pve.pem"))  # restart in between
+            await store.maintenance_step(wednesday)
+            assert [w[0] for w in waiting()] == [121]
+            store.finish(store.claim()["id"], False, {"error": "x"})
+            await store.maintenance_step(wednesday)
+            done = store.history("important")["items"][0]
+            assert done["verb"] == "maintenance" and done["detail"] == {"ok": 1, "failed": 1} and not done["ok"], done
+            await store.maintenance_step(wednesday)
+            assert not waiting(), "once a day"
+    asyncio.run(run())
+
+
+def test_create(b: Browser) -> None:
+    """New containers only in their own pool, from what the admin has allowed."""
+    denied(server.create_container, "new-app", "local:vztmpl/debian-13.tar.zst", "local-lvm", "x")
+    FakeProxmox.extras, FakeProxmox.create = True, True
+    said = denied(server.create_container, "new-app", "", "", "x")
+    assert "local-lvm" not in said and "backups:vztmpl/debian-13.tar.zst" in said, said
+    args = ("new-app", "backups:vztmpl/debian-13.tar.zst", "local-lvm", "Für Paperless")
+    assert "local-lvm" in denied(server.create_container, "new-app", args[1], "", "x") and "vmbr0" in denied(server.create_container, *args, bridge="vmbr9")
+    for bad in ({"cores": 99}, {"memory_mib": 1}, {"disk_gib": 9999}, {"vlan": 5000}):
+        denied(server.create_container, *args, **bad)
+    denied(server.create_container, "immich", *args[1:])
+    denied(server.create_container, "a b;c", *args[1:])
+    res = server.create_container(*args, vlan=20)
+    row = pending(b)
+    assert res["vmid"] == row["vmid"] == 131 and row["context"]["bridge"] == "vmbr0" and row["category"] == "create", (res, row)
+    done = allow(b, res, 131)
+    sent = FakeProxmox.writes[-1][2]
+    assert sent["unprivileged"] == "1" and sent["pool"] == "ai" and sent["net0"] == "name=eth0,bridge=vmbr0,ip=dhcp,tag=20" and "password" not in sent, sent
+    assert done["vmid"] == 131 and "connects it" in done["note"] and any(g["vmid"] == 131 for g in b.call("/api/state")[1]["guests"]), done
+    assert b.post("/api/rule", vmid=0, category="create", mode="auto", password=PASSWORD) == (400, "invalid")
+    allow(b, server.set_start_at_boot(110, True, "x"), 110)
+    assert FakeProxmox.writes[-1][2]["onboot"] == "1" and "already" in denied(server.set_start_at_boot, 110, True, "x")
+    FakeProxmox.guests.pop(131)
+    FakeProxmox.writes.clear()
 
 
 def test_freeze(b: Browser) -> None:

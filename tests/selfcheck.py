@@ -501,6 +501,15 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
                               ("ai-ops systemd-journal", deny_logs_cfg, False), ("ai-ops adm", {}, False)):
         with mock.patch.object(br, "run_cmd", return_value=(0, groups, "")):
             assert br.handle_check({**cfg, "compose": {}})["ok"] is good, (groups, cfg)
+    # What an administrator looks at first. Containers that were stopped on purpose are no problem
+    ps = [{"name": "/ok", "health": None, "state": "running", "exit_code": 0, "restart_policy": "always"}, {"name": "/sick", "health": "unhealthy", "state": "running", "exit_code": 0, "restart_policy": "no"},
+          {"name": "/crashed", "health": None, "state": "exited", "exit_code": 1, "restart_policy": "unless-stopped"}, {"name": "/job", "health": None, "state": "exited", "exit_code": 1, "restart_policy": "no"},
+          {"name": "/stopped", "health": None, "state": "exited", "exit_code": 137, "restart_policy": "always"}]
+    with mock.patch.multiple(br, handle_docker_status=lambda cfg: {"containers": ps}, capture_failed_units=lambda: {"b.service", "a.service"}), \
+            mock.patch.object(br.shutil, "which", lambda name: "/usr/bin/docker"):
+        res = br.handle_request({"verb": "health"}, ops_cfg)
+    assert res["failed_units"] == ["a.service", "b.service"] and res["docker"] == [{"name": "sick", "why": "unhealthy"}, {"name": "crashed", "why": "exit 1"}], res
+    assert all(0 <= d["pct"] <= 100 for d in res["disks"]) and type(res["oom_kills"]) is int
     print("[PASS] 12d. Cleanup previews by default, never volumes. Policy check accepts the journal group only with consent")
 
 
@@ -1288,6 +1297,78 @@ def run_host_tests():
     print("[PASS] 27. Host journal permission denial, time bounds, paging, filtering and redaction")
 
 
+def run_watch_test():
+    """The gateway looks for problems by itself: finds them, stays quiet about restarts, and never forgets one because Proxmox was away."""
+    sys.path.insert(0, str(ROOT))
+    import watch
+    now, gib = time.time(), 1024 ** 3
+    guests = [{"type": "lxc", "vmid": 105, "node": "pve", "status": "running", "disk": 9.5 * gib, "maxdisk": 10 * gib},
+              {"type": "qemu", "vmid": 300, "node": "pve", "status": "running", "disk": 0, "maxdisk": 10 * gib},
+              {"type": "lxc", "vmid": 900, "node": "pve", "status": "stopped", "template": 1}]
+    storage = {"type": "storage", "storage": "nas", "shared": 1, "status": "available", "disk": 96, "maxdisk": 100}
+    api = {
+        "cluster/resources": [*guests, {"type": "node", "node": "pve", "status": "online"}, {"type": "node", "node": "old", "status": "offline"}, storage, {**storage, "node": "old"}],
+        "cluster/resources?type=vm": guests, "nodes": [{"node": "pve", "status": "online"}, {"node": "old", "status": "offline"}],
+        "nodes/pve/status": {"rootfs": {"used": 90, "total": 100}, "memory": {"used": 50, "total": 100}},
+        "nodes/pve/services": [{"service": "pvestatd", "state": "dead", "unit-state": "enabled"}, {"service": "corosync", "state": "dead", "unit-state": "enabled"}, {"service": "pveproxy", "state": "running"}],
+        "nodes/pve/disks/list": [{"devpath": "/dev/sda", "health": "FAILED!", "wearout": 5}, {"devpath": "/dev/sdb", "health": "PASSED", "wearout": "N/A"}],
+        "nodes/pve/disks/zfs": [{"name": "tank", "health": "DEGRADED"}, {"name": "rpool", "health": "ONLINE"}],
+        "nodes/pve/certificates/info": [{"filename": "/etc/pve/pve-root-ca.pem", "notafter": 1}, {"filename": "/x/pve-ssl.pem", "notafter": now + 5 * 86400}],
+        "nodes/pve/apt/update": [{"Package": "a"}, {"Package": "b"}],
+        "nodes/pve/apt/versions": [{"Package": "proxmox-ve", "CurrentState": "Installed", "RunningKernel": "6.8.12-4-pve"}, {"Package": "proxmox-kernel-6.8", "CurrentState": "Installed"},
+                                   {"Package": "proxmox-kernel-6.8.12-9-pve-signed", "CurrentState": "Installed"}, {"Package": "proxmox-kernel-6.8.12-4-pve-signed", "CurrentState": "Installed"}],
+        "nodes/pve/lxc/105/config": {"onboot": 1}, "nodes/pve/qemu/300/config": {}, "nodes/pve/qemu/300/snapshot": [{"name": "current"}],
+        "nodes/pve/lxc/105/snapshot": [{"name": "before-update", "snaptime": now - 40 * 86400}, {"name": "current"}],
+    }
+
+    def fetch(path):
+        if path not in api:
+            raise RuntimeError("Proxmox HTTP 403")
+        return api[path]
+    backup = {"storages_checked": 1, "errors": [], "jobs": [{"id": "x"}], "not_backed_up": [{"vmid": 300}, {"vmid": 999}],
+              "latest_backups": {"105": {"age_hours": 24 * 20}, "300": {"age_hours": 999}, "777": {"age_hours": 9999}},
+              "recent_backups": [{"node": "pve", "status": "warning_or_error", "starttime": now - 100, "upid": "UPID:x"}, {"node": "pve", "status": "OK", "starttime": now - 90000}]}
+    health = {"failed_units": ["nginx.service"], "docker": [{"name": "app", "why": "unhealthy"}], "disks": [{"path": "/data", "pct": 93}, {"path": "/", "pct": 20}], "oom_kills": 2}
+    reports, frozen = {}, [False]
+    w = watch.Watcher(fetch, lambda: {"containers": {"105": {"access": "ops"}, "110": {"access": "unprivileged"}, "120": {"access": "ops"}}}, lambda vmid: health,
+                      lambda: backup, lambda: {"problems": [{"store": "s", "ns": "", "group": "ct/105", "issues": ["verify_failed"]}]}, reports.__setitem__, lambda: frozen[0])
+
+    def keys(group):
+        return {p["key"] for p in reports[group]}
+    assert w.check_all() == [], "every group works"
+    assert keys("cluster") == {"node_offline:old", "storage_full:nas", "guest_disk:105"}, reports["cluster"]
+    assert {p["code"]: p["level"] for p in reports["cluster"]}["storage_full"] == "critical"
+    assert {p["code"] for p in reports["hosts"]} == {"host_disk", "host_service", "disk_health", "disk_worn", "zfs", "cert", "host_updates", "host_reboot"}, reports["hosts"]
+    assert next(p for p in reports["hosts"] if p["code"] == "host_reboot")["params"] == {"node": "pve", "running": "6.8.12-4-pve", "installed": "6.8.12-9-pve"}
+    assert keys("backups") == {"backup_none:300", "backup_old:105", "backup_failed:pve", "pbs_verify:s//ct/105"}, reports["backups"]
+    assert keys("containers") == {"ct_units:105", "ct_docker:105", "ct_disk:105/data", "ct_oom:105"} and keys("snapshots") == {"snapshot_old:105"}
+    assert all("{" not in watch.text_of(p) for found in reports.values() for p in found), "every text gets its values"
+    # A guest that restarts is no problem, one that stays away is
+    guests[0]["status"] = "stopped"
+    w.check("cluster")
+    assert "guest_down:105" not in keys("cluster")
+    w.check("cluster")
+    assert "guest_down:105" in keys("cluster")
+    # A value around the limit does not come and go
+    guests[0].update(status="running", disk=8.9 * gib)
+    w.check("cluster")
+    storage["disk"] = 83
+    api["cluster/resources"] = [storage]
+    w.check("cluster")
+    assert keys("cluster") == {"storage_full:nas"}
+    storage["disk"] = 81
+    w.check("cluster")
+    assert keys("cluster") == set()
+    # Proxmox is away, or the emergency stop is on: say nothing instead of "all solved"
+    reports.clear()
+    frozen[0] = True
+    w.asked_at = -100
+    del api["nodes"], api["cluster/resources"]
+    assert w.check_all() == ["cluster", "hosts", "containers"] and set(reports) == {"snapshots", "backups", "apps"}, reports
+    assert watch.reboot_needed([]) is None and watch.text_of({"code": "from_the_future", "params": {}}) == "from_the_future"
+    print("[PASS] 26c. The watch finds problems, ignores restarts and forgets nothing when Proxmox is away")
+
+
 def run_trend_test():
     import statistics
     gib = 1024 ** 3
@@ -1460,6 +1541,7 @@ def run_live_mcp_tests():
         "compose_action", "check_container_policy",
         "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app", "run_as_root", "guest_power", "set_guest_resources",
         "edit_config", "set_service", "install_packages", "guest_snapshot", "guest_backup", "grow_disk", "get_vm_info", "run_in_vm",
+        "container_health", "get_open_problems", "get_notes", "save_notes", "set_start_at_boot", "create_container",
     }
     assert set(tools) == expected_tools, f"Tool mismatch: {set(tools) ^ expected_tools}"
     # Verify MCP tool annotations and read-only diagnostics.
@@ -1482,6 +1564,7 @@ def run_live_mcp_tests():
         "compose_action", "check_container_policy",
         "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app", "run_as_root", "guest_power", "set_guest_resources",
         "edit_config", "set_service", "install_packages", "guest_snapshot", "guest_backup", "grow_disk", "get_vm_info", "run_in_vm",
+        "container_health", "get_open_problems", "get_notes", "save_notes", "set_start_at_boot", "create_container",
     }
     ro_results = {}
     for name in sorted(ro_no_args):
@@ -1536,7 +1619,7 @@ def run_live_mcp_tests():
 
     # Prompts & Resources
     prompts = {p["name"] for p in call("prompts/list", {})["prompts"]}
-    assert prompts == {"cluster_health_check", "backup_audit", "triage_ct_disk_full"}, prompts
+    assert prompts == {"take_over", "solve_problems", "cluster_health_check", "backup_audit", "triage_ct_disk_full"}, prompts
     resources = {r["uri"] for r in call("resources/list", {})["resources"]}
     assert {"audit://recent", "targets://policy"} <= resources, resources
     pol_res = call("resources/read", {"uri": "targets://policy"})
@@ -1567,6 +1650,7 @@ if __name__ == "__main__":
     run_gateway_ssh_tests()
     run_job_reply_tests()
     run_host_tests()
+    run_watch_test()
     run_trend_test()
     run_installer_test()
     if "--live" in sys.argv:

@@ -443,6 +443,11 @@ def check_file_edit(c: Container) -> None:
 
 def check_services(c: Container) -> None:
     c.enroll("--ops", "--protect", "/srv/private")
+    c.root("systemd-run --unit demo-broken /bin/false; sleep 1", check=False)
+    res = c.broker(verb="health")
+    assert "demo-broken.service" in res["failed_units"] and type(res["oom_kills"]) is int and "error" not in res, res
+    c.root("systemctl reset-failed")
+    assert c.broker(verb="health")["failed_units"] == []
     c.root("printf '[Service]\\nExecStart=/bin/sleep 900\\n[Install]\\nWantedBy=multi-user.target\\n' > /etc/systemd/system/demo-sleep.service; systemctl daemon-reload")
     for i, (action, state, boot) in enumerate((("enable", "active", "enabled"), ("stop", "inactive", "enabled"), ("start", "active", "enabled"), ("disable", "inactive", "disabled"))):
         res = c.changed({"verb": "service", "service": "demo-sleep", "action": action}, f"e{i}" * 8)

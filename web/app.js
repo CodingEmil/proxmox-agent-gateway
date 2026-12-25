@@ -33,7 +33,7 @@ const TEXT = {
     noHistory: "Noch nichts passiert",
     e_exec: "Befehl ohne root", e_login: "Anmeldung an der Website", e_rule: "Regel geändert", e_freeze: "Not-Aus aktiviert", e_unfreeze: "Not-Aus aufgehoben",
     e_allowed: "Von dir erlaubt", e_denied: "Von dir abgelehnt", e_refused: "Verweigert",
-    e_plan: "Vorschau", "e_disk-usage": "Speicherplatz angesehen", "e_docker-status": "Docker-Status angesehen", e_check: "Einstellungen geprüft",
+    "e_disk-usage": "Speicherplatz angesehen", "e_docker-status": "Docker-Status angesehen", e_check: "Einstellungen geprüft",
     "e_compose-ps": "Docker-App angesehen", "e_compose-logs": "Logs der Docker-App gelesen",
     "a_guest-power_start": "Starten", "a_guest-power_shutdown": "Herunterfahren", "a_guest-power_reboot": "Neu starten", "a_guest-power_stop": "Sofort ausschalten", "a_guest-resources": "RAM und CPU ändern",
     n_start: "Schaltet den Container oder die VM ein.", n_stop: "Danach ist alles darin nicht erreichbar, bis er wieder läuft.", n_pull: "Wie Stecker ziehen: Ungespeicherte Daten können verloren gehen.", n_resources: "Der Container übernimmt das sofort.", n_resources_vm: "Die VM übernimmt das meist erst nach einem Neustart.",
@@ -74,7 +74,7 @@ const TEXT = {
     r_frozen: "Not-Aus war aktiv", r_target: "Container ist nicht dafür freigegeben", r_ssrf: "Adresse ist nicht erlaubt", "r_no-shell": "Hier sind nur feste Aktionen erlaubt", "r_read-only": "Diese KI darf nur überwachen",
     ruleSays: "Deine Regel steht auf „Nie“", ruleDefault: "wieder wie für alle Gäste",
     e_client_add: "Zugang erstellt: {name}", e_client_remove: "Zugang gesperrt: {name}", sharedKey: "Gemeinsamer Schlüssel", e_grant: "Ohne Nachfrage für {time}: {what}", e_grant_end: "Wieder mit Nachfrage: {what}", hours: "{n} Std.",
-    "e_snapshot-left": "Alter Snapshot konnte nicht gelöscht werden: {name}", "e_vm-info": "VM angesehen",
+    "e_snapshot-left": "Alter Snapshot konnte nicht gelöscht werden: {name}", "e_vm-info": "VM angesehen", e_health: "Zustand geprüft",
     denyTitle: "Ablehnen", denyText: "Wenn du willst, sag der KI, warum. Dann versucht sie es passend anders.", denyLabel: "Begründung (freiwillig)", denyHint: "z. B. Bitte erst heute Abend",
     grantButton: "1 Stunde erlauben", grantTitle: "1 Stunde lang nicht mehr fragen?", grantText: "Gilt nur für „{what}“ in {name}. Danach fragt die KI wieder. Du kannst es jederzeit beenden.", grantUntil: "Ohne Nachfrage bis {time}", grantEnd: "Beenden",
     c_setup: "Pakete und Dienste", d_setup: "Pakete installieren, Dienste starten, stoppen und beim Booten", c_config: "Dateien ändern", d_config: "Einzelne Textdateien, mit Rückgängig-Knopf",
@@ -94,8 +94,29 @@ const TEXT = {
     clients: "Zugänge", lastSeen: "Zuletzt aktiv: {time}", neverSeen: "Noch nie verbunden", onlyRead: "Nur überwachen", block: "Sperren", unblock: "Wieder erlauben", blockTitle: "{name} sperren?", blockText: "Diese KI kommt dann sofort nicht mehr auf das Gateway.",
     sharedText: "Der Schlüssel aus der Zeit vor den einzelnen Zugängen. Sperre ihn, wenn jede KI einen eigenen Zugang hat.", blockedKey: "Gesperrt",
     setupTitle: "Einrichtung", s_ai: "KI verbinden", s_ct: "Ersten Container verbinden", s_control: "Snapshots und Start/Stopp einrichten", s_push: "Benachrichtigung aufs Handy", hide: "Ausblenden",
-    health: "Zustand des Gateways", healthy: "Alles in Ordnung, geprüft {time}", healthUpdate: "Eine neue Version ist da", healthOpen: "Neue Ordner in {name} sind noch nicht gesperrt", healthOffline: "{name} ist nicht erreichbar", healthOld: "Die tägliche Prüfung ist überfällig",
+    health: "Zustand des Gateways", healthUpdate: "Eine neue Version ist da", healthOpen: "Neue Ordner in {name} sind noch nicht gesperrt", healthOffline: "{name} ist nicht erreichbar", healthOld: "Die tägliche Prüfung ist überfällig",
     onHost: "In der Shell des Proxmox-Hosts:", inGateway: "Im Gateway-Container:",
+    problems: "Probleme", problemsLead: "Das Gateway schaut selbst nach, auch wenn gerade keine KI verbunden ist.", noProblems: "Keine Probleme gefunden", checkedAt: "Zuletzt geprüft: {time}", notChecked: "Die erste Prüfung läuft gleich.",
+    problemCount: "{n} Probleme gefunden", problemOne: "1 Problem gefunden", show: "Ansehen", since: "Gefunden: {time}", ignore: "Ignorieren", unignore: "Wieder beachten", ignoredTitle: "Ignoriert ({n})", ignoreHint: "Ignorierte Probleme melden sich nicht mehr, auch nicht aufs Handy.",
+    l_critical: "Dringend", l_warning: "Bald ansehen", l_info: "Gut zu wissen", letAi: "Von der KI lösen lassen", letAiText: "Kopiere den Auftrag und gib ihn deiner KI. Änderungen legt sie dir hier zur Freigabe vor.", copyTask: "Auftrag kopieren",
+    task_solve: "Kümmere dich um die offenen Probleme auf meinem Proxmox: Rufe get_open_problems mit refresh=true auf und erkläre mir die Liste kurz, das Dringendste zuerst. Finde dann für jedes Problem die Ursache und mach die kleinste Änderung, die es löst. Prüfe danach, ob es weg ist, und ergänze die Notizen. Was nur ich am Proxmox-Host tun kann, gibst du mir als fertige Befehle mit einer kurzen Erklärung.",
+    task_takeover: "Übernimm die Verwaltung meines Proxmox-Servers. Heute ist dein erster Tag, also schau nur und schreibe Notizen, ändere nichts. Rufe get_open_problems mit refresh=true auf und sieh dir Server, Speicher, Backups und alle Gäste an. Finde heraus, wofür jeder Gast da ist, wo seine Daten liegen und wovon er abhängt. Speichere das mit save_notes für jeden Gast und eine Übersicht unter der Nummer 0, niemals Passwörter. Sag mir danach in einfachen Worten, was hier läuft, was gut ist und welche drei bis fünf Dinge am dringendsten sind, mit deinem Vorschlag dazu.",
+    takeover: "Verwaltung übergeben", takeoverText: "Die KI lernt deinen Server kennen und legt Notizen an, damit sie beim nächsten Mal Bescheid weiß. Sie ändert dabei nichts.",
+    p_node_offline: "Server {node} ist nicht erreichbar", p_storage_full: "Speicher {name} ist zu {pct} % voll", p_guest_disk: "Festplatte ist zu {pct} % voll", p_guest_down: "Soll beim Booten starten, ist aber aus",
+    p_host_disk: "Systemplatte von {node} ist zu {pct} % voll", p_host_memory: "RAM von {node} ist zu {pct} % belegt", p_host_service: "Dienst {name} auf {node} läuft nicht", p_host_updates: "{count} Updates für {node}", p_host_reboot: "{node} braucht einen Neustart für den neuen Kernel",
+    p_cert: "Zertifikat von {node} läuft in {days} Tagen ab", p_disk_health: "Festplatte {name} in {node} meldet {health}", p_disk_worn: "SSD {name} in {node} ist fast verschlissen, noch {pct} %", p_zfs: "ZFS-Pool {name} auf {node} ist {health}",
+    p_backup_no_jobs: "Es gibt keinen einzigen Backup-Auftrag", p_backup_none: "Ist in keinem Backup-Auftrag", p_backup_old: "Letztes Backup ist {days} Tage alt", p_backup_failed: "Das letzte Backup auf {node} hatte Fehler", p_pbs_verify: "Backup {name} auf dem Backup-Server ist beschädigt",
+    p_ct_unreachable: "Gateway erreicht den Container nicht", p_ct_units: "Abgestürzte Dienste: {names}", p_ct_docker: "Docker-Probleme: {names}", p_ct_disk: "{path} ist zu {pct} % voll", p_ct_oom: "RAM war {count}-mal voll", p_snapshot_old: "Snapshot {name} ist {days} Tage alt und wird immer größer",
+    h_host_updates: "In der Shell des Proxmox-Hosts: apt update && apt dist-upgrade. Danach eventuell neu starten.", h_host_reboot: "Beim Neustart sind kurz alle Gäste aus. Mach das zu einer ruhigen Zeit.", h_snapshot_old: "Lösche ihn in Proxmox, wenn du ihn nicht mehr brauchst.", h_backup_none: "In Proxmox unter Rechenzentrum → Backup aufnehmen, oder ignorieren, wenn das Absicht ist.", h_backup_no_jobs: "In Proxmox unter Rechenzentrum → Backup einen Auftrag anlegen.",
+    h_disk_health: "Sichere deine Daten und tausche die Platte.", h_disk_worn: "Plane einen Austausch ein.", h_zfs: "Sichere deine Daten und sieh dir den Pool an: zpool status",
+    e_problem: "Problem gefunden", "e_problem-gone": "Problem gelöst", e_maintenance: "Wartung fertig: {ok} erfolgreich, {failed} fehlgeschlagen", e_note: "Notizen geändert", e_plan: "Automatische Wartung geändert", e_preview: "Vorschau",
+    notes: "Notizen", serverNotes: "Notizen zum Server", notesHint: "Wofür ist dieser Gast da, was ist besonders? Die KI liest das vor der Arbeit und ergänzt es. Keine Passwörter.", noNotes: "Noch keine Notizen", serverHint: "Was sollte jemand wissen, der deinen Server verwaltet? Die KI liest das zuerst und ergänzt es. Keine Passwörter.",
+    apps: "Apps überwachen", appsText: "Das Gateway ruft diese Adressen alle 5 Minuten auf und meldet sich, wenn eine App nicht antwortet.", appName: "Name, z. B. Immich", appUrl: "Adresse, z. B. http://192.168.1.20:2283", add: "Hinzufügen", remove: "Entfernen", works: "Antwortet", err_invalid: "Bitte prüfe die Eingabe.",
+    p_app_down: "{name} antwortet nicht ({why})", h_app_down: "Die App ist gerade nicht erreichbar.", keyPassword: "Ein weiterer Zugang, der etwas ändern darf, braucht dein Passwort.", edit: "Bearbeiten", save: "Speichern", editedBy: "Zuletzt geändert {time}, von {name}", you: "dir",
+    maintenance: "Automatische Wartung", maintenanceText: "Installiert Systemupdates zu einer festen Zeit, auch wenn keine KI verbunden ist. Vorher macht das Gateway einen Snapshot, wo das geht. Es gilt für verbundene Container, bei denen Systemupdates ohne Nachfrage laufen.", maintenanceFor: "Zurzeit: {names}", maintenanceNone: "Zurzeit trifft das auf keinen Container zu.", maintenanceRuns: "Läuft gerade", byPlan: "geplante Wartung",
+    turnOn: "Einschalten", turnOff: "Ausschalten", weekday: "Tag", hour: "Uhrzeit", day_0: "Montag", day_1: "Dienstag", day_2: "Mittwoch", day_3: "Donnerstag", day_4: "Freitag", day_5: "Samstag", day_6: "Sonntag", day_7: "Jeden Tag", oclock: "{h} Uhr",
+    c_create: "Neue Container anlegen", d_create: "Nur in einem eigenen Pool", n_create: "Der Container bekommt Internet und eine Adresse per DHCP. Danach verbindest du ihn selbst mit dem Gateway.", "a_guest-create": "Container anlegen: {name}", "a_guest-options_on": "Beim Booten starten", "a_guest-options_off": "Beim Booten nicht mehr starten",
+    n_options: "Gilt ab dem nächsten Start des Proxmox-Hosts.", template: "Vorlage", storage: "Speicher", network: "Netzwerk", moreOptions: "Autostart ändern", moreCreate: "Neue Container anlegen", alsoProblems: "Auch bei Problemen melden",
   },
   en: {
     title: "Proxmox Gateway", requests: "Requests", guests: "Guests", containers: "Containers", menu: "Menu", close: "Close", language: "Deutsch", history: "History", logout: "Sign out",
@@ -128,7 +149,7 @@ const TEXT = {
     noHistory: "Nothing has happened yet",
     e_exec: "Command without root", e_login: "Website sign-in", e_rule: "Rule changed", e_freeze: "Emergency stop activated", e_unfreeze: "Emergency stop lifted",
     e_allowed: "Allowed by you", e_denied: "Denied by you", e_refused: "Refused",
-    e_plan: "Preview", "e_disk-usage": "Looked at disk space", "e_docker-status": "Looked at Docker status", e_check: "Checked settings",
+    "e_disk-usage": "Looked at disk space", "e_docker-status": "Looked at Docker status", e_check: "Checked settings",
     "e_compose-ps": "Looked at a Docker app", "e_compose-logs": "Read logs of a Docker app",
     "a_guest-power_start": "Start", "a_guest-power_shutdown": "Shut down", "a_guest-power_reboot": "Restart", "a_guest-power_stop": "Switch off at once", "a_guest-resources": "Change memory and CPU",
     n_start: "Switches the container or VM on.", n_stop: "Everything in it is unavailable until it runs again.", n_pull: "Like pulling the plug: unsaved data can be lost.", n_resources: "The container takes this at once.", n_resources_vm: "The VM usually takes this after a restart.",
@@ -169,7 +190,7 @@ const TEXT = {
     r_frozen: "Emergency stop was active", r_target: "Container is not open for this", r_ssrf: "Address is not allowed", "r_no-shell": "Only fixed actions are allowed here", "r_read-only": "This AI may only monitor",
     ruleSays: "Your rule says “Never”", ruleDefault: "same as for all guests again",
     e_client_add: "Access created: {name}", e_client_remove: "Access blocked: {name}", sharedKey: "Shared key", e_grant: "Without asking for {time}: {what}", e_grant_end: "Asks again: {what}", hours: "{n} h",
-    "e_snapshot-left": "An old snapshot could not be deleted: {name}", "e_vm-info": "Looked at the VM",
+    "e_snapshot-left": "An old snapshot could not be deleted: {name}", "e_vm-info": "Looked at the VM", e_health: "Checked the state",
     denyTitle: "Deny", denyText: "If you like, tell the AI why. Then it can try something that fits.", denyLabel: "Reason (optional)", denyHint: "e.g. Please wait until tonight",
     grantButton: "Allow for 1 hour", grantTitle: "Stop asking for 1 hour?", grantText: "Only for “{what}” in {name}. After that the AI asks again. You can end it at any time.", grantUntil: "Without asking until {time}", grantEnd: "End",
     c_setup: "Packages and services", d_setup: "Install packages, start and stop services, also at boot", c_config: "Change files", d_config: "Single text files, with an undo button",
@@ -189,8 +210,29 @@ const TEXT = {
     clients: "Access keys", lastSeen: "Last active: {time}", neverSeen: "Never connected", onlyRead: "Monitoring only", block: "Block", unblock: "Allow again", blockTitle: "Block {name}?", blockText: "This AI can then no longer reach the gateway, effective at once.",
     sharedText: "The key from before every AI had its own. Block it once every AI has an access of its own.", blockedKey: "Blocked",
     setupTitle: "Setup", s_ai: "Connect an AI", s_ct: "Connect the first container", s_control: "Set up snapshots and start/stop", s_push: "Notifications on your phone", hide: "Hide",
-    health: "State of the gateway", healthy: "Everything is fine, checked {time}", healthUpdate: "A new version is available", healthOpen: "New folders in {name} are not locked yet", healthOffline: "{name} is not reachable", healthOld: "The daily check is overdue",
+    health: "State of the gateway", healthUpdate: "A new version is available", healthOpen: "New folders in {name} are not locked yet", healthOffline: "{name} is not reachable", healthOld: "The daily check is overdue",
     onHost: "In the shell of the Proxmox host:", inGateway: "In the gateway container:",
+    problems: "Problems", problemsLead: "The gateway looks by itself, also when no AI is connected.", noProblems: "No problems found", checkedAt: "Last checked: {time}", notChecked: "The first check starts in a moment.",
+    problemCount: "{n} problems found", problemOne: "1 problem found", show: "Show", since: "Found: {time}", ignore: "Ignore", unignore: "Notice again", ignoredTitle: "Ignored ({n})", ignoreHint: "Ignored problems send no more messages, not even to your phone.",
+    l_critical: "Urgent", l_warning: "Look at it soon", l_info: "Good to know", letAi: "Let the AI solve them", letAiText: "Copy the task and give it to your AI. It asks you here before it changes something.", copyTask: "Copy task",
+    task_solve: "Take care of the open problems of my Proxmox server: Call get_open_problems with refresh=true and explain the list to me briefly, worst first. Then find the cause of each problem and make the smallest change that solves it. Check afterwards that it is gone and add to the notes. For what only I can do on the Proxmox host, give me ready commands with a short explanation.",
+    task_takeover: "Take over the administration of my Proxmox server. This is your first day, so only look and write notes, change nothing. Call get_open_problems with refresh=true and look at the servers, storage, backups and all guests. Find out what each guest is for, where its data is and what it depends on. Save that with save_notes for each guest, and an overview under the number 0, never passwords. Then tell me in plain words what runs here, what works well and which three to five things are most urgent, with your proposal for each.",
+    takeover: "Hand over the administration", takeoverText: "The AI gets to know your server and writes notes, so that it knows its way around next time. It changes nothing.",
+    p_node_offline: "Server {node} is not reachable", p_storage_full: "Storage {name} is {pct} % full", p_guest_disk: "The disk is {pct} % full", p_guest_down: "Should start at boot, but is off",
+    p_host_disk: "System disk of {node} is {pct} % full", p_host_memory: "Memory of {node} is {pct} % used", p_host_service: "Service {name} on {node} is not running", p_host_updates: "{count} updates for {node}", p_host_reboot: "{node} needs a restart for the new kernel",
+    p_cert: "Certificate of {node} expires in {days} days", p_disk_health: "Disk {name} in {node} reports {health}", p_disk_worn: "SSD {name} in {node} is almost worn out, {pct} % left", p_zfs: "ZFS pool {name} on {node} is {health}",
+    p_backup_no_jobs: "There is no backup job at all", p_backup_none: "Is in no backup job", p_backup_old: "The last backup is {days} days old", p_backup_failed: "The last backup on {node} had errors", p_pbs_verify: "Backup {name} on the Backup Server is damaged",
+    p_ct_unreachable: "The gateway does not reach the container", p_ct_units: "Crashed services: {names}", p_ct_docker: "Docker problems: {names}", p_ct_disk: "{path} is {pct} % full", p_ct_oom: "Memory was full {count} times", p_snapshot_old: "Snapshot {name} is {days} days old and keeps growing",
+    h_host_updates: "In the shell of the Proxmox host: apt update && apt dist-upgrade. It may need a restart afterwards.", h_host_reboot: "All guests are off during the restart. Choose a quiet time.", h_snapshot_old: "Delete it in Proxmox if you no longer need it.", h_backup_none: "Add it in Proxmox under Datacenter → Backup, or ignore this if it is on purpose.", h_backup_no_jobs: "Create a job in Proxmox under Datacenter → Backup.",
+    h_disk_health: "Save your data and replace the disk.", h_disk_worn: "Plan a replacement.", h_zfs: "Save your data and look at the pool: zpool status",
+    e_problem: "Problem found", "e_problem-gone": "Problem solved", e_maintenance: "Maintenance done: {ok} successful, {failed} failed", e_note: "Notes changed", e_plan: "Automatic maintenance changed", e_preview: "Preview",
+    notes: "Notes", serverNotes: "Notes about the server", notesHint: "What is this guest for, what is special? The AI reads this before it works here and adds to it. No passwords.", noNotes: "No notes yet", serverHint: "What should somebody know who looks after your server? The AI reads this first and adds to it. No passwords.",
+    apps: "Watch apps", appsText: "The gateway opens these addresses every 5 minutes and tells you when an app does not answer.", appName: "Name, e.g. Immich", appUrl: "Address, e.g. http://192.168.1.20:2283", add: "Add", remove: "Remove", works: "Answers", err_invalid: "Please check what you have entered.",
+    p_app_down: "{name} does not answer ({why})", h_app_down: "The app cannot be reached at the moment.", keyPassword: "Another access that may change things needs your password.", edit: "Edit", save: "Save", editedBy: "Last changed {time}, by {name}", you: "you",
+    maintenance: "Automatic maintenance", maintenanceText: "Installs system updates at a fixed time, also when no AI is connected. The gateway makes a snapshot first where that is possible. It covers connected containers whose system updates run without asking.", maintenanceFor: "At the moment: {names}", maintenanceNone: "At the moment this is true for no container.", maintenanceRuns: "Running now", byPlan: "planned maintenance",
+    turnOn: "Turn on", turnOff: "Turn off", weekday: "Day", hour: "Time", day_0: "Monday", day_1: "Tuesday", day_2: "Wednesday", day_3: "Thursday", day_4: "Friday", day_5: "Saturday", day_6: "Sunday", day_7: "Every day", oclock: "{h}:00",
+    c_create: "Create new containers", d_create: "Only in a pool of their own", n_create: "The container gets internet and an address from DHCP. You connect it to the gateway yourself afterwards.", "a_guest-create": "Create a container: {name}", "a_guest-options_on": "Start at boot", "a_guest-options_off": "No longer start at boot",
+    n_options: "Counts from the next start of the Proxmox host.", template: "Template", storage: "Storage", network: "Network", moreOptions: "Change the start at boot", moreCreate: "Create new containers", alsoProblems: "Also send a message about problems",
   },
 };
 
@@ -304,7 +346,7 @@ function ask({ title, text, label, danger, password, run, extra }) {
 
 // ---- Words for actions and events ----
 const WITH_ACTION = ["compose", "guest-power", "guest-snapshot", "service"];
-const actionTitle = (a) => t("a_" + (WITH_ACTION.includes(a.verb) ? `${a.verb}_${a.action}` : a.verb === "file-edit" && !a.old ? "file-new" : a.verb), a);
+const actionTitle = (a) => t("a_" + (a.verb === "guest-options" ? `guest-options_${a.onboot ? "on" : "off"}` : WITH_ACTION.includes(a.verb) ? `${a.verb}_${a.action}` : a.verb === "file-edit" && !a.old ? "file-new" : a.verb), a);
 const guestOf = (vmid) => data.containers.find((c) => c.vmid === vmid) || data.guests.find((g) => g.vmid === vmid);
 const kindOf = (vmid) => (vmid === 0 ? "" : (guestOf(vmid)?.type === "qemu" ? "VM" : "CT") + ` ${vmid}`);
 const nameOf = (vmid) => (vmid === 0 ? t("everyGuest") : guestOf(vmid)?.name || kindOf(vmid));
@@ -402,7 +444,7 @@ async function attempt(event, work) {
   try { await work(); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
   refresh();
 }
-const KIND_ICON = { root: "terminal", vm: "terminal", app: "app", system: "system", setup: "system", config: "file", restart: "restart", start: "power", stop: "power", resources: "gauge", save: "shield", rollback: "history" };
+const KIND_ICON = { root: "terminal", vm: "terminal", app: "app", system: "system", setup: "system", config: "file", restart: "restart", start: "power", stop: "power", resources: "gauge", save: "shield", rollback: "history", create: "box" };
 const gib = (v) => `${v.toLocaleString(lang, { maximumFractionDigits: 1 })} GB`;
 /** Old and new text of a file side by side, or one below the other on a phone. */
 const comparison = (a) => h("div", { class: "comparison" },
@@ -419,6 +461,8 @@ function approval(r) {
   const risk = r.category === "rollback" ? t("n_rollback", { time: new Date(r.context.snaptime * 1000).toLocaleString(lang, { dateStyle: "medium", timeStyle: "short" }) }) : a.verb === "guest-disk" ? t("n_disk") : r.category === "root" ? t("n_root") : r.category === "vm" ? t("n_vm") : stop ? t("n_pull") : "";
   const warning = (...text) => h("p", { class: "risk" }, icon("alert"), h("span", {}, text));
   const values = keys.map((key) => [t(key), amount(key, r.context.before?.[key]), amount(key, a[key])]);
+  if (a.verb === "guest-create") values.push([t("template"), a.template.split("/").pop()], [t("cores"), String(a.cores)], [t("memory"), amount("memory", a.memory)], [t("disk"), gib(a.disk_gib)], [t("storage"), a.storage],
+    [t("network"), r.context.bridge + (a.vlan ? `, VLAN ${a.vlan}` : "")]);
   if (a.verb === "guest-disk") values.push([t("disk"), gib(r.context.before.disk), gib(r.context.before.disk + a.add_gib)]);
   return h("article", { class: "approval" + (secret ? " root" : ""), "aria-labelledby": "r" + r.id },
     h("header", {}, icon(KIND_ICON[r.category]), h("div", {},
@@ -429,14 +473,14 @@ function approval(r) {
     a.command && h("pre", { tabindex: "0", "aria-label": t("exact") }, a.command),
     a.verb === "file-edit" && comparison(a),
     values.length > 0 && h("dl", { class: "values" }, values.map(([label, from, to]) => [
-      h("dt", {}, label), h("dd", {}, h("span", { class: "muted" }, from, " → "), to)]),
+      h("dt", {}, label), h("dd", {}, to === undefined ? from : [h("span", { class: "muted" }, from, " → "), to])]),
       r.context.free_gib && [h("dt", {}, t("freeStorage", { storage: r.context.storage })), h("dd", {}, gib(r.context.free_gib))]),
     r.reason && h("div", { class: "reason" }, h("p", { class: "muted small" }, t("reason")), h("p", {}, r.reason)),
     r.context.loop && warning(t("loop", { n: r.context.loop })),
     r.context.no_snapshot && warning(t("askedBecause"), " ", t("s_" + r.context.no_snapshot.reason), " ", r.context.no_snapshot.reason === "error" && r.context.no_snapshot.detail),
     risk && warning(risk, r.context.newer?.length > 0 && " " + t("newerSnapshots", { names: r.context.newer.join(", ") })),
     blocked ? h("p", { class: "muted" }, t(data.frozen ? "err_frozen" : "blocked"))
-      : !risk && h("p", { class: "muted" }, t(r.category === "setup" ? (a.verb === "install" ? "n_install" : ["stop", "disable"].includes(a.action) ? "n_service" : "n_service_on") : "n_" + r.category + (keys.length && vm ? "_vm" : ""))),
+      : !risk && h("p", { class: "muted" }, t(r.category === "setup" ? (a.verb === "install" ? "n_install" : ["stop", "disable"].includes(a.action) ? "n_service" : "n_service_on") : a.verb === "guest-options" ? "n_options" : "n_" + r.category + (keys.length && vm ? "_vm" : ""))),
     unlocking === r.id && !blocked
       ? passwordForm({ label: t("once"), kind: "primary", password: true, cancel: () => { unlocking = ""; render(true); }, run: async (pw) => { await decide(r, "allow", pw, unlockingSnapshot); unlocking = ""; await refresh(true); } })
       : h("div", { class: "actions" },
@@ -471,7 +515,7 @@ function undo(r) {
 function requestEntry(r, here) {
   const [kind, symbol] = STATES[r.state], res = r.result || {}, c = r.context;
   const changed = Object.entries(res.changed || {}).map(([k, [a, b]]) => `${k} ${a || "?"} → ${b}`).join(", ");
-  const how = [r.auto ? t("auto") : c.by_admin ? t("byAdmin") : ["done", "failed", "running", "approved"].includes(r.state) && t("byYou"), c.client && t("askedBy", { name: c.client })].filter(Boolean).join(", ");
+  const how = [r.auto ? t("auto") : c.plan ? t("byPlan") : c.by_admin ? t("byAdmin") : ["done", "failed", "running", "approved"].includes(r.state) && t("byYou"), c.client && t("askedBy", { name: c.client })].filter(Boolean).join(", ");
   const failed = r.state === "failed" && (res.reason || res.error || (res.exit_code ? res.task : ""));
   const below = [
     how && h("p", {}, how),
@@ -499,24 +543,97 @@ function setupList() {
     h("div", { class: "title-row" }, h("h2", {}, t("setupTitle")), button(t("hide"), () => { local.set("setup", "hidden"); render(true); }, "ghost")),
     h("div", { class: "group" }, steps.map(([key, done, href]) => h("a", { class: "task" + (done ? " done" : ""), href }, icon(done ? "check" : "circle"), h("span", {}, t(key)), !done && icon("chevron")))));
 }
-function healthList() {
-  const found = data.health;
-  if (!found) return null;
-  const rows = [], row = (text, fix, detail) => rows.push(h("div", { class: "row problem" }, icon("alert"), h("div", {}, h("p", {}, text), detail && h("p", { class: "muted small" }, detail)), fix));
+/** Rows about the gateway itself: version, folders that are not locked, connections. */
+function healthRows() {
+  const found = data.health, rows = [];
+  if (!found) return rows;
+  const row = (text, fix, detail) => rows.push(h("div", { class: "row problem" }, icon("alert"), h("div", {}, h("p", {}, text), detail && h("p", { class: "muted small" }, detail)), fix));
   if (found.update) row(t("healthUpdate"), command(fromHost("pve-mcp upgrade")));
   for (const p of found.problems || []) row(p.detail, p.check !== "container_version" ? null : command(fromHost("pve-mcp upgrade")));
   for (const vmid of found.open || []) if (guestOf(vmid)) row(t("healthOpen", { name: nameOf(vmid) }), addCommand(vmid));
   for (const vmid of found.offline || []) if (guestOf(vmid) && guestOf(vmid).status !== "stopped") row(t("healthOffline", { name: nameOf(vmid) }), command(fromHost(`pve-mcp check ${vmid}`)));
   if (data.now - found.ts > 3 * 86400) row(t("healthOld"), command(fromHost("systemctl status proxmox-mcp-check.timer")));
-  return rows.length ? section(t("health"), h("div", { class: "group" }, rows)) : h("p", { class: "muted small" }, t("healthy", { time: moment(found.ts) }));
+  return rows;
+}
+const serious = () => data.problems.filter((p) => !p.ignored && p.level !== "info");
+const problemText = (p) => (TEXT[lang]["p_" + p.code] ? t("p_" + p.code, p.params) : p.code);
+function problemRow(p) {
+  const guest = p.vmid !== null && guestOf(p.vmid), hint = TEXT[lang]["h_" + p.code];
+  return h("div", { class: "row problem " + p.level }, icon(p.level === "info" ? "circle" : "alert"),
+    h("div", {}, h("p", {}, guest ? [h("a", { class: "target", href: guestLink(guest) }, nameOf(p.vmid)), ": "] : p.vmid !== null && kindOf(p.vmid) + ": ", problemText(p)),
+      hint && h("p", { class: "muted small" }, hint), h("p", { class: "muted small" }, t("since", { time: moment(p.since) }))),
+    button(t(p.ignored ? "unignore" : "ignore"), (e) => attempt(e, () => api("/api/ignore", { key: p.key, on: !p.ignored })), "small-button", { "data-key": "ignore" + p.key }));
+}
+const draft = { name: "", url: "" };
+function appsBox() {
+  const change = async (e, bodyOf) => {
+    e.preventDefault();
+    problem = "";
+    try { await api("/api/apps", bodyOf); if (!("remove" in bodyOf)) Object.assign(draft, { name: "", url: "" }); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
+    refresh(true);
+  };
+  const down = new Map(data.problems.filter((p) => p.code === "app_down").map((p) => [p.key.split(":")[1], p.params.why]));
+  const field = (key, label) => h("input", { type: "text", class: "input", required: true, maxlength: key === "name" ? "40" : "400", autocomplete: "off", placeholder: t(label), "aria-label": t(label), value: draft[key], "data-key": "app-" + key, oninput(e) { draft[key] = e.target.value; } });
+  return section(t("apps"), h("p", { class: "muted" }, t("appsText")),
+    data.apps.length > 0 && h("ul", { class: "group" }, data.apps.map((a) => h("li", { class: "row client" }, h("div", {}, h("h3", {}, a.name), h("p", { class: "muted small" }, a.url)),
+      h("div", { class: "app-end" }, h("span", { class: "state " + (down.has(String(a.id)) ? "bad" : "good") }, icon(down.has(String(a.id)) ? "x" : "check"), down.get(String(a.id)) || t("works")),
+        button(t("remove"), (e) => change(e, { remove: a.id }), "small-button", { "data-key": "app" + a.id }))))),
+    h("form", { class: "app-form", onsubmit: (e) => change(e, { ...draft }) }, field("name", "appName"), field("url", "appUrl"), h("button", { type: "submit", class: "button", "data-key": "app-add" }, t("add"))));
+}
+const task = (key) => copyButton(t(key), "copyTask");
+function problemsPage() {
+  const open = data.problems.filter((p) => !p.ignored), ignored = data.problems.filter((p) => p.ignored), own = healthRows();
+  return [heading(t("problems"), t("problemsLead")),
+    serious().length > 0 && h("div", { class: "group row section" }, h("h2", {}, t("letAi")), h("p", { class: "muted" }, t("letAiText")), h("div", {}, task("task_solve"))),
+    ["critical", "warning", "info"].map((level) => {
+      const items = open.filter((p) => p.level === level);
+      return items.length > 0 && section(t("l_" + level), h("div", { class: "group" }, items.map(problemRow)));
+    }),
+    own.length > 0 && section(t("health"), h("div", { class: "group" }, own)),
+    !open.length && !own.length && data.watched && empty("shield", t("noProblems")),
+    h("p", { class: "muted small" }, data.watched ? t("checkedAt", { time: moment(data.watched) }) : t("notChecked")),
+    appsBox(),
+    ignored.length > 0 && disclosure("ignored", t("ignoredTitle", { n: ignored.length }), h("p", { class: "muted small" }, t("ignoreHint")), h("div", { class: "group" }, ignored.map(problemRow)))];
+}
+function problemNotice() {
+  const n = serious().length + healthRows().length;
+  return n > 0 && h("a", { class: "group found", href: "#/problems" }, icon("alert"), h("span", {}, n === 1 ? t("problemOne") : t("problemCount", { n })), h("span", { class: "muted" }, t("show")), icon("chevron"));
+}
+
+// ---- Notes ----
+const notes = new Map(); // vmid -> {text, written_by, ts}
+let editing = null; // {vmid, text} while the admin writes
+async function loadNote(vmid) {
+  try { notes.set(vmid, await api("/api/notes/" + vmid)); } catch (err) { if (err.status === 401) return showLogin(); notes.set(vmid, { text: "", ts: null }); }
+  render(true);
+}
+function noteBox(vmid) {
+  const ts = data.noted[vmid] ?? null, note = notes.get(vmid);
+  if (!ts && !note) notes.set(vmid, { text: "", ts: null });
+  else if (ts && note?.ts !== ts && editing?.vmid !== vmid && !note?.loading) { notes.set(vmid, { ...note, loading: true }); queueMicrotask(() => loadNote(vmid)); }
+  const { text = "", written_by: by } = notes.get(vmid) || {};
+  const title = t(vmid === 0 ? "serverNotes" : "notes");
+  if (editing?.vmid === vmid) {
+    return section(title, h("form", { class: "note", async onsubmit(e) {
+      e.preventDefault();
+      problem = "";
+      try { await api("/api/notes/" + vmid, { text: editing.text }); editing = null; notes.delete(vmid); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
+      refresh(true);
+    } }, h("textarea", { class: "input", rows: "10", maxlength: "4000", "aria-label": title, "data-key": "note", oninput(e) { editing.text = e.target.value; } }, editing.text),
+    h("p", { class: "muted small" }, t(vmid === 0 ? "serverHint" : "notesHint")),
+    h("div", { class: "actions" }, button(t("cancel"), () => { editing = null; render(true); }), h("button", { type: "submit", class: "button primary" }, t("save")))));
+  }
+  return section(title, h("div", { class: "group row section" }, text ? h("p", { class: "note-text" }, text) : h("p", { class: "muted" }, t("noNotes")),
+    h("p", { class: "muted small" }, text && ts ? t("editedBy", { time: moment(ts), name: by === "admin" ? t("you") : by }) : t(vmid === 0 ? "serverHint" : "notesHint")),
+    h("div", {}, button(t("edit"), () => { editing = { vmid, text }; render(true); document.querySelector("[data-key=note]")?.focus(); }, "", { "data-key": "edit" + vmid }))));
 }
 function requestsPage() {
   const setup = setupList();
-  return [heading(t("requests"), t("requestsLead")),
+  return [heading(t("requests"), t("requestsLead")), problemNotice(),
     data.pending.length ? h("div", { class: "section" }, data.pending.map((r) => approval(r)))
       : data.ai_seen ? empty("shield", t("none"), t("noneText")) : empty("plug", t("noAi"), t("noAiText"), h("a", { class: "button primary", href: "#/connect" }, t("connect"))),
     data.running.length > 0 && section(t("running"), h("ul", { class: "group" }, data.running.map((r) => requestEntry(r)))),
-    setup, healthList(),
+    setup,
     data.recent.length > 0 && section(t("recent"), h("ul", { class: "group" }, data.recent.slice(0, 8).map((r) => requestEntry(r))),
       h("a", { class: "shortcut", href: "#/history" }, t("history"), icon("chevron")))];
 }
@@ -525,13 +642,14 @@ const heading = (title, lead) => h("div", { class: "head" }, h("h1", {}, title),
 // ---- Connect an AI client ----
 const connectState = { name: "", readOnly: false, made: null };
 async function createAccess() {
+  const name = connectState.name.trim() || "KI", readOnly = connectState.readOnly;
+  const create = async (password) => {
+    connectState.made = { ...await api("/api/clients", { name, read_only: readOnly, lang, password }), name };
+    Object.assign(connectState, { name: "", readOnly: false });
+  };
   problem = "";
-  try {
-    const name = connectState.name.trim() || "KI";
-    connectState.made = { ...await api("/api/clients", { name, read_only: connectState.readOnly, lang }), name };
-    connectState.name = "";
-    connectState.readOnly = false;
-  } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
+  if (data.ai_seen && !readOnly) return ask({ title: t("create"), text: `${name}. ${t("keyPassword")}`, label: t("create"), password: true, run: create });
+  try { await create(); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
   refresh(true);
 }
 async function copy(text, event) {
@@ -560,7 +678,7 @@ async function copy(text, event) {
     target.disabled = false;
   }, 2000);
 }
-const copyButton = (text, prompt = false) => button([icon("copy"), h("span", {}, t(prompt ? "prompt" : "copy"))],
+const copyButton = (text, prompt) => button([icon("copy"), h("span", {}, t(prompt === true ? "prompt" : prompt || "copy"))],
   (e) => copy(text, e), prompt ? "primary" : "");
 /** The same command from the shell of the Proxmox host, where most people are. */
 const fromHost = (text) => (data.gateway ? `pct exec ${data.gateway} -- ${text}` : text);
@@ -588,7 +706,8 @@ function connectPage() {
       step(t("testAi"), h("p", {}, t("testHow")), h("p", { class: "state " + (seen ? "good" : made ? "wait" : "") },
         seen ? icon("check") : made && icon("restart"), seen ? (client ? t("connected", { name: client.name }) : t("seen")) : t(made ? "waitFor" : "unseen"))),
       step(t("connectCt"), h("p", {}, t("addHow")), addCommand(),
-        h("a", { class: "shortcut", href: "#/guests" }, t("allGuests"), icon("chevron")))),
+        h("a", { class: "shortcut", href: "#/guests" }, t("allGuests"), icon("chevron"))),
+      step(t("takeover"), h("p", {}, t("takeoverText")), task("task_takeover"))),
     clientList(),
     h("section", { class: "section" }, h("h2", {}, t("hostLogsTitle")), h("p", {}, t("hostLogsText")),
       disclosure("host", t("hostGuide"), h("div", { class: "section" }, h("p", {}, t("hostHow")),
@@ -625,6 +744,7 @@ function notifyPage() {
         await attempt(e, () => api("/api/notify", { test: true }));
         if (!problem) target.textContent = t("sent");
       }, "primary", { "data-key": "push" })))),
+    h("label", { class: "check" }, h("input", { type: "checkbox", checked: !data.notify.quiet, "data-key": "push-problems", onchange: (e) => set({ quiet: !e.target.checked })(e) }), t("alsoProblems")),
     h("p", {}, button(t("notifyOff"), set({ on: false })))];
 }
 
@@ -650,7 +770,7 @@ function guestsPage() {
     none.hidden = rows.some((row) => !row.hidden);
   }
   filter();
-  return [heading(t("listTitle"), t("listLead")),
+  return [heading(t("listTitle"), t("listLead")), noteBox(0),
     guests.length > 0 && h("div", { class: "section" },
       h("label", { class: "search" }, icon("search"), h("input", { type: "search", placeholder: t("search"), "aria-label": t("search"),
         "data-key": "search", value: guestQuery, oninput(e) { guestQuery = e.target.value; filter(); } })),
@@ -705,19 +825,33 @@ function profiles(c) {
     h("div", { class: "profiles" }, ["never", "ask", "auto"].map(preset)), h("p", { class: "muted small" }, t("profileInfo"))));
 }
 
-const OUTSIDE = ["start", "stop", "resources", "save", "rollback"];
+const OUTSIDE = ["start", "stop", "resources", "save", "rollback", "create"];
 function ruleGroups(c) {
   const all = Object.keys(c.rules);
   return [["inside", all.filter((cat) => !OUTSIDE.includes(cat))], ["outside", all.filter((cat) => OUTSIDE.includes(cat))]].map(([title, items]) =>
     items.length > 0 && section(t(title), h("div", { class: "group" }, items.map((cat) => rule(c, cat)))));
 }
+function maintenanceBox() {
+  const m = data.maintenance, set = (change) => async () => {
+    problem = "";
+    try { await api("/api/maintenance", { on: m.on, day: m.day, hour: m.hour, ...change }); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
+    refresh(true);
+  };
+  const pick = (key, label, options) => h("select", { class: "input", "aria-label": t(label), "data-key": "plan-" + key, onchange: (e) => set({ [key]: Number(e.target.value) })() },
+    options.map(([value, text]) => h("option", { value: String(value), selected: m[key] === value }, text)));
+  return section(t("maintenance"), h("div", { class: "group row section" }, h("p", { class: "muted" }, t("maintenanceText")),
+    m.on && h("div", { class: "plan" }, pick("day", "weekday", [7, 0, 1, 2, 3, 4, 5, 6].map((d) => [d, t("day_" + d)])), pick("hour", "hour", Array.from({ length: 24 }, (_, x) => [x, t("oclock", { h: x })]))),
+    h("p", { class: "small" }, m.guests.length ? t("maintenanceFor", { names: m.guests.map(nameOf).join(", ") }) : t("maintenanceNone")),
+    m.running && h("p", { class: "state wait" }, icon("restart"), t("maintenanceRuns")),
+    h("div", {}, button(t(m.on ? "turnOff" : "turnOn"), set({ on: !m.on }), m.on ? "" : "primary", { "data-key": "plan-on" }))));
+}
 function rulesPage() {
   const c = { vmid: 0, rules: data.defaults }, f = data.features;
   const extra = (on, title, name, hint) => h("div", { class: "row section" }, h("div", { class: "title-row" }, h("h3", {}, t(title)), on && h("span", { class: "state good" }, icon("check"), t("moreOn"))),
     hint && h("p", { class: "muted small" }, t(hint)), !on && command(fromHost("pve-mcp guest-control --add " + name)));
-  return [heading(t("defaults"), t("defaultsLead")), profiles(c), ruleGroups(c),
+  return [heading(t("defaults"), t("defaultsLead")), profiles(c), ruleGroups(c), maintenanceBox(),
     data.guest_control ? section(t("more"), h("p", { class: "muted" }, t("moreText")), h("div", { class: "group" },
-      extra(f.backup.length > 0, "moreBackup", "backup"), extra(f.disk, "moreDisk", "disk"), extra(f.vm, "moreVm", "vm", "vmHint"))) : noControl()];
+      extra(f.backup.length > 0, "moreBackup", "backup"), extra(f.disk, "moreDisk", "disk"), extra(f.vm, "moreVm", "vm", "vmHint"), extra(f.options, "moreOptions", "options"), extra(!!f.create, "moreCreate", "create"))) : noControl()];
 }
 
 function containerPage(c) {
@@ -732,6 +866,8 @@ function containerPage(c) {
     waiting.length > 0 && h("div", { class: "section" }, waiting.map(approval)),
     !connected && h("section", { class: "group row section" }, h("h2", {}, t("access")), h("p", {}, t("accessHint")),
       c.type !== "qemu" && [h("p", { class: "muted" }, t("onHost")), addCommand(c.vmid)]),
+    data.problems.some((p) => p.vmid === c.vmid && !p.ignored) && section(t("problems"), h("div", { class: "group" }, data.problems.filter((p) => p.vmid === c.vmid && !p.ignored).map(problemRow))),
+    noteBox(c.vmid),
     categories.length > 0 && profiles(c),
     ruleGroups(c),
     categories.length > 0 && h("div", { class: "title-row" }, own.length
@@ -797,13 +933,15 @@ function eventTitle(e) {
   if (v === "grant") return d.minutes ? t("e_grant", { time: t("hours", { n: d.minutes / 60 }), what: t("c_" + d.category) }) : t("e_grant_end", { what: t("c_" + d.category) });
   if (["allowed", "denied"].includes(v)) return `${t("e_" + v)}: ${actionTitle(d.action || {})}`; // from earlier versions
   if (d.action?.verb) return actionTitle(d.action);
+  if (v === "problem" || v === "problem-gone") return `${t("e_" + v)}: ${problemText(d)}`;
+  if (v === "maintenance") return d.reason ? `${t("maintenance")}: ${d.reason}` : t("e_maintenance", d);
   const plain = (x) => {
     const verb = WITH_ACTION.find((w) => x.startsWith(w + "-")) || (x.startsWith("guest-") && ["start", "stop", "shutdown", "reboot"].includes(x.slice(6)) ? "guest-power" : "");
     const action = verb && x.slice(verb === "guest-power" ? 6 : verb.length + 1), key = verb ? `a_${verb}_${action}` : "a_" + x;
     return TEXT[lang]["e_" + x] ? t("e_" + x, d) : TEXT[lang][key] ? t(key, d).replace(/: $/, "") : x;
   };
   if (v.startsWith("denied:")) return `${t("e_refused")}: ${TEXT[lang]["r_" + v.slice(7)] ? t("r_" + v.slice(7)) : plain(v.slice(7))}`;
-  if (v.startsWith("plan-")) return `${t("e_plan")}: ${plain(v.slice(5))}`;
+  if (v.startsWith("plan-")) return `${t("e_preview")}: ${plain(v.slice(5))}`;
   return plain(v);
 }
 function eventEntry(e) {
@@ -813,7 +951,7 @@ function eventEntry(e) {
     d.cmd_preview && h("code", {}, d.cmd_preview)].filter(Boolean);
   return h("li", { class: "entry" }, time(e.ts),
     h("div", { class: "what" }, eventTitle(e), e.vmid !== null && [" ", h("span", { class: "where" }, place(e.verb.replace("denied:", ""), e.vmid))]),
-    !e.ok && e.kind !== "refused" ? h("span", { class: "state bad" }, icon("x"), t("st_failed")) : e.verb === "exec" && d.rc > 0 && h("span", { class: "state" }, t("exitCode", { rc: d.rc })),
+    !e.ok && !["refused", "problem"].includes(e.kind) ? h("span", { class: "state bad" }, icon("x"), t("st_failed")) : e.verb === "exec" && d.rc > 0 && h("span", { class: "state" }, t("exitCode", { rc: d.rc })),
     below.length > 0 && h("div", { class: "below" }, below));
 }
 function readsEntry(g) {
@@ -860,6 +998,7 @@ function route() {
   return c ? { key: "ct" + c.vmid, title: nameOf(c.vmid), page: () => containerPage(c) }
     : page === "guests" ? { key: "guests", title: t("guests"), page: guestsPage }
     : page === "connect" ? { key: "connect", title: t("connect"), page: connectPage }
+    : page === "problems" ? { key: "problems", title: t("problems"), page: problemsPage }
     : page === "rules" ? { key: "rules", title: t("defaults"), page: rulesPage }
     : page === "notify" ? { key: "notify", title: t("notify"), page: notifyPage }
     : page === "history" ? { key: "history", title: t("history"), page: historyPage } : { key: "requests", title: t("requests"), page: requestsPage };
@@ -900,6 +1039,7 @@ function sidebar(current) {
       if (e.target.closest("a") && document.querySelector(".shell.open")) menu(false);
     } },
       link("requests", "#/requests", "inbox", t("requests"), count(data.pending.length)),
+      link("problems", "#/problems", "alert", t("problems"), count(serious().length)),
       link("history", "#/history", "history", t("history")),
       link("connect", "#/connect", "plug", t("connect")),
       link("notify", "#/notify", "bell", t("notify")),
@@ -939,7 +1079,7 @@ function render(force) {
   shown = state;
   const focused = document.activeElement;
   const focus = focused?.closest("[data-key]")?.dataset.key;
-  const cursor = ["search", "h-q", "client-name"].includes(focus) ? [focused.selectionStart, focused.selectionEnd] : null;
+  const cursor = ["search", "h-q", "client-name", "note", "app-name", "app-url"].includes(focus) ? [focused.selectionStart, focused.selectionEnd] : null;
   const oldNav = document.querySelector(".sidebar nav");
   const scroll = oldNav?.scrollTop || 0;
   const wasOpen = !!document.querySelector(".shell.open");
@@ -998,6 +1138,7 @@ addEventListener("hashchange", () => {
   document.getElementById("dialog").close();
   document.querySelector(".shell")?.classList.remove("open");
   connectState.made = null; // the key is shown only once
+  editing = null;
   render(true);
   scrollTo(0, 0);
 });
@@ -1015,6 +1156,8 @@ function showLogin() {
   connectState.made = null;
   Object.assign(past, { items: null, before: null, version: -1, run: 0, q: "", vmid: "" });
   outputs.clear();
+  notes.clear();
+  editing = null;
   opened.clear();
   shown = unlocking = problem = "";
   document.documentElement.lang = lang;

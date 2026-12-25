@@ -1888,7 +1888,11 @@ GUEST_EXTRAS = {
     "backup": ("AIGuestBackup", ("VM.Backup",), ("Datastore.AllocateSpace", "Datastore.Audit")),
     "disk": ("AIGuestDisk", ("VM.Config.Disk",), ("Datastore.AllocateSpace", "Datastore.Audit")),
     "vm": ("AIGuestAgent", ("VM.GuestAgent.Unrestricted",), ()),
+    "options": ("AIGuestOptions", ("VM.Config.Options",), ()),
+    "create": ("AIGuestCreate", ("VM.Allocate", "VM.Audit", "VM.PowerMgmt", "VM.Config.CPU", "VM.Config.Disk", "VM.Config.Memory", "VM.Config.Network", "VM.Config.Options", "SDN.Use"),
+               ("Datastore.AllocateSpace", "Datastore.Audit")),
 }
+GUEST_POOL = "ai"  # new containers go in here, so that the right to create and delete covers nothing else
 GUEST_OPTIONAL = {p for _, guest, storage in GUEST_EXTRAS.values() for p in guest + storage} | {"VM.Monitor"}  # until Proxmox VE 8
 
 
@@ -1947,6 +1951,11 @@ def guest_extra(name: str, storages: list[str]) -> int:
                        "This lets the AI ask to start a backup. Only to the storage that you name here. It never deletes old backups."),
            "disk": L("Damit kann die KI anfragen, eine Festplatte zu vergrößern, höchstens um 100 GB auf einmal. Verkleinern geht nie.",
                      "This lets the AI ask to enlarge a disk, by at most 100 GB at a time. It can never shrink one."),
+           "options": L("Damit kann die KI anfragen, ob ein Gast mit dem Host startet.", "This lets the AI ask whether a guest starts together with the host."),
+           "create": L(f"Damit kann die KI anfragen, neue Container anzulegen. Sie kommen in den Pool {GUEST_POOL}. Nur dort gilt das Recht, deine anderen Gäste bleiben außen vor.\n"
+                       "Nenne mit --storage den Speicher für die Festplatten und den für die Templates. Heißt deine Bridge nicht vmbr0, ändere sie in der letzten Zeile.",
+                       f"This lets the AI ask for new containers. They go into the pool {GUEST_POOL}. The right counts only there, not for your other guests.\n"
+                       "Name the storage for the disks and the one for the templates with --storage. If your bridge is not vmbr0, change it in the last line."),
            "vm": L("Damit kann die KI Befehle in VMs anfragen. Der QEMU-Gastagent muss in der VM laufen. Danach schaltest du jede VM einzeln auf der Website frei.",
                    "This lets the AI ask for commands in VMs. The QEMU guest agent has to run in the VM. After that you open each VM on the website.")}[name] + "\n")
     if storage_privs and not storages:
@@ -1955,7 +1964,12 @@ def guest_extra(name: str, storages: list[str]) -> int:
     print(paint(L("Füge das in die Shell des Proxmox-Hosts ein:", "Paste this into the shell of the Proxmox host:"), "bold") + "\n")
     user, privs = token.split("!")[0], " ".join(guest_privs + storage_privs)
     lines = [f'pveum role add {role} --privs "{privs}" 2>/dev/null || pveum role modify {role} --privs "{privs}"']
-    lines += [f"pveum acl modify {where} --users {user} --tokens '{token}' --roles {role}" for where in ("/vms", *(f"/storage/{s}" for s in storages))]
+    places = ["/vms"]
+    if name == "create":
+        lines.append(f"pveum pool add {GUEST_POOL} 2>/dev/null || true")
+        places = [f"/pool/{GUEST_POOL}"]
+    places += [f"/storage/{s}" for s in storages] + (["/sdn/zones/localnetwork/vmbr0"] if name == "create" else [])
+    lines += [f"pveum acl modify {where} --users {user} --tokens '{token}' --roles {role}" for where in places]
     print("\n".join(lines) + "\n")
     if name == "vm":
         print(paint(L("  Auf Proxmox VE 8 heißt das Recht VM.Monitor statt VM.GuestAgent.Unrestricted.", "  On Proxmox VE 8 the right is called VM.Monitor instead of VM.GuestAgent.Unrestricted."), "dim"))
@@ -2047,7 +2061,7 @@ REPO = "CodingEmil/proxmox-agent-gateway"
 AGENT_FILES = ("enroll-ct.sh", "ct-ops-broker")
 UNITS = ("proxmox-mcp-web.service", "proxmox-mcp.service", "proxmox-mcp-check.timer")
 INSTALL = {  # file in the repository -> (folder on the gateway, mode). install.sh does the same for a new gateway.
-    **{f: ("/opt/proxmox-mcp", 0o644) for f in ("server.py", "web.py", "guests.py", "connect.py")},
+    **{f: ("/opt/proxmox-mcp", 0o644) for f in ("server.py", "watch.py", "web.py", "guests.py", "connect.py")},
     **{f: ("/opt/proxmox-mcp/web", 0o644) for f in ("web/index.html", "web/app.js", "web/style.css", "web/icon.svg", "web/inter.woff2")},
     **{f: ("/opt/proxmox-mcp", 0o755) for f in AGENT_FILES},
     **{f: ("/usr/local/sbin", 0o755) for f in ("pve-mcp", "proxmox-mcp-filter")},
@@ -3497,8 +3511,8 @@ def main(argv=None) -> int:
     s.add_argument("ip", nargs="?", metavar="IP", help=L("Neue Adresse (ohne Angabe: die, die das Gateway jetzt hat)", "New address (without it: the one that the gateway has now)"))
     s.add_argument("--yes", action="store_true", help=L("Ohne Rückfrage", "Without asking"))
     s = cmds["guest-control"]
-    s.add_argument("--add", choices=tuple(GUEST_EXTRAS), help=L("Ein weiteres Recht: Backups starten, Festplatten vergrößern oder in VMs arbeiten",
-        "One more right: start backups, enlarge disks or work in VMs"))
+    s.add_argument("--add", choices=tuple(GUEST_EXTRAS), help=L("Ein weiteres Recht: Backups starten, Festplatten vergrößern, in VMs arbeiten, Autostart ändern oder Container anlegen",
+        "One more right: start backups, enlarge disks, work in VMs, change the start at boot or create containers"))
     s.add_argument("--storage", action="append", default=[], metavar="NAME", help=L("Speicher dafür (mehrfach möglich)", "Storage for it (can be repeated)"))
     s.add_argument("--remove", action="store_true", help=L("Wieder ausschalten", "Turn it off again"))
     s = cmds["host-logs"]

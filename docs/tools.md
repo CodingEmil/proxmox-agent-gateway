@@ -2,7 +2,7 @@
 
 # Tools
 
-All **41 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
+All **47 tools** require an authenticated MCP connection and carry standard MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `vmid` is an integer. Other arguments are strings unless noted.
 
 ## Cluster monitoring · 15
 
@@ -44,11 +44,14 @@ Enabled when configured via `pve-mcp pbs-init` (returns `{"configured": false}` 
 
 To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.d/pbs.conf /etc/proxmox-mcp/pbs_token /etc/proxmox-mcp/pbs.pem`, remove `PBS_*` from `/etc/proxmox-mcp/env`, then run `systemctl daemon-reload && systemctl restart proxmox-mcp.service`.
 
-## Enrollment overview · 1
+## Overview and memory · 4
 
 | Signature | Result | Access |
 |---|---|---|
 | `list_enrolled_containers()` | Policy, protected paths, projects, last check, last audit event and `frozen` | Gateway records only |
+| `get_open_problems(refresh=False)` | What the gateway has found, worst first, and how much waits for you. `refresh=True` looks again now | Gateway records only |
+| `get_notes(vmid=0)` | Notes about a guest or the whole server | Gateway records only |
+| `save_notes(vmid, text)` | Replace these notes, up to 4,000 characters. Shown in the history | Not for keys that may only monitor |
 
 ## Unprivileged CT shell · 1
 
@@ -56,7 +59,7 @@ To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.
 |---|---|---|
 | `run_in_container(vmid, command)` | Exit code, `request_id` and bounded output as `ai-ops`. Reads the system journal with `journalctl` if you allowed it. Maximum 2,000 command characters, long output keeps the end. Blocked during `FREEZE`. | `unprivileged` or `ops` |
 
-## Safe maintenance broker · 14
+## Safe maintenance broker · 15
 
 All changes follow the rules on the [website](website.md). If one has to wait for you, the tool returns `state: waiting_for_approval` with a `job_id`.
 
@@ -66,6 +69,7 @@ All changes follow the rules on the [website](website.md). If one has to wait fo
 | `update_container(vmid, dry_run=False)` | Noninteractive `apt-get update` & `upgrade` with pre/post `systemctl --failed` diff (`dry_run=True` runs read-only `apt-get -s upgrade`) | `ops` |
 | `update_app(vmid, dry_run=False)` | Run the official updater of an app installed with a [community script](https://community-scripts.org), with old and new versions in the result. Only if you allowed it for this container (`dry_run=True` shows the app and its versions) | `ops` |
 | `compose_action(vmid, project, action, service="", dry_run=False, since="", lines=80)` | Run `ps`, `logs`, `pull`, `up` or `restart` with pre/post service & container diff (`dry_run=True` previews images & running services without leaking `.env`). `since` (`30m`, `24h`) and `lines` (up to 500) apply to `logs` | `ops` |
+| `container_health(vmid)` | Failed services, Docker containers with problems, file systems and how often memory ran out | `ops` |
 | `docker_status(vmid)` | All Docker containers, also outside registered projects: state, exit code, OOM kill, restarts, health. Never environment variables | `ops` |
 | `disk_usage(vmid, path="/")` | Largest folders and files below `path` seen as root (names and sizes only), free space, inodes, journal and Docker usage. Skips locked folders, also when they are bind-mounted at a second path, and hides names inside `/root` and `/home/<user>` | `ops` |
 | `cleanup(vmid, target, dry_run=True)` | Free space in `apt` (package cache), `journal` (archived logs older than 14 days, only with journal access) or `docker` (untagged images and build cache, never volumes). After a Compose update the previous image is untagged: cleaning up removes the local way back. Only previews unless `dry_run=False` | `ops` |
@@ -79,7 +83,7 @@ All changes follow the rules on the [website](website.md). If one has to wait fo
 
 **Long changes run as jobs.** `update_container`, `update_app`, `repair_packages`, `install_packages`, `run_as_root` and Compose `pull` and `up` run in their own systemd unit inside the container, for up to one hour, app updates for up to three. They survive a lost connection and a restart of the gateway. The tool waits up to 40 seconds and returns the result, or `state: running` with a `job_id` for `job_status`. While a job runs, the broker refuses other changes in that container. `pve-mcp freeze` does not stop a running job.
 
-## Containers and VMs from the outside · 7
+## Containers and VMs from the outside · 9
 
 | Signature | Action | Access |
 |---|---|---|
@@ -88,12 +92,15 @@ All changes follow the rules on the [website](website.md). If one has to wait fo
 | `guest_snapshot(vmid, action, reason, name="")` | `create` a snapshot, which is deleted after three days, or `rollback` to one | approval, rollback with password |
 | `guest_backup(vmid, storage, reason)` | Start a backup to an allowed storage | approval + extra right |
 | `grow_disk(vmid, disk, add_gib, reason)` | Make a disk 1 to 100 GiB larger | approval + extra right |
+| `set_start_at_boot(vmid, on, reason)` | Start with the Proxmox host or not | approval + extra right |
+| `create_container(name, template, storage, reason, cores=1, memory_mib=1024, disk_gib=8, bridge="", vlan=0)` | New unprivileged container with DHCP in the pool `ai` | approval + extra right |
 | `get_vm_info(vmid)` | System, file systems and addresses of a VM through the QEMU guest agent | VM opened on the website |
 | `run_in_vm(vmid, command, reason)` | One command in a VM, as root or in PowerShell | approval with password + extra right |
 
-The extra rights come from `pve-mcp guest-control --add backup`, `disk` or `vm`.
+The extra rights come from `pve-mcp guest-control --add backup`, `disk`, `vm`, `options` or `create`.
 
-## MCP prompts & resources · 3 + 2
+## MCP prompts & resources · 5 + 2
 
-- **Prompts:** `cluster_health_check`, `backup_audit`, `triage_ct_disk_full(vmid)` (read-only guided workflows).
+- **Instructions:** when it connects, every AI gets the working rules of an administrator: look first, smallest change, check afterwards, write notes, never work around a denial.
+- **Prompts:** `take_over` (first day: inventory and notes), `solve_problems`, `cluster_health_check`, `backup_audit`, `triage_ct_disk_full(vmid)` (read-only guided workflows).
 - **Resources:** `audit://recent` (last 50 sanitized gateway audit events, `cmd_preview` omitted) and `targets://policy` (sanitized enrollment tiers, limits and `FREEZE` state — zero secrets or compose directories).

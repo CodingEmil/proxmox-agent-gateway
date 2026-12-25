@@ -7,12 +7,14 @@
 Open `https://<GATEWAY_IP>:8444` on your computer or phone. The installer prints the password. The browser warns once, because the certificate comes from your own gateway. The page speaks English and German.
 
 - **Requests** shows the target name and ID, the proposed changes and the exact command for root access. Select the guest name to review its rules.
+- **Problems** shows what the gateway has found by itself, see [below](#the-gateway-looks-by-itself). A button copies a ready task for your AI. **Ignore** what is meant to be like that.
 - **All guests** lets you search by name or ID. Select a guest to see its access level, permissions and protected folders. Guests marked **Proxmox only** have no access configured inside the guest.
 - **Connect AI** creates an access for each AI program and walks you through the connection test and container enrollment. It lists all access keys with their last activity, so you can block one. The optional host journal section explains how to grant or revoke read access on the Proxmox host.
 - **Notifications:** a message to your phone when something waits for you. It uses the free app [ntfy](https://ntfy.sh) and only says that something is waiting, never what or where. A button in the message opens the website. Set `MCP_NTFY_SERVER` in `/etc/proxmox-mcp/env` to use your own server.
 - **History:** what the AI has done in your containers, and what you have answered. It opens with what matters: changes, refusals and your own decisions. Filter by kind, guest and period, or search. **Everything** also shows what the AI has only looked at, summed up by guest. Pure monitoring through the Proxmox API is not listed.
+- **Notes:** each guest and the whole server have a page of notes. The AI reads them before it works there and adds what it has learned, so it does not start from zero every time. You can edit them. Things that look like passwords are removed.
 - **Default rules** apply to every guest for which you have not set anything else.
-- **Setup and state of the gateway** appear below the requests as long as something is missing: a new version, folders that are not locked yet, containers that are out of reach.
+- **Setup** appears below the requests as long as something is missing.
 - **Emergency stop:** locks the AI out of all containers at once.
 
 | Kind of action | Default | Can be changed to |
@@ -29,6 +31,7 @@ Open `https://<GATEWAY_IP>:8444` on your computer or phone. The installer prints
 | Make a snapshot or a backup | always ask | without asking, never |
 | Go back to a snapshot | always ask | never |
 | Commands in a VM | never | always ask |
+| Create a container | always ask | never |
 
 You set this under **Default rules** for all guests, or for a single one. Root commands, file changes, going back to a snapshot and commands in VMs are never automatic, and each one needs your password again. In containers with `Fixed actions only` root commands and file changes are off.
 
@@ -41,12 +44,31 @@ Open **Permission profile** on a guest to change several rules together. **Diagn
 
 **Containers and VMs as a whole.** The rows from *Start a container or VM* on also cover guests that are not connected, VMs included. The AI cannot get into those, but it can ask to start them or to give them more memory. The request shows the old and the new value. This needs a token of its own, which only the website can read. The installer offers to set it up, `pve-mcp guest-control` does it later. The gateway cannot switch itself off.
 
-**Backups, larger disks and VMs** need rights that the gateway does not have at first. **Default rules** shows the command for each of them. A backup goes only to the storage that you allow, and an old one is never deleted. A disk grows by at most 100 GiB per request and can never shrink. Commands in VMs run through the QEMU guest agent with full rights, so you also have to open each VM by itself.
+**Backups, larger disks, VMs, start at boot and new containers** need rights that the gateway does not have at first. **Default rules** shows the command for each of them. A backup goes only to the storage that you allow, and an old one is never deleted. A disk grows by at most 100 GiB per request and can never shrink. Commands in VMs run through the QEMU guest agent with full rights, so you also have to open each VM by itself. New containers go into the pool `ai`, and the right to create counts only there. It includes the right to delete, but the gateway has no function for that, and your other guests are not in the pool.
 
 An unanswered request expires after 24 hours. You are signed out after 12 hours without using the page. Private networks can open the website by default. Set `MCP_WEB_CLIENTS` in `/etc/proxmox-mcp/env` to a list of addresses for less, and never forward the port to the internet. New password: `pve-mcp web-password` on the gateway.
 
 > [!IMPORTANT]
 > Do not give the password to the AI, and do not save it in a browser that the AI can control.
+
+## The gateway looks by itself
+
+It only reads for this, with the token for monitoring and the broker in connected containers. Every problem is shown on the website, given to the AI by `get_open_problems` and sent to your phone as "Your gateway has found a problem", at most once an hour and without details. A problem disappears when it is solved.
+
+| Looks at | How often |
+|---|---|
+| Nodes, storage from 85 %, disks of containers from 90 %, guests that should run but are off | 5 minutes, reported when it is still there the second time |
+| Apps that you enter under **Watch apps**: does the address answer? | 5 minutes, the same |
+| Backups: jobs, guests without one, older than 8 days, errors, damaged ones on the Backup Server | 1 hour |
+| Host: system disk, memory, core services, SMART and wear of disks, ZFS, certificates, waiting updates, restart for a new kernel | 1 hour |
+| Connected containers with maintenance rights: failed services, Docker, disks, lack of memory | 1 hour |
+| Snapshots older than 14 days | 6 hours |
+
+Set `MCP_WATCH=off` in `/etc/proxmox-mcp/env` to turn it off.
+
+## Automatic maintenance
+
+Under **Default rules** you can let the gateway install system updates at a fixed time, on one day of the week or every day, also when no AI is connected. It covers connected containers whose rule for system updates is **without asking**, one after the other, with a snapshot first where that is possible. Afterwards you get a message with the result. The emergency stop also stops this.
 
 ## Snapshots before changes
 
