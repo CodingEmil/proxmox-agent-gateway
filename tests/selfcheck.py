@@ -772,6 +772,15 @@ def run_upgrade_test():
             cli.write_health([{"check": "freeze_state", "status": "WARN", "detail": "x"}])
         health = json.loads((Path(td) / "health.json").read_text())
         assert health["problems"] == [] and health["update"] is True and health["open"] == [2] and health["offline"] == [1], health
+        # A check of one container updates the website, but does not claim that the gateway itself was looked at
+        with mock.patch.multiple(cli, load_targets=lambda: targets, load_status=lambda: status):
+            cli.write_health([{"check": "b", "status": "FAIL", "detail": "broken"}])
+            before = json.loads((Path(td) / "health.json").read_text())
+            status["containers"]["2"] = {"ok": True, "access": {"ts": 2, "found": [{"kind": "secret", "path": "/x", "count": 1}], "partial": False}}
+            with mock.patch.object(cli.time, "time", return_value=before["ts"] + 500):
+                cli.write_health(None)
+            after = json.loads((Path(td) / "health.json").read_text())
+        assert after["ts"] == before["ts"] and after["problems"] == before["problems"] != [] and after["open"] == [] and after["access"]["2"]["ts"] == 2, after
         assert health["access"] == {"2": {"ts": 1, "found": [], "partial": False}}, health
         # What can the AI read? Kinds, folders and numbers, no names of files and no content
         box = Path(td) / "box"

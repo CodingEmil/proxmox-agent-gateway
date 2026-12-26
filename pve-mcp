@@ -1802,6 +1802,8 @@ def cmd_check(a) -> int:
         except (CliError, OSError, ValueError, AttributeError):
             update = None
         write_health(doctor_checks(), update)
+    elif (CONFIG_DIR / "health.json").is_file():
+        write_health(None)  # the website shows the same as this command
     good = sum(r["ok"] for r in results.values())
     if len(results) > 1:
         print(paint(L(f"\n{good}/{len(results)} Container OK", f"\n{good}/{len(results)} containers OK"), "bold"))
@@ -2341,15 +2343,15 @@ def update_available() -> bool:
     return bool(re.fullmatch(r"[0-9a-f]{40}", new)) and new != old and newer(old, new)
 
 
-def write_health(checks: list[dict], update: bool | None = None) -> None:
-    """For the website, which runs without root and cannot check this itself. update: None keeps what is known."""
+def write_health(checks: list[dict] | None, update: bool | None = None) -> None:
+    """For the website, which runs without root and cannot check this itself. None keeps what is known about the gateway or an update."""
     path = CONFIG_DIR / "health.json"
     before = read_json(path, {}) if path.is_file() else {}
     status = load_status().get("containers", {})
     connected = {k for k, v in load_targets()["containers"].items() if isinstance(v, dict) and v.get("access") in ("unprivileged", "ops")}
     known = {k: v for k, v in status.items() if k in connected and isinstance(v, dict)}
-    data = {"ts": int(time.time()),
-            "problems": [{"check": c["check"], "detail": c["detail"][:400]} for c in checks if c["status"] != "OK" and c["check"] != "freeze_state"][:20],
+    data = {"ts": int(time.time()) if checks is not None else before.get("ts", 0),
+            "problems": before.get("problems", []) if checks is None else [{"check": c["check"], "detail": c["detail"][:400]} for c in checks if c["status"] != "OK" and c["check"] != "freeze_state"][:20],
             "update": bool(before.get("update")) if update is None else update,
             "open": sorted(int(k) for k, v in known.items() if v.get("new_open")),
             "access": {k: v["access"] for k, v in known.items() if isinstance(v.get("access"), dict)},
