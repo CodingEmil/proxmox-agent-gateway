@@ -293,7 +293,7 @@ table inet ai_ops_guard {
     oifname "br-*" counter reject
     oifname "podman*" counter reject
     oifname "cni*" counter reject
-    tcp dport { 1433, 3306, 5432, 5984, 6379, 8086, 9200, 11211, 27017 } counter reject
+    tcp dport { 1433, 2019, 2375, 2376, 3306, 3307, 5432, 5433, 5984, 6333, 6334, 6379, 6380, 7700, 8086, 9200, 11211, 27017, 27018 } counter reject
   }
 }
 EOF

@@ -1251,7 +1251,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
             "containers": containers, "guests": others, "guest_control": store.guests.configured, "guest_problem": store.guests.problem,
             "ai_seen": store.ai_seen(), "clients": store.clients(), "defaults": store.rules(DEFAULTS), "features": store.guests.features,
             "shared": {"on": not store.setting("shared_off"), "seen": int(store.setting("shared_seen") or 0) or None},
-            "gateway": GATEWAY_VMID or store.guests.gateway or None, "health": read_health(), "grantable": [c for c, v in CATEGORIES.items() if "auto" in v[1]],
+            "gateway": GATEWAY_VMID or store.guests.gateway or None, "health": read_health(), "accepted": sorted(k for k in store.ignored() if k.startswith("access:")), "grantable": [c for c, v in CATEGORIES.items() if "auto" in v[1]],
             "with_password": WITH_PASSWORD,
             "choices": {**{c: list(v[1]) for c, v in CATEGORIES.items()}, "snapshot": SNAPSHOT_MODES},
             "notify": {"topic": store.setting("topic"), "server": NTFY_SERVER, "problem": store.push_problem, "quiet": store.setting("problems_quiet") == "1"} if store.setting("topic") else None,

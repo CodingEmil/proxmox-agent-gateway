@@ -112,6 +112,12 @@ const TEXT = {
     e_problem: "Problem gefunden", "e_problem-gone": "Problem gelöst", e_maintenance: "Wartung fertig: {ok} erfolgreich, {failed} fehlgeschlagen", e_note: "Notizen geändert", e_plan: "Automatische Wartung geändert", e_preview: "Vorschau",
     notes: "Notizen", serverNotes: "Notizen zum Server", notesHint: "Wofür ist dieser Gast da, was ist besonders? Die KI liest das vor der Arbeit und ergänzt es. Keine Passwörter.", noNotes: "Noch keine Notizen", serverHint: "Was sollte jemand wissen, der deinen Server verwaltet? Die KI liest das zuerst und ergänzt es. Keine Passwörter.",
     apps: "Apps überwachen", appsText: "Das Gateway ruft diese Adressen alle 5 Minuten auf und meldet sich, wenn eine App nicht antwortet.", appName: "Name, z. B. Immich", appUrl: "Adresse, z. B. http://192.168.1.20:2283", add: "Hinzufügen", remove: "Entfernen", works: "Antwortet", notYet: "Noch nicht geprüft", err_invalid: "Bitte prüfe die Eingabe.",
+    accessTitle: "Was die KI hier lesen kann", accessText: "Das Gateway prüft das täglich selbst, mit den Rechten der KI. Es schaut nach Art und Anzahl und schickt keine Inhalte an die KI.", accessGood: "Nichts Auffälliges gefunden", accessPartial: "Sehr große Ordner wurden nur teilweise geprüft.", accessNot: "Noch nicht geprüft. Im Gateway-Container:", accessOff: "Die KI hat hier keine eigenen Befehle und kann nichts frei lesen.",
+    accessLimit: "Grün heißt nicht garantiert sicher: Ein Geheimnis in einer unauffälligen Datei kann übersehen werden, und ein Root-Befehl, den du erlaubst, darf alles lesen.", accessCheckedAt: "Geprüft: {time}", accessOk: "Ist gewollt", accessBack: "Wieder beachten", accessAccepted: "Von dir erlaubt ({n})", accessFound: "Die KI kann in {name} etwas Vertrauliches lesen",
+    ac_secret: "Passwörter oder Schlüssel", ac_cmdline: "Passwort in der Befehlszeile", ac_docker: "Voller Zugriff auf Docker", ac_media: "Fotos und Videos", ac_docs: "Dokumente", ac_db: "Datenbank", ac_backup: "Backup", ac_logs: "Logs, obwohl du sie gesperrt hast",
+    accessLock: "Zum Sperren im Gateway-Container, danach wird neu geprüft:", accessFix_cmdline: "Lege das Passwort in eine Datei, die nur root lesen darf, statt es beim Start mitzugeben.", accessFix_docker: "Entziehe anderen Benutzern das Schreibrecht auf diese Datei.", accessFix_system: "Entziehe den Dateien das Leserecht für andere: chmod o-r",
+    accessAi: "Von der KI gegenprüfen lassen", accessAiText: "Die KI überlegt anhand von Apps, Ordnern und Sperren, ob etwas fehlt. Sie öffnet dabei keine Dateien.",
+    task_access: "Prüfe, ob du in Container {vmid} Zugriff auf Vertrauliches hast, das du nicht brauchst. Öffne dafür keine Dateien, liste keine Ordner auf und nutze run_in_container nicht. Nutze nur list_enrolled_containers, get_guest_details, docker_status und get_notes für {vmid}. Überlege: Welche App läuft hier, und wo liegen bei ihr normalerweise Fotos, Dokumente, Datenbank und Passwörter? Sind diese Ordner und alle eingebundenen Speicher gesperrt? Brauchst du Logs und eigene Befehle hier wirklich? Sag mir in einfachen Worten, was gut ist, was fehlt und welche Ordner ich sperren soll. Kennzeichne, was du nur vermutest. Ändere nichts.",
     p_backup_unstable: "{count} Backup-Läufe auf {node} hatten in den letzten 7 Tagen Fehler oder Warnungen, der neueste war in Ordnung", h_backup_unstable: "Sieh in Proxmox unten bei den Aufgaben nach, welcher Gast betroffen war, oder lass die KI die Protokolle lesen.", p_backup_unseen: "Wie alt deine Backups sind, kann das Gateway nicht sehen", h_backup_unseen: "Das heißt nicht, dass welche fehlen. Proxmox zeigt Backups nur, wenn man auch welche anlegen darf. Freischalten unter Standardregeln → Mehr erlauben → Backups starten.",
     checkNow: "Jetzt prüfen", checkingNow: "Prüfung läuft ...",
     p_backup_test: "Backup hat den Test nicht bestanden: {why}", h_backup_test: "Verlass dich nicht auf dieses Backup. Lass die KI die Ursache suchen.", p_vm_disk: "{path} ist zu {pct} % voll",
@@ -234,6 +240,12 @@ const TEXT = {
     e_problem: "Problem found", "e_problem-gone": "Problem solved", e_maintenance: "Maintenance done: {ok} successful, {failed} failed", e_note: "Notes changed", e_plan: "Automatic maintenance changed", e_preview: "Preview",
     notes: "Notes", serverNotes: "Notes about the server", notesHint: "What is this guest for, what is special? The AI reads this before it works here and adds to it. No passwords.", noNotes: "No notes yet", serverHint: "What should somebody know who looks after your server? The AI reads this first and adds to it. No passwords.",
     apps: "Watch apps", appsText: "The gateway opens these addresses every 5 minutes and tells you when an app does not answer.", appName: "Name, e.g. Immich", appUrl: "Address, e.g. http://192.168.1.20:2283", add: "Add", remove: "Remove", works: "Answers", notYet: "Not checked yet", err_invalid: "Please check what you have entered.",
+    accessTitle: "What the AI can read here", accessText: "The gateway checks this every day by itself, with the rights of the AI. It looks at kind and number and sends no content to the AI.", accessGood: "Found nothing suspicious", accessPartial: "Very large folders were only checked in part.", accessNot: "Not checked yet. In the gateway container:", accessOff: "The AI has no commands of its own here and cannot read freely.",
+    accessLimit: "Green does not mean guaranteed safe: a secret in an ordinary file can be missed, and a root command that you allow may read everything.", accessCheckedAt: "Checked: {time}", accessOk: "This is intended", accessBack: "Pay attention again", accessAccepted: "Allowed by you ({n})", accessFound: "The AI can read something private in {name}",
+    ac_secret: "Passwords or keys", ac_cmdline: "Password in a command line", ac_docker: "Full access to Docker", ac_media: "Photos and videos", ac_docs: "Documents", ac_db: "Database", ac_backup: "Backup", ac_logs: "Logs, although you have locked them",
+    accessLock: "To lock it, in the gateway container. Then it is checked again:", accessFix_cmdline: "Put the password into a file that only root can read, instead of passing it at the start.", accessFix_docker: "Take the right to write to this file away from other users.", accessFix_system: "Take the right to read these files away from others: chmod o-r",
+    accessAi: "Let the AI double-check", accessAiText: "The AI thinks about apps, folders and locks and tells you whether something is missing. It opens no files.",
+    task_access: "Check whether you have access to private things in container {vmid} that you do not need. Do not open files, do not list folders and do not use run_in_container for this. Use only list_enrolled_containers, get_guest_details, docker_status and get_notes for {vmid}. Think: which app runs here, and where does it usually keep photos, documents, database and passwords? Are these folders and all mounted storages locked? Do you really need logs and commands of your own here? Tell me in plain words what is good, what is missing and which folders I should lock. Mark what you only suppose. Change nothing.",
     p_backup_unstable: "{count} backup runs on {node} had errors or warnings in the last 7 days, the newest one was fine", h_backup_unstable: "Look at the tasks at the bottom of Proxmox to see which guest it was, or let the AI read the logs.", p_backup_unseen: "The gateway cannot see how old your backups are", h_backup_unseen: "This does not mean that any are missing. Proxmox shows backups only to those who may also make them. You can allow it under Default rules → Allow more → Start backups.",
     checkNow: "Check now", checkingNow: "Checking ...",
     p_backup_test: "The backup did not pass the test: {why}", h_backup_test: "Do not rely on this backup. Let the AI find the cause.", p_vm_disk: "{path} is {pct} % full",
@@ -565,6 +577,7 @@ function healthRows() {
   for (const p of found.problems || []) row(p.detail, p.check !== "container_version" ? null : command(fromHost("pve-mcp upgrade")));
   for (const vmid of found.open || []) if (guestOf(vmid)) row(t("healthOpen", { name: nameOf(vmid) }), addCommand(vmid));
   for (const vmid of found.offline || []) if (guestOf(vmid) && guestOf(vmid).status !== "stopped") row(t("healthOffline", { name: nameOf(vmid) }), command(fromHost(`pve-mcp check ${vmid}`)));
+  for (const c of data.containers) if (accessOpen(c.vmid).length) row(t("accessFound", { name: nameOf(c.vmid) }), h("a", { class: "shortcut", href: "#/ct/" + c.vmid }, t("show"), icon("chevron")));
   if (data.now - found.ts > 3 * 86400) row(t("healthOld"), command(fromHost("systemctl status proxmox-mcp-check.timer")));
   return rows;
 }
@@ -873,6 +886,31 @@ function rulesPage() {
       extra(f.backup.length > 0, "moreBackup", "backup"), extra(f.disk, "moreDisk", "disk"), extra(f.vm, "moreVm", "vm", "vmHint"), extra(f.options, "moreOptions", "options"), extra(!!f.create, "moreCreate", "create"))) : noControl()];
 }
 
+// ---- What the AI can really read, found by the gateway with the rights of the AI ----
+const SEVERE = ["secret", "cmdline", "docker"];
+const accessKey = (vmid, f) => `access:${vmid}:${f.kind}:${f.path}`.slice(0, 200);
+const accessOpen = (vmid) => (data.health?.access?.[vmid]?.found || []).filter((f) => !data.accepted.includes(accessKey(vmid, f)));
+function accessBox(c) {
+  const found = data.health?.access?.[c.vmid];
+  if (!c.shell) return section(t("accessTitle"), h("p", { class: "state good" }, icon("check"), t("accessOff")));
+  if (!found) return section(t("accessTitle"), h("p", { class: "muted" }, t("accessNot")), command("pve-mcp check " + c.vmid));
+  const open = accessOpen(c.vmid), accepted = found.found.filter((f) => !open.includes(f));
+  const row = (f) => {
+    const on = accepted.includes(f), folder = f.path.startsWith("/") && f.kind !== "docker";
+    const system = /^\/etc(\/|$)|^\/var\/log$/.test(f.path);
+    return h("div", { class: "row problem " + (on ? "info" : SEVERE.includes(f.kind) ? "critical" : "warning") }, icon(on ? "circle" : "alert"),
+      h("div", {}, h("p", {}, t("ac_" + f.kind)), h("p", { class: "muted small" }, h("code", {}, f.path), f.count > 1 && ` · ${f.count.toLocaleString(lang)}`),
+        !on && h("p", { class: "muted small" }, t(!folder ? "accessFix_" + f.kind : system ? "accessFix_system" : "accessLock")),
+        !on && folder && !system && command(`pve-mcp add ${c.vmid} --protect ${/^[\w./-]+$/.test(f.path) ? f.path : "'" + f.path.replaceAll("'", "'\\''") + "'"}`)),
+      button(t(on ? "accessBack" : "accessOk"), (e) => attempt(e, () => api("/api/ignore", { key: accessKey(c.vmid, f), on: !on })), "small-button", { "data-key": accessKey(c.vmid, f) }));
+  };
+  return section(t("accessTitle"), h("p", { class: "muted" }, t("accessText")),
+    open.length ? h("div", { class: "group" }, open.map(row)) : h("p", { class: "state good" }, icon("check"), t("accessGood")),
+    accepted.length > 0 && disclosure("accepted" + c.vmid, t("accessAccepted", { n: accepted.length }), h("div", { class: "group" }, accepted.map(row))),
+    h("p", { class: "muted small" }, t("accessCheckedAt", { time: moment(found.ts) }), found.partial && " · " + t("accessPartial")),
+    h("p", { class: "muted small" }, t("accessLimit")),
+    h("div", { class: "group row section" }, h("h2", {}, t("accessAi")), h("p", { class: "muted" }, t("accessAiText")), h("div", {}, copyButton(t("task_access", { vmid: c.vmid }), "copyTask"))));
+}
 function containerPage(c) {
   const waiting = data.pending.filter((r) => r.vmid === c.vmid);
   const mine = [...data.running, ...data.recent].filter((r) => r.vmid === c.vmid).slice(0, 8);
@@ -902,6 +940,7 @@ function containerPage(c) {
       c.compose.length > 0 && [h("dt", {}, t("composeApps")), h("dd", {}, c.compose.join(", "))],
       c.open.length > 0 && [h("dt", {}, t("open")), h("dd", {}, c.open.map((p) => h("div", {}, h("code", {}, p))))]),
       h("p", { class: "muted small" }, where()), command(fromHost("pve-mcp add " + c.vmid))),
+    connected && accessBox(c),
     connected && section(t("locked"), c.protect.length ? folders(c.protect) : h("p", { class: "muted" }, t("nothingLocked"))),
     mine.length > 0 && section(t("recent"), h("ul", { class: "group" }, mine.map((r) => requestEntry(r, true))))];
 }

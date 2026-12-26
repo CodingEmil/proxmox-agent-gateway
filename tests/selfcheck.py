@@ -766,12 +766,31 @@ def run_upgrade_test():
             answers["releases/latest"] = {"tag_name": "../evil"}
             assert cli.newest_release() == "master"
         # What the website learns
-        status = {"containers": {"1": {"ok": False}, "2": {"ok": True, "new_open": ["/opt/x"]}, "9": {"ok": False}}}
+        status = {"containers": {"1": {"ok": False}, "2": {"ok": True, "new_open": ["/opt/x"], "access": {"ts": 1, "found": [], "partial": False}}, "9": {"ok": False}}}
         with mock.patch.multiple(cli, load_targets=lambda: targets, load_status=lambda: status):
             cli.write_health([{"check": "a", "status": "OK", "detail": "x"}, {"check": "b", "status": "FAIL", "detail": "broken"}], True)
             cli.write_health([{"check": "freeze_state", "status": "WARN", "detail": "x"}])
         health = json.loads((Path(td) / "health.json").read_text())
         assert health["problems"] == [] and health["update"] is True and health["open"] == [2] and health["offline"] == [1], health
+        assert health["access"] == {"2": {"ts": 1, "found": [], "partial": False}}, health
+        # What can the AI read? Kinds, folders and numbers, no names of files and no content
+        box = Path(td) / "box"
+        for name, text in {".env": "DB_HOST=db\nDB_PASSWORD=hunter2secret\n", "x/.env.example": "DB_PASSWORD=hunter2secret\n", "x/ca.pem": "-----BEGIN CERTIFICATE-----\nx", "keys/a.key": "-----BEGIN EC PRIVATE KEY-----\nx",
+                           "x/app.yml": "# password: hunter2secret\npassword: ${DB_PASSWORD}\npassword_file: /run/secrets/x\nmax_tokens: 128000\nlabel: Passwort vergessen?\n", "node_modules/y/.env": "TOKEN=abcdef123456\n"}.items():
+            (box / name).parent.mkdir(parents=True, exist_ok=True)
+            (box / name).write_text(text)
+        os.mkfifo(box / "x" / "pipe.env")
+        (box / "pics").mkdir()
+        for i in range(25):
+            (box / "pics" / f"private-{i}.jpg").write_bytes(b"x" * 11_000)
+        for i in range(3):
+            (box / "x" / f"icon-{i}.jpg").write_bytes(b"x")
+        p = subprocess.run([sys.executable, "-I", "-", "0", str(box)], input=cli.ACCESS_PY, capture_output=True, text=True, timeout=55)
+        assert p.returncode == 0, p.stderr
+        mine = [f for f in cli.access_found(p.stdout)["found"] if f["path"].startswith(str(box))]
+        assert mine == [{"kind": "secret", "path": str(box), "count": 2}, {"kind": "media", "path": str(box / "pics"), "count": 25}], mine
+        assert "hunter2" not in p.stdout and "private-" not in p.stdout
+        assert cli.access_found("x") is None and cli.access_found('{"found": [{"kind": "evil"}], "partial": 0}')["found"] == []
         # A new address: certificate for it, signed by a CA whose key is not kept
         certs = Path(td) / "certs"
         certs.mkdir()

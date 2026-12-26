@@ -1298,6 +1298,10 @@ def list_enrolled_containers() -> list[dict]:
         row["last_check"] = pick(check, ("ts", "tcp22", "ssh", "broker", "ok")) if isinstance(check, dict) else None
         if isinstance(check, dict) and check.get("new_open"):
             row["admin_todo"] = f"New folders are not locked yet. Ask the admin to run `pve-mcp add {vmid}` on the gateway."
+        if isinstance(check, dict) and isinstance(check.get("access"), dict):
+            # Only kinds: a list of the places would lead a misguided AI straight to them
+            kinds = sorted({str(f.get("kind")) for f in check["access"].get("found") or [] if isinstance(f, dict)})
+            row["access_check"] = {"ai_can_read": kinds, "note": f"Where this is, only the admin sees on the website: {WEB_URL}/#/ct/{vmid}. Do not search for it."} if kinds else {"ai_can_read": []}
         row["last_audit"] = last_audit.get(vmid)
         rows.append(row)
     return rows

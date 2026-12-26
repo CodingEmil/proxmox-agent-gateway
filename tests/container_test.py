@@ -442,6 +442,24 @@ def check_file_edit(c: Container) -> None:
     c.root("rm -rf /etc/demo.conf /etc/demo-link /srv/writable")
 
 
+def check_access(c: Container) -> None:
+    """The gateway sees what ai-ops can read, and nothing in locked folders."""
+    loader = importlib.machinery.SourceFileLoader("pve_mcp_access", str(ROOT / "pve-mcp"))
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader("pve_mcp_access", loader))
+    loader.exec_module(cli)
+    c.root("mkdir -p /srv/pictures /srv/secret-pictures /opt/tool /var/backups; for i in 1 2 3 4 5 6; do head -c 20000 /dev/zero > /srv/pictures/$i.jpg; done; cp /srv/pictures/* /srv/secret-pictures; "
+           "echo DB_PASSWORD=hunter2secret > /opt/tool/.env; head -c 20000 /dev/zero > /var/backups/all.sql; chmod 644 /opt/tool/.env /var/backups/all.sql; "
+           "printf '[Service]\\nExecStart=/bin/sleep 900\\nEnvironment=API_TOKEN=abc12345\\n' > /etc/systemd/system/demo-secret.service; "
+           "setsid python3 -c 'import time; time.sleep(60)' --password=hunter2secret >/dev/null 2>&1 </dev/null &")
+    c.enroll("--ops", "--protect", "/srv/private", "--protect", "/srv/secret-pictures")
+    p = c.ssh("ai", "ai-ops", "python3 -I - 0", stdin=cli.ACCESS_PY)
+    assert p.returncode == 0 and "hunter2" not in p.stdout, p
+    found = {(f["kind"], f["path"]) for f in cli.access_found(p.stdout)["found"]}
+    want = {("media", "/srv/pictures"), ("secret", "/opt/tool"), ("backup", "/var/backups"), ("secret", "/etc/systemd/system"), ("cmdline", "python3")}
+    assert want <= found and not any("secret-pictures" in path or "/srv/private" in path for _, path in found), found
+    c.root("pkill -f hunter2secret; rm -r /srv/pictures /srv/secret-pictures /opt/tool /var/backups/all.sql /etc/systemd/system/demo-secret.service", check=False)
+
+
 def check_services(c: Container) -> None:
     c.enroll("--ops", "--protect", "/srv/private")
     c.root("systemd-run --unit demo-broken /bin/false; sleep 1", check=False)
@@ -571,7 +589,7 @@ def check_downgrade_and_uninstall(c: Container) -> None:
 
 
 CHECKS = [check_unprivileged, check_home_locked, check_process_cleanup, check_ops, check_restart, check_disk_usage,
-          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands, check_file_edit, check_services, check_upgrade, check_remote_uninstall,
+          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands, check_file_edit, check_access, check_services, check_upgrade, check_remote_uninstall,
           check_network_guard, check_fixed_actions_only, check_deny_logs_again, check_downgrade_and_uninstall]
 
 

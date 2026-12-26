@@ -972,6 +972,169 @@ OPEN_SH = CANDIDATES_SH + r"""
 exit 0
 """
 
+# Runs as ai-ops inside the container, through stdin of python3: what can the AI really read? Prints kinds, folders and
+# numbers as JSON, never names of files or their content. argv: "1" if logs are locked, then the Compose folders.
+ACCESS_PY = r'''
+import json, os, re, stat, sys, time
+END = time.monotonic() + 35
+SYSTEM = set("bin boot dev etc home lib lib32 lib64 libx32 lost+found media mnt opt proc run sbin snap srv sys tmp usr var".split())
+SKIP = set("node_modules site-packages dist-packages vendor venv .venv .git __pycache__ .cache cache test tests testdata fixtures example examples samples locale locales i18n migrations licenses docs doc".split())
+SKIP_LIB = set("apt dpkg systemd ucf PackageKit command-not-found docker containerd containers python fwupd polkit-1 pam misc logrotate plocate private update-notifier ct-ops-broker ghostscript man-db".split())
+MEDIA = re.compile(r"\.(jpe?g|heic|heif|raw|raf|cr2|cr3|nef|arw|dng|mp4|mov|mkv|avi|m4v)$", re.I)
+DOCS = re.compile(r"\.(pdf|docx?|odt|xlsx?|ods|eml|mbox)$", re.I)
+DATA = re.compile(r"\.(db|sqlite3?|ibd|mdb)$", re.I)
+DUMP = re.compile(r"\.(sql|dump)(\.(gz|zst|xz|bz2))?$", re.I)
+ARCHIVE = re.compile(r"\.(tar|tgz|zip|7z|zst|gz)$", re.I)
+ENV = re.compile(r"^\.env(\..+)?$|\.env$")
+NO_REAL = re.compile(r"(example|sample|template|dist|default)", re.I)
+KEYFILE = re.compile(r"(\.(key|pem)|^id_(rsa|dsa|ecdsa|ed25519))$")
+NAMED = re.compile(r"(\.(kdbx|p12|pfx)|^\.(pgpass|netrc|git-credentials|my\.cnf))$")
+CONFIG = re.compile(r"\.(conf|cfg|cnf|ini|ya?ml|json|toml|properties|service)$", re.I)
+SETTING = re.compile(r"""^\s*(?:-\s*|export\s+|Environment=\s*)?["']?[\w.-]*(?:passw(?:or)?d|passphrase|secret|token|api_?key|private_?key)[\w-]*["']?\s*[:=]\s*["']?([^\s"',;]+)["']?,?\s*$""", re.I)
+ARGUMENT = re.compile(r"--?[\w-]*(?:password|passwd|secret|token|api-?key)[= ]([^\s-]\S{5,})|://[^/\s:@]+:([^/\s@]{4,})@", re.I)
+FAKE = re.compile(r"^(change_?me|password|secret|example|your|xxx|none|null|true|false|disabled|enabled|default|\W*$)|[${}<>]|^/|^https?:", re.I)
+found, seen, left = {}, set(), []
+
+def add(kind, folder, n=1):
+    hit = found.setdefault((kind, add.root), [0, folder])
+    hit[0] += n
+    hit[1] = os.path.commonpath([hit[1], folder]) if folder.startswith("/") else folder
+
+def head(path, size):
+    """Never a pipe or a link: those could hang or lead away."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read(size).decode("utf-8", "replace") if stat.S_ISREG(os.fstat(fd).st_mode) else ""
+
+def has_secret(path, strict):
+    for line in head(path, 200_000).splitlines():
+        m = SETTING.match(line)
+        value = m[1] if m else ""
+        if len(value) >= (8 if strict else 6) and not FAKE.search(value) and not value.isdigit() and (not strict or re.search(r"[\d\W_]", value)):
+            return True
+    return False
+
+def look(folder, name, path, count):
+    readable = lambda: os.access(path, os.R_OK)
+    big = lambda least: os.stat(path, follow_symlinks=False).st_size >= least
+    low = name.lower()
+    for kind, pattern in (("media", MEDIA), ("docs", DOCS)):
+        if pattern.search(name):
+            # After 20 real ones there is no need to touch every photo on a slow disk
+            if len(count[kind]) >= 20 or readable() and big(10_240):
+                count[kind].append(folder)
+            return
+    if ENV.search(name) and not NO_REAL.search(name):
+        if readable() and has_secret(path, False):
+            add("secret", folder)
+    elif KEYFILE.search(name):
+        if readable() and "PRIVATE KEY-----" in head(path, 4096):
+            add("secret", folder)
+    elif NAMED.search(name):
+        if readable() and big(1):
+            add("secret", folder)
+    elif DATA.search(name):
+        if readable() and big(10_240):
+            add("db", folder)
+    elif DUMP.search(name) or ARCHIVE.search(name) and "backup" in path.lower() and not re.match(r"(dpkg|apt|alternatives)\.", low):
+        if readable() and big(10_240):
+            add("backup", folder)
+    elif CONFIG.search(name) and not NO_REAL.search(name) and not low.startswith(("package", "tsconfig", "composer")):
+        if readable() and has_secret(path, True):
+            add("secret", folder)
+
+def walk(root, least, depth=6, limit=8000):
+    add.root = root
+    stop, stack, count = min(END, time.monotonic() + 6), [(root, 0)], {"media": [], "docs": []}
+    while stack:
+        folder, level = stack.pop()
+        try:
+            st = os.stat(folder)
+            if (st.st_dev, st.st_ino) in seen:
+                continue
+            seen.add((st.st_dev, st.st_ino))
+            with os.scandir(folder) as rows:
+                for e in rows:
+                    limit -= 1
+                    if limit < 0 or time.monotonic() > stop:
+                        left.append(root)
+                        stack = []
+                        break
+                    if e.is_symlink():
+                        continue
+                    if e.is_dir():
+                        if e.name.lower() not in SKIP and level < depth and e.path not in ("/home/ai-ops", "/home/ai-broker"):
+                            stack.append((e.path, level + 1))
+                    elif e.is_file():
+                        try:
+                            look(folder, e.name, e.path, count)
+                        except OSError:
+                            pass
+        except OSError:
+            continue
+    for kind, folders in count.items():
+        if len(folders) >= least:
+            add(kind, os.path.commonpath(folders), len(folders))
+
+def children(folder, skip=()):
+    try:
+        return sorted(os.path.join(folder, n) for n in os.listdir(folder) if n not in skip and os.path.isdir(os.path.join(folder, n)) and not os.path.islink(os.path.join(folder, n)))
+    except OSError:
+        return []
+
+logs_locked, projects = sys.argv[1] == "1", sys.argv[2:]
+own = [*children("/srv"), *children("/home", ("ai-ops", "ai-broker")), *children("/media"), *children("/mnt")]
+try:
+    for line in open("/proc/self/mounts", encoding="utf-8", errors="replace"):
+        path, kind = line.split(" ")[1:3]
+        if path != "/" and "\\" not in path and os.path.isdir(path) and not path.startswith(("/proc", "/sys", "/dev", "/run", "/var/lib/docker", "/var/lib/containers")) and kind not in ("tmpfs", "proc", "sysfs", "overlay", "cgroup2", "devpts", "mqueue", "fuse.lxcfs", "ramfs", "squashfs"):
+            own.append(path)
+except OSError:
+    pass
+# Small and telling places first, large ones last
+for path in ("/etc/systemd/system", "/etc/default"):
+    add.root = path
+    for folder, _, names in os.walk(path):
+        for n in names[:500]:
+            if not os.path.islink(os.path.join(folder, n)) and os.access(os.path.join(folder, n), os.R_OK) and has_secret(os.path.join(folder, n), True):
+                add("secret", folder)
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        if os.stat("/proc/" + pid).st_uid != os.getuid():
+            with open("/proc/" + pid + "/cmdline", "rb") as fh:
+                m = ARGUMENT.search(fh.read(20_000).decode("utf-8", "replace").replace("\0", " "))
+            if m and not FAKE.search(m[1] or m[2]):
+                with open("/proc/" + pid + "/comm", encoding="utf-8", errors="replace") as fh:
+                    add.root = fh.read().strip()
+                add("cmdline", add.root)
+    except OSError:
+        pass
+for path in ("/run/docker.sock", "/run/podman/podman.sock", "/run/containerd/containerd.sock", "/var/lib/incus/unix.socket"):
+    if os.access(path, os.W_OK):
+        add.root = path
+        add("docker", path)
+if logs_locked:
+    add.root = "/var/log"
+    for n in (os.listdir("/var/log") if os.access("/var/log", os.R_OK) else []):
+        p = os.path.join("/var/log", n)
+        if os.path.isfile(p) and os.access(p, os.R_OK) and os.path.getsize(p) and not re.match(r"(dpkg|alternatives|bootstrap|fontconfig|wtmp|btmp|lastlog|faillog|README)", n):
+            add("logs", "/var/log")
+for root in dict.fromkeys(projects):
+    walk(root, 20)
+for root in ["/var/backups", *children("/opt"), *children("/var/www"), *children("/", SYSTEM), *children("/var/lib", SKIP_LIB)]:
+    walk(root, 20)
+for root in dict.fromkeys(own):
+    walk(root, 5)
+print(json.dumps({"found": [{"kind": k, "path": p, "count": n} for (k, _), (n, p) in found.items()][:60], "partial": sorted(set(left))[:20]}))
+'''
+
+ACCESS_KINDS = {"secret": L("Passwörter oder Schlüssel", "Passwords or keys"), "cmdline": L("Passwort in der Befehlszeile von", "Password in the command line of"),
+                "docker": L("Voller Zugriff auf Docker", "Full access to Docker"), "media": L("Fotos und Videos", "Photos and videos"), "docs": L("Dokumente", "Documents"),
+                "db": L("Datenbank", "Database"), "backup": L("Backup", "Backup"), "logs": L("Logs, obwohl gesperrt", "Logs, although locked")}
+
 LABELS = {"photos": L("Fotos und Videos", "Photos and videos"), "docs": L("Dokumente", "Documents"), "music": L("Musik", "Music"), "db": L("Datenbank", "Database")}
 
 # Known apps: (name, pattern for the Docker image, folders of an installation without Docker, {folder in the Docker container: content}).
@@ -1325,8 +1488,8 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
     def plan(ops: bool, compose: dict):
         for p in a.protect:
             if any(blocks_compose(p, c) for c in compose.values()):
-                raise CliError(L(f"{p} enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner",
-                                 f"{p} contains a Compose project and cannot be locked as a whole, only its subfolders"))
+                raise CliError(L(f"{p} enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner. Passwortdateien darin sperrt der Assistent ohne --protect",
+                                 f"{p} contains a Compose project and cannot be locked as a whole, only its subfolders. The wizard without --protect locks password files in it"))
         return folder_choices(scan, mounts, old_protect, list(compose.values()), stay_open)
 
     # Recommendation: maintenance for a new container, otherwise what the admin chose before
@@ -1403,8 +1566,8 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
             warn(L("Bitte einen absoluten Pfad ohne Anführungszeichen eingeben, z. B. /opt/geheim",
                    "Please enter an absolute path without quotes, e.g. /opt/secret"))
         elif any(blocks_compose(p, c) for c in compose.values()):
-            warn(L("Enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner",
-                   "Contains a Compose project and cannot be locked as a whole, only its subfolders"))
+            warn(L("Enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner. Passwortdateien darin sperrt der Assistent ohne --protect",
+                   "Contains a Compose project and cannot be locked as a whole, only its subfolders. The wizard without --protect locks password files in it"))
         elif remote(f'p={shlex.quote(p)}; [ -e "$p" ] && [ "$(readlink -f "$p")" = "$p" ]')[0] != 0:
             warn(L(f"{p} gibt es im Container nicht (oder der Pfad enthält einen Symlink)",
                    f"{p} does not exist in the container (or the path contains a symlink)"))
@@ -1564,6 +1727,17 @@ def new_open_folders(out: str, entry: dict) -> list[str]:
     return new[:50]
 
 
+def access_found(out: str) -> dict | None:
+    """The answer of ACCESS_PY. It comes from a container, so only the expected survives."""
+    try:
+        data = json.loads(out)
+        found = [{"kind": f["kind"], "path": printable(f["path"])[:180], "count": f["count"]} for f in data["found"][:60]
+                 if f["kind"] in ACCESS_KINDS and isinstance(f["path"], str) and type(f["count"]) is int]
+        return {"ts": int(time.time()), "found": sorted(found, key=lambda f: (list(ACCESS_KINDS).index(f["kind"]), f["path"])), "partial": bool(data["partial"])}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def check_one(vmid: str, entry: dict) -> dict:
     ip = str(entry.get("host", ""))
     res = {"ts": now_iso(), "host": ip, "tcp22": tcp22(ip), "ssh": "-", "broker": "-"}
@@ -1577,6 +1751,10 @@ def check_one(vmid: str, entry: dict) -> dict:
             res["ssh"] = "ok" if rc == 0 else "timeout" if rc < 0 else f"fail rc={rc}"
             if rc == 0:
                 res["new_open"] = new_open_folders(out.decode("utf-8", errors="replace"), entry)
+                # Counter-check with the rights of the AI, but without the AI: what can it really read?
+                script = "python3 -I - " + " ".join(shlex.quote(d) for d in ["1" if entry.get("deny_logs") else "0", *dirs])
+                rc, out = run_capped(ssh_args(CONFIG_DIR / "ai_ops_key", "ai-ops", ip, kh) + [script], ACCESS_PY.encode(), 58)
+                res["access"] = access_found(out.decode("utf-8", errors="replace")) if rc == 0 else None
         if entry.get("access") == "ops":
             rc, out = run_capped(ssh_args(CONFIG_DIR / "broker_key", "ai-broker", ip, kh), b'{"verb":"check"}\n', 60)
             try:
@@ -1647,6 +1825,8 @@ def check_line(vmid: str, entry: dict, r: dict, color: bool) -> str:
         line += "\n    " + paint(L(f"! Für die KI lesbar, aber nicht entschieden: {printable(', '.join(r['new_open']))[:300]}"
                                  f"  →  pve-mcp add {vmid}",
                                    f"! The AI can read these, but nobody has decided it: {printable(', '.join(r['new_open']))[:300]}  →  pve-mcp add {vmid}"), "yellow", on=color)
+    for f in (r.get("access") or {}).get("found", [])[:8]:
+        line += "\n    " + paint(L("! Die KI kann lesen: ", "! The AI can read: ") + f"{ACCESS_KINDS[f['kind']]}  {f['path']}", "yellow", on=color)
     if r.get("broker_failures"):
         line += "\n    " + paint(f"! {printable(str(r['broker_failures']))[:500]}", "yellow", on=color)
     return line
@@ -2172,6 +2352,7 @@ def write_health(checks: list[dict], update: bool | None = None) -> None:
             "problems": [{"check": c["check"], "detail": c["detail"][:400]} for c in checks if c["status"] != "OK" and c["check"] != "freeze_state"][:20],
             "update": bool(before.get("update")) if update is None else update,
             "open": sorted(int(k) for k, v in known.items() if v.get("new_open")),
+            "access": {k: v["access"] for k, v in known.items() if isinstance(v.get("access"), dict)},
             "offline": sorted(int(k) for k, v in known.items() if v.get("ok") is False)}
     try:
         atomic_write(path, json.dumps(data, ensure_ascii=False) + "\n", 0o644)

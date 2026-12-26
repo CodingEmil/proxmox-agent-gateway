@@ -69,3 +69,9 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 | API only · Docker `proxmox-mcp` variants, [Proximo](https://github.com/john-broadway/proximo) | Cluster monitoring and lifecycle control via API | Token privileges determine scope. API-only monitoring provides no in-container maintenance shell. |
 | Host SSH · [ProxmoxMCP-Plus](https://github.com/im-xiangda-li/ProxmoxMCP-Plus) (commands are optional), [husniadil/proxmox-mcp-server](https://github.com/husniadil/proxmox-mcp-server), [lidless-labs/proxmox-mcp](https://github.com/lidless-labs/proxmox-mcp) | SSH to the hypervisor, then `pct exec` | An SSH credential with root or `pct exec` rights extends the impact of compromise to the host or all its containers. |
 | **proxmox-agent-gateway** | Read-only monitoring API plus direct SSH to each enrolled LXC | Gateway holds target keys. Linux ACLs restrict shell access and an optional broker handles privileged work. |
+
+## What can the AI really read?
+
+After connecting a container and then once a day, the gateway checks this by itself, with the rights of the AI but without the AI. It looks for readable passwords and private keys, photos, documents, databases, backups, passwords in command lines and access to Docker. It reports only the kind, the folder and a number. The page of the container shows it, with the command for locking or a button for what is intended. The AI only learns which kinds were found, not where.
+
+A result without findings is no guarantee. The check knows typical places and file names, looks only at a part of very large folders, does not search all of `/etc`, and does not test whether a local service answers without a login. An approved root command can still read everything.
