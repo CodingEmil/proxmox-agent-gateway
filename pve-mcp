@@ -701,11 +701,19 @@ def bootstrap_oneliner(pubkey: str, own_ip: str, now: datetime.datetime | None =
 
 
 def ask(prompt: str, default_yes: bool = False) -> bool:
-    try:
-        ans = input(prompt).strip().lower()
-    except EOFError:
-        return False
-    return ans in ("j", "ja", "y", "yes") or (default_yes and ans == "")
+    for _ in range(3):
+        try:
+            ans = input(prompt)
+        except EOFError:
+            return False
+        # A web console may send invisible characters along, for example of an arrow key or a paste
+        ans = "".join(c for c in re.sub(r"\x1b(\[[0-9;?]*[ -/]*[@-~]|O.)?", "", ans) if c.isprintable()).strip().lower()
+        if ans in ("j", "ja", "y", "yes") or default_yes and ans == "":
+            return True
+        if ans in ("n", "nein", "no", ""):
+            return False
+        warn(L("Das habe ich nicht verstanden. Bitte j oder n eingeben.", "I did not understand that. Please enter y or n."))
+    return False
 
 
 def new_enroll_key(folder: Path) -> str:
@@ -3062,6 +3070,7 @@ def cmd_token_help(_a) -> int:
 # ==================== Offline selftest ====================
 
 def selftest() -> int:
+    from unittest import mock
     global CONFIG_DIR, STATE_DIR
     tmp = Path(tempfile.mkdtemp(prefix="pve-mcp-selftest-"))
     saved = (CONFIG_DIR, STATE_DIR)
@@ -3263,6 +3272,9 @@ def selftest() -> int:
                 raise AssertionError(f"Must fail-closed on {bad_shape!r}")
             except ValueError:
                 pass
+        for typed, default, want in ((["\x1b[200~j\x1b[201~"], True, True), (["\x1b[Aj"], True, True), (["?", "n"], True, False), (["x"] * 3, True, False), ([""], False, False), ([""], True, True)):
+            with mock.patch("builtins.input", side_effect=typed), contextlib.redirect_stdout(io.StringIO()):
+                assert ask("", default) is want, (typed, default)
         # A role on /nodes replaces the read rights from /
         assert hidden_nodes({"/": {"Sys.Audit": 1}, "/nodes": {"Sys.Syslog": 1}}) and hidden_nodes({"/nodes/pve": {"Sys.Syslog": 1}})
         assert not hidden_nodes({"/": {"Sys.Audit": 1}, "/nodes": {p: 1 for p in HOST_LOG_PRIVS.split()}, "/vms": {"VM.Audit": 1}})
