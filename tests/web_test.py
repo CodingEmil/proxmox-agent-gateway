@@ -1038,14 +1038,23 @@ def test_create(b: Browser) -> None:
     said = denied(server.create_container, "new-app", "", "", "x")
     assert "local-lvm" not in said and "backups:vztmpl/debian-13.tar.zst" in said, said
     args = ("new-app", "backups:vztmpl/debian-13.tar.zst", "local-lvm", "Für Paperless")
-    assert "local-lvm" in denied(server.create_container, "new-app", args[1], "", "x") and "vmbr0" in denied(server.create_container, *args, bridge="vmbr9")
+    assert "vmbr0" in denied(server.create_container, *args, bridge="vmbr9")
     for bad in ({"cores": 99}, {"memory_mib": 1}, {"disk_gib": 9999}, {"vlan": 5000}):
         denied(server.create_container, *args, **bad)
     denied(server.create_container, "immich", *args[1:])
     denied(server.create_container, "a b;c", *args[1:])
-    res = server.create_container(*args, vlan=20)
+    for template, storage, want in (("local:vztmpl/debian-13.tar.zst", "", "--add create --storage local`"), ("debian-12.tar.zst", "", "backups:vztmpl/debian-13.tar.zst"),
+                                    (args[1], "tank", "--add create --storage tank`"), ("backups:vztmpl/nope.tar.zst", "", "is not on backups")):
+        assert want in (said := denied(server.create_container, "new-app", template, storage, "x")), said
+    can = {"templates": ["a:vztmpl/x.tar.zst", "b:vztmpl/x.tar.zst"], "template_storages": ["a", "b"], "storages": ["c", "d"]}
+    assert "a:vztmpl/x.tar.zst, b:vztmpl" in denied(guests.Guests.pick_template, "x.tar.zst", can) and denied(guests.Guests.pick_storage, "", can) == "Choose a storage: c, d"
+    empty = {"templates": [], "template_storages": [], "storages": []}
+    assert "--add create`" in denied(guests.Guests.pick_template, "x.tar.zst", empty) and "--add create`" in denied(guests.Guests.pick_storage, "", empty)
+    assert "download" in denied(guests.Guests.pick_template, "x.tar.zst", {**empty, "template_storages": ["a"]})
+    res = server.create_container("new-app", "debian-13.tar.zst", "", "Für Paperless", vlan=20)  # the file name is enough, and there is only one storage
     row = pending(b)
     assert res["vmid"] == row["vmid"] == 131 and row["context"]["bridge"] == "vmbr0" and row["category"] == "create", (res, row)
+    assert row["action"]["template"] == args[1] and row["action"]["storage"] == "local-lvm", row
     done = allow(b, res, 131)
     sent = FakeProxmox.writes[-1][2]
     assert sent["unprivileged"] == "1" and sent["pool"] == "ai" and sent["net0"] == "name=eth0,bridge=vmbr0,ip=dhcp,tag=20" and "password" not in sent, sent

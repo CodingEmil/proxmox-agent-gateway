@@ -2147,7 +2147,65 @@ def cmd_host_logs(a) -> int:
     return 0
 
 
-def guest_extra(name: str, storages: list[str]) -> int:
+def choose_one(label: str, options: list[str], option: str) -> str:
+    """The only possibility, or a question. The first one is the default."""
+    if len(options) == 1:
+        return options[0]
+    if not sys.stdin.isatty():
+        raise CliError(L(f"{label}: Es gibt mehrere ({', '.join(options)}). Nenne einen mit {option}", f"{label}: there are several ({', '.join(options)}). Name one with {option}"))
+    print(f"{label}:")
+    for i, name in enumerate(options, 1):
+        print(f"  {i}  {name}")
+    for _ in range(3):
+        typed = _prompt_default(L("Nummer oder Name", "Number or name"), "1")
+        if typed in options:
+            return typed
+        if typed.isascii() and typed.isdigit() and 1 <= int(typed) <= len(options):
+            return options[int(typed) - 1]
+    raise CliError(L("Keine gültige Auswahl", "No valid choice"))
+
+
+def find_create_places() -> tuple[list[str], list[str], list[str]]:
+    """Storages for templates, storages for disks and bridges of one node, the most likely ones first. Uses the read-only token."""
+    best: tuple[list[str], list[str], list[str]] = ([], [], [])
+    for node in sorted(str(n["node"]) for n in pve_get("nodes") or [] if n.get("status") == "online"):  # the website also takes the first one that has everything
+        try:
+            rows = sorted(pve_get(f"nodes/{node}/storage?enabled=1") or [], key=lambda s: -(s.get("avail") or 0))
+            kinds = {str(s["storage"]): str(s.get("content") or "").split(",") for s in rows}
+            templates = [s for s, content in kinds.items() if "vztmpl" in content]
+            if len(templates) > 1:
+                templates.sort(key=lambda s: -len(pve_get(f"nodes/{node}/storage/{s}/content?content=vztmpl") or []))
+            bridges = sorted((i for i in pve_get(f"nodes/{node}/network") or [] if i.get("type") in ("bridge", "OVSBridge")), key=lambda i: (not i.get("gateway"), str(i["iface"])))
+        except (CliError, OSError):  # e.g. a node that is just going down
+            continue
+        found = (templates, [s for s, content in kinds.items() if "rootdir" in content], [str(i["iface"]) for i in bridges])
+        if all(found):
+            return found
+        best = max(best, found, key=lambda f: sum(map(bool, f)))
+    return best
+
+
+def create_places(storages: list[str], bridge: str) -> tuple[list[str], str]:
+    """What the admin has not named is looked up in Proxmox. An empty result means that it could not be found."""
+    if storages and bridge:
+        return storages, bridge
+    try:
+        templates, disks, bridges = find_create_places()
+    except (CliError, OSError, KeyError, TypeError, ValueError) as exc:
+        info(L(f"Speicher und Bridge konnte ich nicht nachsehen: {exc}", f"Could not look up storages and bridges: {exc}"))
+        return storages, bridge
+    if not storages:
+        if templates and disks:
+            storages = list(dict.fromkeys([choose_one(L("Speicher für Templates", "Storage for templates"), templates, "--storage"),
+                                           choose_one(L("Speicher für die Festplatten", "Storage for the disks"), disks, "--storage")]))
+        else:
+            info(L("Kein Speicher für Templates gefunden", "Found no storage for templates") if not templates else L("Kein Speicher für Container-Festplatten gefunden", "Found no storage for disks of containers"))
+    if not bridge and bridges:
+        bridge = choose_one(L("Netzwerk-Bridge", "Network bridge"), bridges, "--bridge")
+    return storages, bridge
+
+
+def guest_extra(name: str, storages: list[str], bridge: str = "") -> int:
     """Commands for the Proxmox host that give the token of the website one more right."""
     path = CONFIG_DIR / "guest_token"
     token = path.read_text().strip().rpartition("=")[0] if path.is_file() else ""
@@ -2156,17 +2214,22 @@ def guest_extra(name: str, storages: list[str]) -> int:
     role, guest_privs, storage_privs = GUEST_EXTRAS[name]
     if any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,99}", s) for s in storages):
         raise CliError(L("Ungültiger Speichername", "Invalid name of a storage"))
+    if bridge and (name != "create" or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,14}", bridge)):
+        raise CliError(L("--bridge braucht --add create und den Namen einer Bridge, zum Beispiel vmbr0", "--bridge needs --add create and the name of a bridge, for example vmbr0"))
     print({"backup": L("Damit kann die KI anfragen, ein Backup zu starten. Nur auf den Speicher, den du hier nennst. Alte Backups löscht sie nie.",
                        "This lets the AI ask to start a backup. Only to the storage that you name here. It never deletes old backups."),
            "disk": L("Damit kann die KI anfragen, eine Festplatte zu vergrößern, höchstens um 100 GB auf einmal. Verkleinern geht nie.",
                      "This lets the AI ask to enlarge a disk, by at most 100 GB at a time. It can never shrink one."),
            "options": L("Damit kann die KI anfragen, ob ein Gast mit dem Host startet.", "This lets the AI ask whether a guest starts together with the host."),
-           "create": L(f"Damit kann die KI anfragen, neue Container anzulegen. Sie kommen in den Pool {GUEST_POOL}. Nur dort gilt das Recht, deine anderen Gäste bleiben außen vor.\n"
-                       "Nenne mit --storage den Speicher für die Festplatten und den für die Templates. Heißt deine Bridge nicht vmbr0, ändere sie in der letzten Zeile.",
-                       f"This lets the AI ask for new containers. They go into the pool {GUEST_POOL}. The right counts only there, not for your other guests.\n"
-                       "Name the storage for the disks and the one for the templates with --storage. If your bridge is not vmbr0, change it in the last line."),
+           "create": L(f"Damit kann die KI anfragen, neue Container anzulegen. Sie kommen in den Pool {GUEST_POOL}. Nur dort gilt das Recht, deine anderen Gäste bleiben außen vor.",
+                       f"This lets the AI ask for new containers. They go into the pool {GUEST_POOL}. The right counts only there, not for your other guests."),
            "vm": L("Damit kann die KI Befehle in VMs anfragen. Der QEMU-Gastagent muss in der VM laufen. Danach schaltest du jede VM einzeln auf der Website frei.",
                    "This lets the AI ask for commands in VMs. The QEMU guest agent has to run in the VM. After that you open each VM on the website.")}[name] + "\n")
+    if name == "create":
+        storages, bridge = create_places(storages, bridge)
+        if not bridge:
+            bridge = "vmbr0"
+            print(L("  Heißt deine Bridge nicht vmbr0, ändere sie in der letzten Zeile.\n", "  If your bridge is not vmbr0, change it in the last line.\n"))
     if storage_privs and not storages:
         print(L("  Ersetze SPEICHER durch den Namen aus Proxmox, zum Beispiel local.\n", "  Replace STORAGE by the name in Proxmox, for example local.\n"))
         storages = [L("SPEICHER", "STORAGE")]
@@ -2177,7 +2240,7 @@ def guest_extra(name: str, storages: list[str]) -> int:
     if name == "create":
         lines.append(f"pveum pool add {GUEST_POOL} 2>/dev/null || true")
         places = [f"/pool/{GUEST_POOL}"]
-    places += [f"/storage/{s}" for s in storages] + (["/sdn/zones/localnetwork/vmbr0"] if name == "create" else [])
+    places += [f"/storage/{s}" for s in storages] + ([f"/sdn/zones/localnetwork/{bridge}"] if name == "create" else [])
     lines += [f"pveum acl modify {where} --users {user} --tokens '{token}' --roles {role}" for where in places]
     print("\n".join(lines) + "\n")
     if name == "vm":
@@ -2189,7 +2252,7 @@ def guest_extra(name: str, storages: list[str]) -> int:
 
 def cmd_guest_control(a) -> int:
     if a.add:
-        return guest_extra(a.add, a.storage)
+        return guest_extra(a.add, a.storage, a.bridge)
     path = CONFIG_DIR / "guest_token"
     ensure_guest_token_file()
     if a.remove:
@@ -3471,6 +3534,22 @@ def selftest() -> int:
                 assert ask("", default) is want, (typed, default)
         basic = {p: 1 for p in GUEST_PRIVS}
         assert extra_rights({"/vms": basic}) == [] and len(extra_rights({"/vms": {**basic, "VM.Backup": 1}, "/storage/x": {"Datastore.AllocateSpace": 1}})) == 1
+        proxmox = {"nodes": [{"node": "a", "status": "offline"}, {"node": "b", "status": "online"}, {"node": "c", "status": "online"}],
+                   "nodes/b/storage?enabled=1": [{"storage": "local", "content": "iso,vztmpl"}], "nodes/b/network": [{"iface": "vmbr0", "type": "bridge"}],
+                   "nodes/c/storage?enabled=1": [{"storage": "nas", "content": "vztmpl,backup", "avail": 9}, {"storage": "local", "content": "iso,vztmpl", "avail": 1}, {"storage": "local-lvm", "content": "rootdir,images"}],
+                   "nodes/c/storage/nas/content?content=vztmpl": [], "nodes/c/storage/local/content?content=vztmpl": [{"volid": "x"}],
+                   "nodes/c/network": [{"iface": "eno1", "type": "eth"}, {"iface": "vmbr0", "type": "bridge"}, {"iface": "vmbr1", "type": "OVSBridge", "gateway": "192.0.2.1"}]}
+        with mock.patch.dict(globals(), pve_get=lambda path, *_: proxmox[path]), contextlib.redirect_stdout(io.StringIO()):
+            assert find_create_places() == (["local", "nas"], ["local-lvm"], ["vmbr1", "vmbr0"]), find_create_places()
+            with mock.patch("sys.stdin", mock.Mock(isatty=lambda: True)), mock.patch("builtins.input", side_effect=["", "vmbr0"]):
+                assert create_places([], "") == (["local", "local-lvm"], "vmbr0")
+            assert create_places(["local"], "vmbr9") == (["local"], "vmbr9")
+            with mock.patch("sys.stdin", mock.Mock(isatty=lambda: False)):
+                try:
+                    create_places([], "")
+                    raise AssertionError("must not guess")
+                except CliError as exc:
+                    assert "--storage" in str(exc)
         assert len(extra_rights({"/vms": basic, "/pool/ai": {p: 1 for p in GUEST_EXTRAS["create"][1]}})) == 1
         # A role on /nodes replaces the read rights from /
         assert hidden_nodes({"/": {"Sys.Audit": 1}, "/nodes": {"Sys.Syslog": 1}}) and hidden_nodes({"/nodes/pve": {"Sys.Syslog": 1}})
@@ -3739,6 +3818,7 @@ def main(argv=None) -> int:
     s.add_argument("--add", choices=tuple(GUEST_EXTRAS), help=L("Ein weiteres Recht: Backups starten, Festplatten vergrößern, in VMs arbeiten, Autostart ändern oder Container anlegen",
         "One more right: start backups, enlarge disks, work in VMs, change the start at boot or create containers"))
     s.add_argument("--storage", action="append", default=[], metavar="NAME", help=L("Speicher dafür (mehrfach möglich)", "Storage for it (can be repeated)"))
+    s.add_argument("--bridge", default="", metavar="NAME", help=L("Netzwerk-Bridge für neue Container (nur mit --add create)", "Network bridge for new containers (only with --add create)"))
     s.add_argument("--remove", action="store_true", help=L("Wieder ausschalten", "Turn it off again"))
     s = cmds["host-logs"]
     s.add_argument("--remove", action="store_true", help=L("Wieder ausschalten", "Turn it off again"))

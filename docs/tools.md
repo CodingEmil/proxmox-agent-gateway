@@ -95,7 +95,7 @@ All changes follow the rules on the [website](website.md). If one has to wait fo
 | `test_backup(vmid, reason)` | Restore the newest backup as a copy without network, start it, delete it | approval + extra rights |
 | `grow_disk(vmid, disk, add_gib, reason)` | Make a disk 1 to 100 GiB larger | approval + extra right |
 | `set_start_at_boot(vmid, on, reason)` | Start with the Proxmox host or not | approval + extra right |
-| `create_container(name, template, storage, reason, cores=1, memory_mib=1024, disk_gib=8, bridge="", vlan=0)` | New unprivileged container with DHCP in the pool `ai` | approval + extra right |
+| `create_container(name, template, storage, reason, cores=1, memory_mib=1024, disk_gib=8, bridge="", vlan=0)` | New unprivileged container with DHCP in the pool `ai`. The file name of the template is enough, `storage` can be empty if only one is allowed | approval + extra right |
 | `get_vm_info(vmid)` | System, file systems and addresses of a VM through the QEMU guest agent | VM opened on the website |
 | `run_in_vm(vmid, command, reason)` | One command in a VM, as root or in PowerShell | approval with password + extra right |
 

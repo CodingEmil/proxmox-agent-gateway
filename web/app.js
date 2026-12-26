@@ -133,7 +133,7 @@ const TEXT = {
     maintenance: "Automatische Wartung", maintenanceText: "Installiert Systemupdates zu einer festen Zeit, auch wenn keine KI verbunden ist. Vorher macht das Gateway einen Snapshot, wo das geht. Es gilt für verbundene Container, bei denen Systemupdates ohne Nachfrage laufen.", maintenanceFor: "Zurzeit: {names}", maintenanceNone: "Zurzeit trifft das auf keinen Container zu.", maintenanceRuns: "Läuft gerade", byPlan: "geplante Wartung",
     turnOn: "Einschalten", turnOff: "Ausschalten", weekday: "Tag", hour: "Uhrzeit", day_0: "Montag", day_1: "Dienstag", day_2: "Mittwoch", day_3: "Donnerstag", day_4: "Freitag", day_5: "Samstag", day_6: "Sonntag", day_7: "Jeden Tag", oclock: "{h} Uhr",
     c_create: "Neue Container anlegen", d_create: "Nur in einem eigenen Pool", n_create: "Der Container bekommt Internet und eine Adresse per DHCP. Danach verbindest du ihn selbst mit dem Gateway.", "a_guest-create": "Container anlegen: {name}", "a_guest-options_on": "Beim Booten starten", "a_guest-options_off": "Beim Booten nicht mehr starten",
-    n_options: "Gilt ab dem nächsten Start des Proxmox-Hosts.", template: "Vorlage", storage: "Speicher", network: "Netzwerk", moreOptions: "Autostart ändern", moreCreate: "Neue Container anlegen", alsoProblems: "Auch bei Problemen melden",
+    n_options: "Gilt ab dem nächsten Start des Proxmox-Hosts.", template: "Vorlage", storage: "Speicher", network: "Netzwerk", moreOptions: "Autostart ändern", moreCreate: "Neue Container anlegen", moreIncomplete: "Unvollständig", lackTemplateStorage: "Kein Speicher mit Templates ist freigegeben.", lackTemplate: "Auf {names} liegt kein Template. Lade eins in Proxmox herunter: Speicher, CT-Templates, Templates.", lackStorage: "Kein Speicher für die Festplatten von Containern ist freigegeben.", lackBridge: "Keine Netzwerk-Bridge ist freigegeben.", alsoProblems: "Auch bei Problemen melden",
   },
   en: {
     overview: "Overview", rules: "Rules", permissions: "Access", settings: "Settings", filters: "Filters",
@@ -266,7 +266,7 @@ const TEXT = {
     maintenance: "Automatic maintenance", maintenanceText: "Installs system updates at a fixed time, also when no AI is connected. The gateway makes a snapshot first where that is possible. It covers connected containers whose system updates run without asking.", maintenanceFor: "At the moment: {names}", maintenanceNone: "At the moment this is true for no container.", maintenanceRuns: "Running now", byPlan: "planned maintenance",
     turnOn: "Turn on", turnOff: "Turn off", weekday: "Day", hour: "Time", day_0: "Monday", day_1: "Tuesday", day_2: "Wednesday", day_3: "Thursday", day_4: "Friday", day_5: "Saturday", day_6: "Sunday", day_7: "Every day", oclock: "{h}:00",
     c_create: "Create new containers", d_create: "Only in a pool of their own", n_create: "The container gets internet and an address from DHCP. You connect it to the gateway yourself afterwards.", "a_guest-create": "Create a container: {name}", "a_guest-options_on": "Start at boot", "a_guest-options_off": "No longer start at boot",
-    n_options: "Counts from the next start of the Proxmox host.", template: "Template", storage: "Storage", network: "Network", moreOptions: "Change the start at boot", moreCreate: "Create new containers", alsoProblems: "Also send a message about problems",
+    n_options: "Counts from the next start of the Proxmox host.", template: "Template", storage: "Storage", network: "Network", moreOptions: "Change the start at boot", moreCreate: "Create new containers", moreIncomplete: "Incomplete", lackTemplateStorage: "No storage with templates is allowed.", lackTemplate: "There is no template on {names}. Download one in Proxmox: storage, CT Templates, Templates.", lackStorage: "No storage for the disks of containers is allowed.", lackBridge: "No network bridge is allowed.", alsoProblems: "Also send a message about problems",
   },
 };
 
@@ -931,8 +931,14 @@ function rulesPage(tab) {
   const c = { vmid: 0, rules: data.defaults }, f = data.features;
   const extra = (on, title, name, hint) => h("div", { class: "row section" }, h("div", { class: "title-row" }, h("h3", {}, t(title)), on && h("span", { class: "state good" }, icon("check"), t("moreOn"))),
     hint && h("p", { class: "muted small" }, t(hint)), !on && command(fromHost("pve-mcp guest-control --add " + name)));
+  // The right alone is not enough: without a template, a place for the disk or a bridge every request fails
+  const lacks = f.create ? [!f.create.template_storages.length ? "lackTemplateStorage" : !f.create.templates.length && "lackTemplate", !f.create.storages.length && "lackStorage", !f.create.bridges.length && "lackBridge"].filter(Boolean) : [];
+  const createRow = () => !lacks.length ? extra(!!f.create, "moreCreate", "create") : h("div", { class: "row section" },
+    h("div", { class: "title-row" }, h("h3", {}, t("moreCreate")), h("span", { class: "state" }, t("moreIncomplete"))),
+    h("ul", { class: "small" }, lacks.map((key) => h("li", {}, t(key, { names: f.create.template_storages.join(", ") })))),
+    lacks.some((key) => key !== "lackTemplate") && command(fromHost("pve-mcp guest-control --add create")));
   const advanced = () => data.guest_control ? section(t("more"), h("p", { class: "muted" }, t("moreText")), h("div", { class: "group" },
-      extra(f.backup.length > 0, "moreBackup", "backup"), extra(f.disk, "moreDisk", "disk"), extra(f.vm, "moreVm", "vm", "vmHint"), extra(f.options, "moreOptions", "options"), extra(!!f.create, "moreCreate", "create"))) : noControl();
+      extra(f.backup.length > 0, "moreBackup", "backup"), extra(f.disk, "moreDisk", "disk"), extra(f.vm, "moreVm", "vm", "vmHint"), extra(f.options, "moreOptions", "options"), createRow())) : noControl();
   return [heading(t("defaults"), t("defaultsLead")), ...tabs("#/rules", tab, t("defaults"), [
     ["", "containers", () => [profiles(c), ruleGroup(c, false)]],
     ["proxmox", "Proxmox", () => [profiles(c), ruleGroup(c, true), !data.guest_control && noControl()]],

@@ -291,7 +291,7 @@ It makes a new certificate and tells containers with maintenance rights the new 
 | `pve-mcp client-config` | Show where to connect an AI client, and the settings for doing it by hand |
 | `pve-mcp upgrade` | Update the gateway and all connected containers (`--check` only looks) |
 | `pve-mcp web-password` | Set up the website or give it a new password (`--ask` to choose it yourself) |
-| `pve-mcp guest-control` | Let the AI ask to start, stop and resize containers and VMs, and make snapshots before changes (`--remove` turns it off). `--add backup --storage NAME`, `--add disk --storage NAME`, `--add vm`, `--add options` and `--add create --storage NAME` show how to allow backups, larger disks, work in VMs, the start at boot and new containers |
+| `pve-mcp guest-control` | Let the AI ask to start, stop and resize containers and VMs, and make snapshots before changes (`--remove` turns it off). `--add backup --storage NAME`, `--add disk --storage NAME`, `--add vm`, `--add options` and `--add create` show how to allow backups, larger disks, work in VMs, the start at boot and new containers. For new containers it finds the storages and the network bridge itself and asks if there are several (`--storage` and `--bridge` name them) |
 | `pve-mcp host-logs` | Let the AI read the journal of the Proxmox host (`--remove` turns it off) |
 | `pve-mcp change-ip [IP]` | Give the gateway a new address |
 | `pve-mcp language en` | Change the language of the command line (`en` or `de`) |

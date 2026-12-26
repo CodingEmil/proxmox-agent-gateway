@@ -2488,7 +2488,7 @@ def set_start_at_boot(vmid: int, on: bool, reason: str) -> dict[str, Any]:
 
 @tool(RESTART_ANN)
 def create_container(name: str, template: str, storage: str, reason: str, cores: int = 1, memory_mib: int = 1024, disk_gib: int = 8, bridge: str = "", vlan: int = 0) -> dict[str, Any]:
-    """Create and start a new unprivileged LXC with an address from DHCP, for example for a new app. Try it with empty template and storage first: the error names the possible ones. The new container has its own number (vmid in the result). It cannot be entered until the admin has connected it: tell the user to open it on the website, there is the command. The admin confirms the creation. reason: one plain sentence for the admin, in the user's language."""
+    """Create and start a new unprivileged LXC with an address from DHCP, for example for a new app. template: the file name is enough, for example debian-13-standard_13.6-1_amd64.tar.zst. With an empty one the error names those that exist. storage: where the disk goes, not the template. Leave it empty, the error names the choices if there is more than one. If the gateway lacks a right, the error has the command for it: give it to the user word for word. The new container has its own number (vmid in the result). It cannot be entered until the admin has connected it: tell the user to open it on the website, there is the command. The admin confirms the creation. reason: one plain sentence for the admin, in the user's language."""
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("The admin needs a reason")
     action = {"verb": "guest-create", "name": name, "template": template, "storage": storage, "cores": cores, "memory": memory_mib, "disk_gib": disk_gib,
