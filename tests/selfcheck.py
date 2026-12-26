@@ -794,6 +794,9 @@ def run_upgrade_test():
             (box / "pics" / f"private-{i}.jpg").write_bytes(b"x" * 11_000)
         for i in range(3):
             (box / "x" / f"icon-{i}.jpg").write_bytes(b"x")
+        for i in range(3):  # also when these come after the photos, whatever order the file system has
+            (box / "pics" / "zz").mkdir(exist_ok=True)
+            (box / "pics" / "zz" / f"icon-{i}.jpg").write_bytes(b"x")
         p = subprocess.run([sys.executable, "-I", "-", "0", str(box)], input=cli.ACCESS_PY, capture_output=True, text=True, timeout=55)
         assert p.returncode == 0, p.stderr
         mine = [f for f in cli.access_found(p.stdout)["found"] if f["path"].startswith(str(box))]

@@ -1023,8 +1023,8 @@ def look(folder, name, path, count):
     low = name.lower()
     for kind, pattern in (("media", MEDIA), ("docs", DOCS)):
         if pattern.search(name):
-            # After 20 real ones there is no need to touch every photo on a slow disk
-            if len(count[kind]) >= 20 or readable() and big(10_240):
+            # After three real ones in a folder there is no need to touch every photo of it on a slow disk
+            if count[kind][-3:] == [folder] * 3 or readable() and big(10_240):
                 count[kind].append(folder)
             return
     if ENV.search(name) and not NO_REAL.search(name):
