@@ -3,6 +3,10 @@
 
 const TEXT = {
   de: {
+    overview: "Übersicht", rules: "Regeln", permissions: "Zugriff", settings: "Einstellungen", filters: "Filter",
+    openIssues: "Offen", monitoring: "Überwachung", ignored: "Ignoriert", noIgnored: "Keine ignorierten Probleme", aiTasks: "KI-Aufträge",
+    upkeep: "Wartung", advanced: "Erweitert", connections: "KI-Verbindungen", guide: "Einrichtung anzeigen", active: "Aktiv", inactive: "Inaktiv",
+    noRules: "Für diesen Gast sind keine Regeln verfügbar.", reviewRequest: "Anfrage prüfen", addNote: "Notiz hinzufügen", noInside: "Kein Zugang im Gast", nextSteps: "Weitere Schritte",
     title: "Proxmox Gateway", requests: "Anfragen", guests: "Gäste", containers: "Container", menu: "Menü", close: "Schließen", language: "English", history: "Verlauf", logout: "Abmelden",
     password: "Passwort", login: "Anmelden", loginIntro: "Hier entscheidest du, was die KI auf deinem Proxmox darf.",
     loginHelp: "Passwort vergessen? Im Gateway-Container: pve-mcp web-password",
@@ -53,7 +57,7 @@ const TEXT = {
     light: "Helle Ansicht", dark: "Dunkle Ansicht", review: "Befehl prüfen", once: "Einmal erlauben",
     blocked: "Durch die aktuelle Regel gesperrt.", setValue: "Auf {value} ändern", changeMemory: "Arbeitsspeicher ändern", changeCores: "CPU-Kerne ändern",
     profiles: "Berechtigungsprofil", profile_never: "Nur Diagnose", profile_ask: "Mit Freigabe", profile_auto: "Automatisch", apply: "Profil anwenden",
-    profileInfo: "Gilt für die Aktionsregeln unten. Shell-Zugang, Logs, Snapshots und laufende Aufgaben bleiben unverändert. Gesperrte Root-Befehle bleiben gesperrt.",
+    profileInfo: "Das Profil gilt für alle Aktionsregeln, auch für Proxmox. Shell-Zugang, Logs, Snapshots und laufende Aufgaben bleiben unverändert. Gesperrte Root-Befehle bleiben gesperrt.",
     profileConfirm: "Diese Regeln ändern sich für {name}", err_rules_changed: "Die Regeln haben sich geändert. Bitte erneut prüfen.",
     err_clipboard: "Kopieren fehlgeschlagen. Prüfe die Browser-Berechtigung für die Zwischenablage.",
     copy: "Kopieren", copied: "Kopiert", noAi: "Noch keine KI verbunden", noAiText: "Verbinde zuerst dein KI-Programm, zum Beispiel Claude oder Cursor. Das dauert etwa eine Minute.",
@@ -119,11 +123,11 @@ const TEXT = {
     accessLock: "Zum Sperren im Gateway-Container, danach wird neu geprüft:", accessFix_cmdline: "Lege das Passwort in eine Datei, die nur root lesen darf, statt es beim Start mitzugeben.", accessFix_docker: "Entziehe anderen Benutzern das Schreibrecht auf diese Datei.", accessFix_system: "Entziehe den Dateien das Leserecht für andere: chmod o-r",
     accessAi: "Von der KI gegenprüfen lassen", accessAiText: "Die KI überlegt anhand von Apps, Ordnern und Sperren, ob etwas fehlt. Sie öffnet dabei keine Dateien.",
     task_access: "Prüfe, ob du in Container {vmid} Zugriff auf Vertrauliches hast, das du nicht brauchst. Öffne dafür keine Dateien, liste keine Ordner auf und nutze run_in_container nicht. Nutze nur list_enrolled_containers, get_guest_details, docker_status und get_notes für {vmid}. Überlege: Welche App läuft hier, und wo liegen bei ihr normalerweise Fotos, Dokumente, Datenbank und Passwörter? Sind diese Ordner und alle eingebundenen Speicher gesperrt? Brauchst du Logs und eigene Befehle hier wirklich? Sag mir in einfachen Worten, was gut ist, was fehlt und welche Ordner ich sperren soll. Kennzeichne, was du nur vermutest. Ändere nichts.",
-    p_backup_unstable: "{count} Backup-Läufe auf {node} hatten in den letzten 7 Tagen Fehler oder Warnungen, der neueste war in Ordnung", h_backup_unstable: "Sieh in Proxmox unten bei den Aufgaben nach, welcher Gast betroffen war, oder lass die KI die Protokolle lesen.", p_backup_unseen: "Wie alt deine Backups sind, kann das Gateway nicht sehen", h_backup_unseen: "Das heißt nicht, dass welche fehlen. Proxmox zeigt Backups nur, wenn man auch welche anlegen darf. Freischalten unter Standardregeln → Mehr erlauben → Backups starten.",
+    p_backup_unstable: "{count} Backup-Läufe auf {node} hatten in den letzten 7 Tagen Fehler oder Warnungen, der neueste war in Ordnung", h_backup_unstable: "Sieh in Proxmox unten bei den Aufgaben nach, welcher Gast betroffen war, oder lass die KI die Protokolle lesen.", p_backup_unseen: "Wie alt deine Backups sind, kann das Gateway nicht sehen", h_backup_unseen: "Das heißt nicht, dass welche fehlen. Proxmox zeigt Backups nur, wenn man auch welche anlegen darf. Freischalten unter Einstellungen → Standardregeln → Erweitert → Backups starten.",
     checkNow: "Jetzt prüfen", checkingNow: "Prüfung läuft ...",
     p_backup_test: "Backup hat den Test nicht bestanden: {why}", h_backup_test: "Verlass dich nicht auf dieses Backup. Lass die KI die Ursache suchen.", p_vm_disk: "{path} ist zu {pct} % voll",
     "a_guest-test-backup": "Backup testen", n_test: "Das Gateway stellt das Backup vom {time} als Kopie wieder her, startet sie kurz ohne Netzwerk und löscht sie danach. Das Original bleibt unberührt.", copySize: "Platz für die Kopie", testedAt: "Backup getestet: {time}, in Ordnung", testFailed: "Backup-Test vom {time} fehlgeschlagen",
-    planTests: "Danach jedes Mal das Backup eines Gastes testen", planTestsNeed: "Dafür braucht das Gateway unter „Mehr erlauben“ die Rechte für Backups und neue Container.",
+    planTests: "Danach jedes Mal das Backup eines Gastes testen", planTestsNeed: "Dafür braucht das Gateway unter „Erweitert“ die Rechte für Backups und neue Container.",
     reportTitle: "Monatsbericht", reportText: "Die KI fasst zusammen, was passiert ist, was knapp wird und was du entscheiden solltest.", task_report: "Schreib mir den Monatsbericht über meinen Proxmox-Server, in einfachen Worten und höchstens eine Seite. Nutze get_report mit days=30, get_open_problems mit refresh=true, get_backup_status, list_storage und get_notes. Sag mir: Was wurde gemacht, was ging schief, was wird knapp und wann, sind die Backups aktuell und getestet, und welche ein bis drei Dinge soll ich entscheiden? Ändere nichts.",
     p_app_down: "{name} antwortet nicht ({why})", h_app_down: "Die App ist gerade nicht erreichbar.", keyPassword: "Ein weiterer Zugang, der etwas ändern darf, braucht dein Passwort.", edit: "Bearbeiten", save: "Speichern", editedBy: "Zuletzt geändert {time}, von {name}", you: "dir",
     maintenance: "Automatische Wartung", maintenanceText: "Installiert Systemupdates zu einer festen Zeit, auch wenn keine KI verbunden ist. Vorher macht das Gateway einen Snapshot, wo das geht. Es gilt für verbundene Container, bei denen Systemupdates ohne Nachfrage laufen.", maintenanceFor: "Zurzeit: {names}", maintenanceNone: "Zurzeit trifft das auf keinen Container zu.", maintenanceRuns: "Läuft gerade", byPlan: "geplante Wartung",
@@ -132,6 +136,10 @@ const TEXT = {
     n_options: "Gilt ab dem nächsten Start des Proxmox-Hosts.", template: "Vorlage", storage: "Speicher", network: "Netzwerk", moreOptions: "Autostart ändern", moreCreate: "Neue Container anlegen", alsoProblems: "Auch bei Problemen melden",
   },
   en: {
+    overview: "Overview", rules: "Rules", permissions: "Access", settings: "Settings", filters: "Filters",
+    openIssues: "Open", monitoring: "Monitoring", ignored: "Ignored", noIgnored: "No ignored problems", aiTasks: "AI tasks",
+    upkeep: "Maintenance", advanced: "Advanced", connections: "AI connections", guide: "Setup instructions", active: "Active", inactive: "Inactive",
+    noRules: "No rules are available for this guest.", reviewRequest: "Review request", addNote: "Add note", noInside: "No access inside this guest", nextSteps: "Next steps",
     title: "Proxmox Gateway", requests: "Requests", guests: "Guests", containers: "Containers", menu: "Menu", close: "Close", language: "Deutsch", history: "History", logout: "Sign out",
     password: "Password", login: "Sign in", loginIntro: "Decide here what the AI may do on your Proxmox.",
     loginHelp: "Forgot the password? In the gateway container: pve-mcp web-password",
@@ -182,7 +190,7 @@ const TEXT = {
     light: "Light mode", dark: "Dark mode", review: "Review command", once: "Allow once",
     blocked: "Blocked by the current rule.", setValue: "Change to {value}", changeMemory: "Change memory", changeCores: "Change CPU cores",
     profiles: "Permission profile", profile_never: "Diagnosis only", profile_ask: "Ask first", profile_auto: "Automatic", apply: "Apply profile",
-    profileInfo: "Applies to the action rules below. Shell access, logs, snapshots and running tasks stay unchanged. Blocked root commands stay blocked.",
+    profileInfo: "Applies to all action rules, including Proxmox. Shell access, logs, snapshots and running tasks stay unchanged. Blocked root commands stay blocked.",
     profileConfirm: "Rule changes for {name}", err_rules_changed: "Rules have changed. Please review them again.",
     err_clipboard: "Copy failed. Check your browser’s clipboard permission.",
     copy: "Copy", copied: "Copied", noAi: "No AI connected yet", noAiText: "First connect your AI program, for example Claude or Cursor. It takes about a minute.",
@@ -248,11 +256,11 @@ const TEXT = {
     accessLock: "To lock it, in the gateway container. Then it is checked again:", accessFix_cmdline: "Put the password into a file that only root can read, instead of passing it at the start.", accessFix_docker: "Take the right to write to this file away from other users.", accessFix_system: "Take the right to read these files away from others: chmod o-r",
     accessAi: "Let the AI double-check", accessAiText: "The AI thinks about apps, folders and locks and tells you whether something is missing. It opens no files.",
     task_access: "Check whether you have access to private things in container {vmid} that you do not need. Do not open files, do not list folders and do not use run_in_container for this. Use only list_enrolled_containers, get_guest_details, docker_status and get_notes for {vmid}. Think: which app runs here, and where does it usually keep photos, documents, database and passwords? Are these folders and all mounted storages locked? Do you really need logs and commands of your own here? Tell me in plain words what is good, what is missing and which folders I should lock. Mark what you only suppose. Change nothing.",
-    p_backup_unstable: "{count} backup runs on {node} had errors or warnings in the last 7 days, the newest one was fine", h_backup_unstable: "Look at the tasks at the bottom of Proxmox to see which guest it was, or let the AI read the logs.", p_backup_unseen: "The gateway cannot see how old your backups are", h_backup_unseen: "This does not mean that any are missing. Proxmox shows backups only to those who may also make them. You can allow it under Default rules → Allow more → Start backups.",
+    p_backup_unstable: "{count} backup runs on {node} had errors or warnings in the last 7 days, the newest one was fine", h_backup_unstable: "Look at the tasks at the bottom of Proxmox to see which guest it was, or let the AI read the logs.", p_backup_unseen: "The gateway cannot see how old your backups are", h_backup_unseen: "This does not mean that any are missing. Proxmox shows backups only to those who may also make them. You can allow it under Settings → Default rules → Advanced → Start backups.",
     checkNow: "Check now", checkingNow: "Checking ...",
     p_backup_test: "The backup did not pass the test: {why}", h_backup_test: "Do not rely on this backup. Let the AI find the cause.", p_vm_disk: "{path} is {pct} % full",
     "a_guest-test-backup": "Test the backup", n_test: "The gateway restores the backup from {time} as a copy, starts it for a moment without network and deletes it again. The original is not touched.", copySize: "Space for the copy", testedAt: "Backup tested: {time}, works", testFailed: "Backup test from {time} failed",
-    planTests: "Afterwards test the backup of one guest each time", planTestsNeed: "For this the gateway needs the rights for backups and new containers under “Allow more”.",
+    planTests: "Afterwards test the backup of one guest each time", planTestsNeed: "For this the gateway needs the rights for backups and new containers under “Advanced”.",
     reportTitle: "Monthly report", reportText: "The AI sums up what has happened, what will become scarce and what you should decide.", task_report: "Write me the monthly report about my Proxmox server, in plain words and at most one page. Use get_report with days=30, get_open_problems with refresh=true, get_backup_status, list_storage and get_notes. Tell me: what has been done, what went wrong, what will become scarce and when, whether the backups are current and tested, and the one to three things I should decide. Change nothing.",
     p_app_down: "{name} does not answer ({why})", h_app_down: "The app cannot be reached at the moment.", keyPassword: "Another access that may change things needs your password.", edit: "Edit", save: "Save", editedBy: "Last changed {time}, by {name}", you: "you",
     maintenance: "Automatic maintenance", maintenanceText: "Installs system updates at a fixed time, also when no AI is connected. The gateway makes a snapshot first where that is possible. It covers connected containers whose system updates run without asking.", maintenanceFor: "At the moment: {names}", maintenanceNone: "At the moment this is true for no container.", maintenanceRuns: "Running now", byPlan: "planned maintenance",
@@ -270,7 +278,6 @@ const ICONS = {
   external: [["path", {"d": "M15 3h6v6"}], ["path", {"d": "M10 14 21 3"}], ["path", {"d": "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"}]],
   power: [["path", {"d": "M12 2v10"}], ["path", {"d": "M18.4 6.6a9 9 0 1 1-12.77.04"}]],
   gauge: [["path", {"d": "m12 14 4-4"}], ["path", {"d": "M3.34 19a10 10 0 1 1 17.32 0"}]],
-  vm: [["rect", {"width": "20", "height": "14", "x": "2", "y": "3", "rx": "2"}], ["line", {"x1": "8", "x2": "16", "y1": "21", "y2": "21"}], ["line", {"x1": "12", "x2": "12", "y1": "17", "y2": "21"}]],
   inbox: [["polyline", {"points": "22 12 16 12 14 15 10 15 8 12 2 12"}], ["path", {"d": "M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"}]],
   history: [["path", {"d": "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"}], ["path", {"d": "M3 3v5h5"}], ["path", {"d": "M12 7v5l4 2"}]],
   box: [["path", {"d": "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"}], ["path", {"d": "m3.3 7 8.7 5 8.7-5"}], ["path", {"d": "M12 22V12"}]],
@@ -318,7 +325,7 @@ function fill(el, props, children) {
     else if (v === true) el.setAttribute(k, "");
     else if (v !== null && v !== undefined && v !== false) el.setAttribute(k, v);
   }
-  el.append(...children.flat(3).filter((c) => c !== null && c !== undefined && c !== false && c !== ""));
+  el.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false && c !== ""));
   return el;
 }
 const h = (tag, props = {}, ...children) => fill(document.createElement(tag), props, children);
@@ -401,13 +408,17 @@ function fold(key, label, text) {
 function disclosure(key, label, ...children) {
   const el = h("details", { "data-key": key }, h("summary", {}, icon("chevron"), label), children);
   el.open = opened.has(key);
-  if (el.open) el.classList.add("restored");
-  el.addEventListener("toggle", () => {
-    if (el.open) opened.add(key);
-    else { opened.delete(key); el.classList.remove("restored"); }
-  });
   return el;
 }
+// These are links so reload, back and deep links work on every tab.
+function tabs(base, current, title, pages) {
+  const active = pages.find(([id]) => id === current) || pages[0];
+  const nav = h("nav", { class: "tabs", "aria-label": title }, pages.map(([id, label, , n]) =>
+    h("a", { href: base + (id ? "/" + id : ""), "aria-current": id === active[0] ? "page" : null, "data-key": "tab-" + id },
+      t(label), n > 0 && count(n))));
+  return [nav, active[2]()];
+}
+const back = (href, label) => h("a", { class: "shortcut back", href }, icon("chevron"), label);
 const empty = (name, title, text, more) => h("div", { class: "group empty" }, icon(name), h("h2", {}, title), text && h("p", {}, text), more);
 
 // ---- Requests ----
@@ -416,7 +427,7 @@ function decide(r, decision, password, snapshot, more = {}) {
 }
 function deny(r) {
   const field = h("input", { type: "text", id: "deny-note", maxlength: "300", autocomplete: "off", placeholder: t("denyHint") });
-  ask({ title: t("denyTitle"), text: `${actionTitle(r.action)} · ${nameOf(r.vmid)}. ${t("denyText")}`, label: t("deny"), danger: true,
+  ask({ title: t("denyTitle"), text: `${actionTitle(r.action)} (${nameOf(r.vmid)}). ${t("denyText")}`, label: t("deny"), danger: true,
     extra: h("div", { class: "field" }, h("label", { for: "deny-note" }, t("denyLabel")), field),
     run: () => decide(r, "deny", undefined, undefined, { note: field.value.trim() }) });
 }
@@ -482,7 +493,7 @@ function approval(r) {
   const keys = a.verb === "guest-resources" ? ["memory", "cores"].filter((key) => key in a) : [];
   const title = keys.length === 1 ? t(keys[0] === "memory" ? "changeMemory" : "changeCores") : actionTitle(a);
   const allowLabel = secret ? t(a.verb === "file-edit" ? "checkEdit" : a.command ? "review" : "check") : keys.length === 1 ? t("setValue", { value: amount(keys[0], a[keys[0]]) }) : t("once");
-  const target = [guest?.name && h("bdi", {}, guest.name), guest?.name && " · ", (vm ? "VM " : "CT ") + r.vmid];
+  const target = [guest?.name && h("bdi", {}, guest.name), guest?.name && ", ", (vm ? "VM " : "CT ") + r.vmid];
   const blocked = data.frozen || guest?.rules[r.category] === "never";
   const risk = r.category === "rollback" ? t("n_rollback", { time: new Date(r.context.snaptime * 1000).toLocaleString(lang, { dateStyle: "medium", timeStyle: "short" }) }) : a.verb === "guest-disk" ? t("n_disk") : r.category === "root" ? t("n_root") : r.category === "vm" ? t("n_vm") : stop ? t("n_pull") : "";
   const warning = (...text) => h("p", { class: "risk" }, icon("alert"), h("span", {}, text));
@@ -495,7 +506,7 @@ function approval(r) {
     h("header", {}, icon(KIND_ICON[r.category]), h("div", {},
       h("h2", { id: "r" + r.id }, title),
       guest ? h("a", { class: "target", href: guestLink(guest) }, target) : h("span", { class: "muted" }, target),
-      r.context.client && h("span", { class: "muted" }, " · " + t("from", { name: r.context.client }))),
+      r.context.client && h("span", { class: "muted" }, ", " + t("from", { name: r.context.client }))),
       time(r.created)),
     a.command && h("pre", { tabindex: "0", "aria-label": t("exact") }, a.command),
     a.verb === "file-edit" && comparison(a),
@@ -535,7 +546,8 @@ function undo(r) {
   ask({ title: t("undoTitle"), text: t("undoText", { path: r.action.path }), label: t("undo"), password: true,
     run: async (password) => {
       try { await api(`/api/requests/${r.id}/undo`, { password }); } catch (err) { throw err.message === "gone" ? Object.assign(new Error("gone_undo"), { status: err.status }) : err; }
-      past.version = -1;
+      globalHistory.version = -1;
+      if (guestHistory) guestHistory.version = -1;
     } });
 }
 /** One change in a list: what, where, how it went. here: on the page of its guest. */
@@ -564,7 +576,7 @@ function requestEntry(r, here) {
 // ---- What is still to do: setup and state of the gateway ----
 function setupList() {
   if (local.get("setup") === "hidden") return null;
-  const steps = [["s_ai", data.ai_seen, "#/connect"], ["s_ct", data.containers.length > 0, "#/guests"], ["s_control", data.guest_control, "#/guests"], ["s_push", !!data.notify, "#/notify"]];
+  const steps = [["s_ai", data.ai_seen, "#/connect/new"], ["s_ct", data.containers.length > 0, "#/guests/add"], ["s_control", data.guest_control, "#/rules/proxmox"], ["s_push", !!data.notify, "#/notify"]];
   if (steps.every(([, done]) => done)) return null;
   return h("section", { class: "section" },
     h("div", { class: "title-row" }, h("h2", {}, t("setupTitle")), button(t("hide"), () => { local.set("setup", "hidden"); render(true); }, "ghost")),
@@ -574,21 +586,21 @@ function setupList() {
 function healthRows() {
   const found = data.health, rows = [];
   if (!found) return rows;
-  const row = (text, fix, detail) => rows.push(h("div", { class: "row problem" }, icon("alert"), h("div", {}, h("p", {}, text), detail && h("p", { class: "muted small" }, detail)), fix));
-  if (found.update) row(t("healthUpdate"), command(fromHost("pve-mcp upgrade")));
-  for (const p of found.problems || []) row(p.detail, p.check !== "container_version" ? null : command(fromHost("pve-mcp upgrade")));
-  for (const vmid of found.open || []) if (guestOf(vmid)) row(t("healthOpen", { name: nameOf(vmid) }), addCommand(vmid));
-  for (const vmid of found.offline || []) if (guestOf(vmid) && guestOf(vmid).status !== "stopped") row(t("healthOffline", { name: nameOf(vmid) }), command(fromHost(`pve-mcp check ${vmid}`)));
-  for (const c of data.containers) if (accessOpen(c.vmid).length) row(t("accessFound", { name: nameOf(c.vmid) }), h("a", { class: "shortcut", href: "#/ct/" + c.vmid }, t("show"), icon("chevron")));
-  if (data.now - found.ts > 3 * 86400) row(t("healthOld"), command(fromHost("systemctl status proxmox-mcp-check.timer")));
+  const row = (text, fix) => rows.push(() => h("div", { class: "row problem" }, icon("alert"), h("p", {}, text), fix?.()));
+  if (found.update) row(t("healthUpdate"), () => command(fromHost("pve-mcp upgrade")));
+  for (const p of found.problems || []) row(p.detail, p.check !== "container_version" ? null : () => command(fromHost("pve-mcp upgrade")));
+  for (const vmid of found.open || []) if (guestOf(vmid)) row(t("healthOpen", { name: nameOf(vmid) }), () => addCommand(vmid));
+  for (const vmid of found.offline || []) if (guestOf(vmid) && guestOf(vmid).status !== "stopped") row(t("healthOffline", { name: nameOf(vmid) }), () => command(fromHost(`pve-mcp check ${vmid}`)));
+  for (const c of data.containers) if (accessOpen(c.vmid).length) row(t("accessFound", { name: nameOf(c.vmid) }), () => h("a", { class: "shortcut", href: guestLink(c) + "/access" }, t("show"), icon("chevron")));
+  if (data.now - found.ts > 3 * 86400) row(t("healthOld"), () => command(fromHost("systemctl status proxmox-mcp-check.timer")));
   return rows;
 }
 const serious = () => data.problems.filter((p) => !p.ignored && p.level !== "info");
 const problemText = (p) => (TEXT[lang]["p_" + p.code] ? t("p_" + p.code, p.params) : p.code);
-function problemRow(p) {
+function problemRow(p, here = false) {
   const guest = p.vmid !== null && guestOf(p.vmid), hint = TEXT[lang]["h_" + p.code];
   return h("div", { class: "row problem " + p.level }, icon(p.level === "info" ? "circle" : "alert"),
-    h("div", {}, h("p", {}, guest ? [h("a", { class: "target", href: guestLink(guest) }, nameOf(p.vmid)), ": "] : p.vmid !== null && kindOf(p.vmid) + ": ", problemText(p)),
+    h("div", {}, h("p", {}, here ? null : guest ? [h("a", { class: "target", href: guestLink(guest) }, nameOf(p.vmid)), ": "] : p.vmid !== null && kindOf(p.vmid) + ": ", problemText(p)),
       hint && h("p", { class: "muted small" }, hint), h("p", { class: "muted small" }, t("since", { time: moment(p.since) }))),
     button(t(p.ignored ? "unignore" : "ignore"), (e) => attempt(e, () => api("/api/ignore", { key: p.key, on: !p.ignored })), "small-button", { "data-key": "ignore" + p.key }));
 }
@@ -609,23 +621,30 @@ function appsBox() {
     h("form", { class: "app-form", onsubmit: (e) => change(e, { ...draft }) }, field("name", "appName"), field("url", "appUrl"), h("button", { type: "submit", class: "button", "data-key": "app-add" }, t("add"))));
 }
 const task = (key) => copyButton(t(key), "copyTask");
-function problemsPage() {
+function problemsPage(tab) {
   const open = data.problems.filter((p) => !p.ignored), ignored = data.problems.filter((p) => p.ignored), own = healthRows();
+  const job = (title, text, key) => h("div", { class: "row client" },
+    h("div", {}, h("h3", {}, t(title)), h("p", { class: "muted small" }, t(text))), task(key));
+  const pending = () => [
+    ["critical", "warning", "info"].map((level) => {
+      const items = open.filter((p) => p.level === level);
+      return items.length > 0 && section(t("l_" + level), h("div", { class: "group" }, items.map((p) => problemRow(p))));
+    }),
+    own.length > 0 && section(t("health"), h("div", { class: "group" }, own.map((row) => row()))),
+    !open.length && !own.length && data.watched && empty("shield", t("noProblems")),
+    disclosure("jobs", t("aiTasks"), h("div", { class: "group" },
+      serious().length > 0 && job("letAi", "letAiText", "task_solve"),
+      data.ai_seen && job("takeover", "takeoverText", "task_takeover"),
+      job("reportTitle", "reportText", "task_report")))];
   return [h("div", { class: "title-row top" }, heading(t("problems"), t("problemsLead")),
     h("div", { class: "check-now" }, button([icon("restart"), h("span", {}, t(data.checking ? "checkingNow" : "checkNow"))], (e) => attempt(e, () => api("/api/check", {})), "", { "data-key": "check-now", disabled: data.checking }),
       h("p", { class: "muted small" }, data.watched ? t("checkedAt", { time: moment(data.watched) }) : t("notChecked")))),
-    serious().length > 0 && h("div", { class: "group row section" }, h("h2", {}, t("letAi")), h("p", { class: "muted" }, t("letAiText")), h("div", {}, task("task_solve"))),
-    ["critical", "warning", "info"].map((level) => {
-      const items = open.filter((p) => p.level === level);
-      return items.length > 0 && section(t("l_" + level), h("div", { class: "group" }, items.map(problemRow)));
-    }),
-    own.length > 0 && section(t("health"), h("div", { class: "group" }, own)),
-    !open.length && !own.length && data.watched && empty("shield", t("noProblems")),
-    // Most guests have no notes: the AI does not know this server yet
-    data.ai_seen && Object.keys(data.noted).length < (data.containers.length + data.guests.length) / 2 && h("div", { class: "group row section" }, h("h2", {}, t("takeover")), h("p", { class: "muted" }, t("takeoverText")), h("div", {}, task("task_takeover"))),
-    appsBox(),
-    h("div", { class: "group row section" }, h("h2", {}, t("reportTitle")), h("p", { class: "muted" }, t("reportText")), h("div", {}, copyButton(t("task_report"), "copyTask"))),
-    ignored.length > 0 && disclosure("ignored", t("ignoredTitle", { n: ignored.length }), h("p", { class: "muted small" }, t("ignoreHint")), h("div", { class: "group" }, ignored.map(problemRow)))];
+    ...tabs("#/problems", tab, t("problems"), [
+      ["", "openIssues", pending, open.length + own.length],
+      ["monitoring", "monitoring", appsBox],
+      ["ignored", "ignored", () => ignored.length ? section(t("ignoredTitle", { n: ignored.length }),
+        h("p", { class: "muted small" }, t("ignoreHint")), h("div", { class: "group" }, ignored.map((p) => problemRow(p)))) : empty("check", t("noIgnored"))],
+    ])];
 }
 function problemNotice() {
   const n = serious().length + healthRows().length;
@@ -646,7 +665,7 @@ function noteBox(vmid) {
   const { text = "", written_by: by } = notes.get(vmid) || {};
   const title = t(vmid === 0 ? "serverNotes" : "notes");
   if (editing?.vmid === vmid) {
-    return section(title, h("form", { class: "note", async onsubmit(e) {
+    return h("section", { class: "section" }, h(vmid ? "h2" : "h1", {}, title), h("form", { class: "note", async onsubmit(e) {
       e.preventDefault();
       problem = "";
       try { await api("/api/notes/" + vmid, { text: editing.text }); editing = null; notes.delete(vmid); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
@@ -655,28 +674,37 @@ function noteBox(vmid) {
     h("p", { class: "muted small" }, t(vmid === 0 ? "serverHint" : "notesHint")),
     h("div", { class: "actions" }, button(t("cancel"), () => { editing = null; render(true); }), h("button", { type: "submit", class: "button primary" }, t("save")))));
   }
-  return section(title, h("div", { class: "group row section" }, text ? h("p", { class: "note-text" }, text) : h("p", { class: "muted" }, t("noNotes")),
-    h("p", { class: "muted small" }, text && ts ? t("editedBy", { time: moment(ts), name: by === "admin" ? t("you") : by }) : t(vmid === 0 ? "serverHint" : "notesHint")),
-    h("div", {}, button(t("edit"), () => { editing = { vmid, text }; render(true); document.querySelector("[data-key=note]")?.focus(); }, "", { "data-key": "edit" + vmid }))));
+  if (notes.get(vmid)?.loading) return h("p", { class: "muted" }, title, " …");
+  const edit = button(t(text ? "edit" : "addNote"), () => {
+    editing = { vmid, text }; render(true); document.querySelector("[data-key=note]")?.focus();
+  }, "small-button", { "data-key": "edit" + vmid });
+  if (!vmid && !text) return [heading(title, t("serverHint")), edit];
+  if (!text) return h("div", { class: "title-row note-empty" }, h("h2", {}, title), edit);
+  const content = h("div", { class: "section" },
+    h("p", { class: "note-text" }, text),
+    h("div", { class: "title-row" }, h("p", { class: "muted small" }, t("editedBy", { time: moment(ts), name: by === "admin" ? t("you") : by })), edit));
+  return vmid ? disclosure("notes-" + vmid, title, content) : [heading(title), content];
 }
+
 function requestsPage() {
   const setup = setupList();
   return [heading(t("requests"), t("requestsLead")), problemNotice(),
     data.pending.length ? h("div", { class: "section" }, data.pending.map((r) => approval(r)))
-      : data.ai_seen ? empty("shield", t("none"), t("noneText")) : empty("plug", t("noAi"), t("noAiText"), h("a", { class: "button primary", href: "#/connect" }, t("connect"))),
+      : data.ai_seen ? empty("shield", t("none"), t("noneText")) : empty("plug", t("noAi"), t("noAiText"), h("a", { class: "button primary", href: "#/connect/new" }, t("connect"))),
     data.running.length > 0 && section(t("running"), h("ul", { class: "group" }, data.running.map((r) => requestEntry(r)))),
     setup,
-    data.recent.length > 0 && section(t("recent"), h("ul", { class: "group" }, data.recent.slice(0, 8).map((r) => requestEntry(r))),
+    data.recent.length > 0 && section(t("recent"), h("ul", { class: "group" }, data.recent.slice(0, 3).map((r) => requestEntry(r))),
       h("a", { class: "shortcut", href: "#/history" }, t("history"), icon("chevron")))];
 }
-const heading = (title, lead) => h("div", { class: "head" }, h("h1", {}, title), h("p", { class: "muted" }, lead));
+const heading = (title, lead) => h("div", { class: "head" }, h("h1", {}, title), lead && h("p", { class: "muted" }, lead));
 
 // ---- Connect an AI client ----
 const connectState = { name: "", readOnly: false, made: null };
 async function createAccess() {
   const name = connectState.name.trim() || "KI", readOnly = connectState.readOnly;
   const create = async (password) => {
-    connectState.made = { ...await api("/api/clients", { name, read_only: readOnly, lang, password }), name };
+    const made = await api("/api/clients", { name, read_only: readOnly, lang, password });
+    if (location.hash === "#/connect/new" && data) connectState.made = { ...made, name };
     Object.assign(connectState, { name: "", readOnly: false });
   };
   problem = "";
@@ -719,7 +747,24 @@ const INSTALLER = "https://raw.githubusercontent.com/CodingEmil/proxmox-agent-ga
 const addCommand = (vmid) => command(`bash -c "$(curl -fsSL ${INSTALLER})" bash add${vmid ? " " + vmid : ""}`);
 const command = (text) => h("div", { class: "copybox command" }, h("pre", { tabindex: "0" }, text), copyButton(text));
 
-function connectPage() {
+function connectPage(tab) {
+  if (tab === "new") return connectionWizard();
+  const clients = clientList();
+  return [h("div", { class: "title-row" }, heading(t("connections")),
+    h("a", { class: "button primary", href: "#/connect/new" }, icon("plug"), t("connect"))),
+    clients || empty("plug", t("noAi"), t("noAiText")),
+    disclosure("host", t("hostLogsTitle"), h("div", { class: "section" },
+      h("p", { class: "muted" }, t("hostLogsText")), h("p", {}, t("hostHow")),
+      h("h3", {}, t("grant")), command(fromHost("pve-mcp host-logs")), h("h3", {}, t("revoke")), command(fromHost("pve-mcp host-logs --remove")))),
+    connectionLinks()];
+}
+function connectionLinks() {
+  return section(t("nextSteps"),
+    h("a", { class: "shortcut", href: "#/guests/add" }, icon("box"), t("connectCt"), icon("chevron")),
+    h("a", { class: "shortcut", href: "#/notify" }, icon("bell"), t("notify"), icon("chevron")),
+    disclosure("takeover", t("takeover"), h("div", { class: "section" }, h("p", { class: "muted" }, t("takeoverText")), task("task_takeover"))));
+}
+function connectionWizard() {
   const made = connectState.made, client = made && data.clients.find((c) => c.id === made.id);
   const step = (title, ...content) => h("li", {}, h("h2", {}, title), content);
   const form = h("form", { class: "create", onsubmit(e) { e.preventDefault(); createAccess(); } },
@@ -727,28 +772,18 @@ function connectPage() {
     h("input", { type: "text", id: "client-name", class: "input", maxlength: "40", autocomplete: "off", placeholder: t("clientHint"), value: connectState.name, "data-key": "client-name", oninput(e) { connectState.name = e.target.value; } }),
     h("label", { class: "check" }, h("input", { type: "checkbox", checked: connectState.readOnly, "data-key": "client-ro", onchange(e) { connectState.readOnly = e.target.checked; } }), t("readOnly")),
     h("button", { type: "submit", class: "button primary", "data-key": "client-create" }, t("create")));
-  const seen = client ? !!client.seen : data.ai_seen;
   return [heading(t("connect"), t("connectLead")),
     h("ol", { class: "steps" },
-      step(t("create"), !made && [h("p", { class: "muted" }, t("createText")), form],
-        made && h("p", { class: "state good" }, icon("check"), made.name)),
-      step(t("prompt"), made ? [h("p", { class: "risk" }, icon("lock"), t("keyOnce")), copyButton(made.prompt, true),
-        fold("prompt", t("preview"), made.prompt.replaceAll(made.secret, "••••••••••••")),
-        h("p", {}, button(t("another"), () => { connectState.made = null; render(true); }))] : h("p", { class: "muted" }, t("createFirst"))),
-      step(t("testAi"), h("p", {}, t("testHow")), h("p", { class: "state " + (seen ? "good" : made ? "wait" : "") },
-        seen ? icon("check") : made && icon("restart"), seen ? (client ? t("connected", { name: client.name }) : t("seen")) : t(made ? "waitFor" : "unseen"))),
-      step(t("connectCt"), h("p", {}, t("addHow")), addCommand(),
-        h("a", { class: "shortcut", href: "#/guests" }, t("allGuests"), icon("chevron"))),
-      step(t("takeover"), h("p", {}, t("takeoverText")), task("task_takeover"))),
-    clientList(),
-    h("section", { class: "section" }, h("h2", {}, t("hostLogsTitle")), h("p", {}, t("hostLogsText")),
-      disclosure("host", t("hostGuide"), h("div", { class: "section" }, h("p", {}, t("hostHow")),
-        h("h3", {}, t("grant")), command(fromHost("pve-mcp host-logs")), h("h3", {}, t("revoke")), command(fromHost("pve-mcp host-logs --remove"))))),
-    h("a", { class: "shortcut", href: "#/notify" }, icon("bell"), t("notify"), icon("chevron"))];
+      step(t("create"), made ? h("p", { class: "state good" }, icon("check"), made.name) : [h("p", { class: "muted" }, t("createText")), form]),
+      made && step(t("prompt"), h("p", { class: "risk" }, icon("lock"), t("keyOnce")), copyButton(made.prompt, true),
+        fold("prompt", t("preview"), made.prompt.replaceAll(made.secret, "••••••••••••"))),
+      made && step(t("testAi"), h("p", {}, t("testHow")), h("p", { class: "state " + (client?.seen ? "good" : "wait") },
+        icon(client?.seen ? "check" : "restart"), client?.seen ? t("connected", { name: client.name }) : t("waitFor")))),
+    made && connectionLinks()];
 }
 function clientList() {
   const row = (name, detail, seen, action) => h("li", { class: "row client" }, h("div", {}, h("h3", {}, name),
-    h("p", { class: "muted small" }, [detail, seen ? t("lastSeen", { time: moment(seen) }) : t("neverSeen")].filter(Boolean).join(" · "))), action);
+    h("p", { class: "muted small" }, [detail, seen ? t("lastSeen", { time: moment(seen) }) : t("neverSeen")].filter(Boolean).join(", "))), action);
   const block = (id, name) => button(t("block"), () => ask({ title: t("blockTitle", { name }), text: t("blockText"), label: t("block"), danger: true,
     run: () => api("/api/clients/remove", { id, on: false }) }), "", { "data-key": "block" + id });
   const rows = data.clients.map((c) => row(c.name, c.read_only && t("onlyRead"), c.seen, block(c.id, c.name)));
@@ -761,13 +796,18 @@ function clientList() {
 
 // ---- Notifications ----
 function notifyPage() {
-  const set = (body) => (e) => attempt(e, () => api("/api/notify", { ...body, lang }));
+  const set = (body) => (e) => attempt(e, async () => {
+    await api("/api/notify", { ...body, lang });
+    if (body.on) opened.add("notify-guide");
+  });
   const notifyHeading = () => heading(t("notify"), t("notifyLead"));
   if (!data.notify) return [notifyHeading(), h("div", { class: "group empty" }, icon("bell"), h("p", {}, t("notifyHow")), button(t("notifyOn"), set({ on: true }), "primary"))];
   const step = (title, text, ...more) => h("li", {}, h("h2", {}, t(title)), h("p", { class: "muted" }, t(text)), more);
   return [notifyHeading(),
     data.notify.problem && h("div", { class: "notice", role: "status" }, icon("alert"), h("p", {}, t("pushProblem"), " ", data.notify.problem)),
-    h("ol", { class: "steps" },
+    h("div", { class: "title-row" }, h("span", { class: "state good" }, icon("check"), t("active")), button(t("notifyOff"), set({ on: false }))),
+    h("label", { class: "check" }, h("input", { type: "checkbox", checked: !data.notify.quiet, "data-key": "push-problems", onchange: (e) => set({ quiet: !e.target.checked })(e) }), t("alsoProblems")),
+    disclosure("notify-guide", t("guide"), h("ol", { class: "steps" },
       step("ntfyApp", "ntfyAppText", h("p", {}, h("a", { class: "button", href: "https://ntfy.sh", target: "_blank", rel: "noreferrer" }, icon("external"), "ntfy.sh"))),
       step("ntfyTopic", "ntfyTopicText", h("div", { class: "copybox" }, h("pre", {}, data.notify.topic + (data.notify.server === "https://ntfy.sh" ? "" : `\n${data.notify.server}`)),
         h("button", { type: "button", class: "button", onclick: (e) => copy(data.notify.topic, e) }, icon("copy"), h("span", {}, t("copy"))))),
@@ -775,9 +815,7 @@ function notifyPage() {
         const target = e.currentTarget;
         await attempt(e, () => api("/api/notify", { test: true }));
         if (!problem) target.textContent = t("sent");
-      }, "primary", { "data-key": "push" })))),
-    h("label", { class: "check" }, h("input", { type: "checkbox", checked: !data.notify.quiet, "data-key": "push-problems", onchange: (e) => set({ quiet: !e.target.checked })(e) }), t("alsoProblems")),
-    h("p", {}, button(t("notifyOff"), set({ on: false })))];
+      }, "primary", { "data-key": "push" })))))];
 }
 
 // ---- Guest inventory and access ----
@@ -785,16 +823,17 @@ const powerLabel = (c) => t(c.status === "running" ? "on" : c.status === "stoppe
 const accessLabel = (c) => t(c.access || "via");
 const noControl = () => h("div", { class: "group row section" }, h("p", {}, t("noControl"), " ", where()), command(fromHost("pve-mcp guest-control")));
 const guestLink = (c) => "#/ct/" + c.vmid;
-function guestsPage() {
+function guestsPage(tab) {
+  if (tab === "notes") return [back("#/guests", t("allGuests")), noteBox(0)];
+  if (tab === "add") return [back("#/guests", t("allGuests")), heading(t("connectCt"), t("addHow")), addCommand()];
   const guests = [...data.containers, ...data.guests].sort((a, b) => a.vmid - b.vmid);
   const waiting = new Map();
   for (const r of data.pending) waiting.set(r.vmid, (waiting.get(r.vmid) || 0) + 1);
   const rows = guests.map((c) => h("a", { class: "guest", href: guestLink(c), "data-key": "guest" + c.vmid },
-    h("span", { class: "identity" }, h("span", { class: "spot" }, icon(c.type === "qemu" ? "vm" : "box")),
-      h("span", {}, h("bdi", {}, c.name || kindOf(c.vmid)),
-        h("span", { class: "tag" }, c.name && kindOf(c.vmid), h("span", { class: "compact" }, c.name && " · ", powerLabel(c))))),
+    h("span", { class: "identity" }, h("bdi", {}, c.name || kindOf(c.vmid)),
+        h("span", { class: "tag" }, c.name && kindOf(c.vmid), h("span", { class: "compact" }, c.name && ", ", powerLabel(c)))),
     h("span", { class: "power " + (c.status === "running" ? "on" : "") }, powerLabel(c)),
-    h("span", { class: "access " + (c.access || "") }, accessLabel(c)), count(waiting.get(c.vmid)), icon("chevron")));
+    h("span", { class: "access " + (c.access || "") }, accessLabel(c)), requestCount(waiting.get(c.vmid)), icon("chevron")));
   const none = h("p", { class: "row muted", role: "status" }, t("noMatches"));
   function filter() {
     const query = guestQuery.trim().toLowerCase();
@@ -802,14 +841,16 @@ function guestsPage() {
     none.hidden = rows.some((row) => !row.hidden);
   }
   filter();
-  return [heading(t("listTitle"), t("listLead")), noteBox(0),
+  return [h("div", { class: "title-row" }, heading(t("listTitle"), t("listLead")),
+      h("div", { class: "actions inventory-actions" },
+        h("a", { class: "button ghost", href: "#/guests/notes", "aria-label": t("serverNotes") }, icon("file"), t("notes")),
+        h("a", { class: "button", href: "#/guests/add" }, icon("plug"), t("connectCt")))),
     guests.length > 0 && h("div", { class: "section" },
       h("label", { class: "search" }, icon("search"), h("input", { type: "search", placeholder: t("search"), "aria-label": t("search"),
         "data-key": "search", value: guestQuery, oninput(e) { guestQuery = e.target.value; filter(); } })),
-      h("div", { class: "group inventory" }, h("div", { class: "guest caption" }, h("span", {}, t("guest")), h("span", { class: "power" }, t("power")), h("span", {}, t("access"))), rows, none),
+      h("div", { class: "group inventory" }, h("div", { class: "guest caption" }, h("span", {}, t("guest")), h("span", { class: "power" }, t("power")), h("span", {}, t("access")), h("span", { class: "requests" }, t("requests"))), rows, none),
       data.guests.length > 0 && h("p", { class: "muted small" }, t("accessHint"))),
     !data.guest_control && noControl(),
-    h("div", { class: "group row section" }, h("h2", {}, t("connectCt")), h("p", { class: "muted" }, t("addHow")), addCommand()),
     h("a", { class: "shortcut", href: "#/rules" }, icon("sliders"), t("defaults"), icon("chevron"))];
 }
 
@@ -821,7 +862,7 @@ function rule(c, category) {
     const body = { vmid: c.vmid, category, mode };
     if (STRICT[mode] < STRICT[now]) {
       render(true); // shows the new choice only after it is saved
-      return ask({ title: `${t("c_" + category)}: ${t("m_" + mode)}`, text: [nameOf(c.vmid), kindOf(c.vmid)].filter(Boolean).join(" · "), label: t("confirm"), password: true, run: (password) => api("/api/rule", { ...body, password }) });
+      return ask({ title: `${t("c_" + category)}: ${t("m_" + mode)}`, text: [nameOf(c.vmid), kindOf(c.vmid)].filter(Boolean).join(", "), label: t("confirm"), password: true, run: (password) => api("/api/rule", { ...body, password }) });
     }
     problem = "";
     try { await api("/api/rule", body); } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); }
@@ -845,7 +886,7 @@ function profiles(c) {
     }
     const changes = Object.entries(modes);
     const apply = () => ask({
-      title: t("profile_" + profile), text: t("profileConfirm", { name: [nameOf(c.vmid), kindOf(c.vmid)].filter(Boolean).join(" · ") }),
+      title: t("profile_" + profile), text: t("profileConfirm", { name: [nameOf(c.vmid), kindOf(c.vmid)].filter(Boolean).join(", ") }),
       extra: h("ul", { class: "profile-preview" }, changes.map(([cat, mode]) => h("li", {},
         h("strong", {}, t("c_" + cat)), h("span", {}, t("m_" + c.rules[cat]), " → ", t("m_" + mode))))),
       label: t("apply"), password: changes.some(([cat, mode]) => STRICT[mode] < STRICT[c.rules[cat]]),
@@ -857,11 +898,10 @@ function profiles(c) {
     h("div", { class: "profiles" }, ["never", "ask", "auto"].map(preset)), h("p", { class: "muted small" }, t("profileInfo"))));
 }
 
-const OUTSIDE = ["start", "stop", "resources", "save", "rollback", "create"];
-function ruleGroups(c) {
-  const all = Object.keys(c.rules);
-  return [["inside", all.filter((cat) => !OUTSIDE.includes(cat))], ["outside", all.filter((cat) => OUTSIDE.includes(cat))]].map(([title, items]) =>
-    items.length > 0 && section(t(title), h("div", { class: "group" }, items.map((cat) => rule(c, cat)))));
+const OUTSIDE = ["vm", "start", "stop", "resources", "save", "rollback", "create"];
+function ruleGroup(c, outside) {
+  const keys = Object.keys(c.rules).filter((cat) => (c.type === "qemu" || OUTSIDE.includes(cat)) === outside);
+  return keys.length > 0 && section(t(outside ? "outside" : "inside"), h("div", { class: "group" }, keys.map((cat) => rule(c, cat))));
 }
 function maintenanceBox() {
   const m = data.maintenance, set = (change) => async () => {
@@ -879,13 +919,18 @@ function maintenanceBox() {
     m.running && h("p", { class: "state wait" }, icon("restart"), t("maintenanceRuns")),
     h("div", {}, button(t(m.on ? "turnOff" : "turnOn"), set({ on: !m.on }), m.on ? "" : "primary", { "data-key": "plan-on" }))));
 }
-function rulesPage() {
+function rulesPage(tab) {
   const c = { vmid: 0, rules: data.defaults }, f = data.features;
   const extra = (on, title, name, hint) => h("div", { class: "row section" }, h("div", { class: "title-row" }, h("h3", {}, t(title)), on && h("span", { class: "state good" }, icon("check"), t("moreOn"))),
     hint && h("p", { class: "muted small" }, t(hint)), !on && command(fromHost("pve-mcp guest-control --add " + name)));
-  return [heading(t("defaults"), t("defaultsLead")), profiles(c), ruleGroups(c), maintenanceBox(),
-    data.guest_control ? section(t("more"), h("p", { class: "muted" }, t("moreText")), h("div", { class: "group" },
-      extra(f.backup.length > 0, "moreBackup", "backup"), extra(f.disk, "moreDisk", "disk"), extra(f.vm, "moreVm", "vm", "vmHint"), extra(f.options, "moreOptions", "options"), extra(!!f.create, "moreCreate", "create"))) : noControl()];
+  const advanced = () => data.guest_control ? section(t("more"), h("p", { class: "muted" }, t("moreText")), h("div", { class: "group" },
+      extra(f.backup.length > 0, "moreBackup", "backup"), extra(f.disk, "moreDisk", "disk"), extra(f.vm, "moreVm", "vm", "vmHint"), extra(f.options, "moreOptions", "options"), extra(!!f.create, "moreCreate", "create"))) : noControl();
+  return [heading(t("defaults"), t("defaultsLead")), ...tabs("#/rules", tab, t("defaults"), [
+    ["", "containers", () => [profiles(c), ruleGroup(c, false)]],
+    ["proxmox", "Proxmox", () => [profiles(c), ruleGroup(c, true), !data.guest_control && noControl()]],
+    ["maintenance", "upkeep", maintenanceBox],
+    ["advanced", "advanced", advanced],
+  ])];
 }
 
 // ---- What the AI can really read, found by the gateway with the rights of the AI ----
@@ -898,7 +943,7 @@ function accessPage() {
   const row = (c) => {
     const open = accessOpen(c.vmid), known = !c.shell || data.health?.access?.[c.vmid];
     const kinds = [...new Set(open.map((f) => t("ac_" + f.kind)))].join(", ");
-    return h("a", { class: "row access-row", href: "#/ct/" + c.vmid }, h("div", {}, h("h3", {}, nameOf(c.vmid)), h("p", { class: "muted small" }, kindOf(c.vmid))),
+    return h("a", { class: "row access-row", href: guestLink(c) + "/access" }, h("div", {}, h("h3", {}, nameOf(c.vmid)), h("p", { class: "muted small" }, kindOf(c.vmid))),
       h("span", { class: "state " + (open.length ? "bad" : known ? "good" : "") }, icon(open.length ? "alert" : known ? "check" : "history"),
         open.length ? t("accessKinds", { list: kinds }) : t(!c.shell ? "accessFixed" : known ? "accessGood" : "accessNever")), icon("chevron"));
   };
@@ -917,7 +962,7 @@ function accessBox(c) {
     const on = accepted.includes(f), folder = f.path.startsWith("/") && f.kind !== "docker";
     const system = /^\/etc(\/|$)|^\/var\/log$/.test(f.path);
     return h("div", { class: "row problem " + (on ? "info" : SEVERE.includes(f.kind) ? "critical" : "warning") }, icon(on ? "circle" : "alert"),
-      h("div", {}, h("p", {}, t("ac_" + f.kind)), h("p", { class: "muted small" }, h("code", {}, f.path), f.count > 1 && ` · ${f.count.toLocaleString(lang)}`),
+      h("div", {}, h("p", {}, t("ac_" + f.kind)), h("p", { class: "muted small" }, h("code", {}, f.path), f.count > 1 && ` (${f.count.toLocaleString(lang)})`),
         !on && h("p", { class: "muted small" }, t(!folder ? "accessFix_" + f.kind : system ? "accessFix_system" : "accessLock")),
         !on && folder && !system && command(`pve-mcp add ${c.vmid} --protect ${/^[\w./-]+$/.test(f.path) ? f.path : "'" + f.path.replaceAll("'", "'\\''") + "'"}`)),
       button(t(on ? "accessBack" : "accessOk"), (e) => attempt(e, () => api("/api/ignore", { key: accessKey(c.vmid, f), on: !on })), "small-button", { "data-key": accessKey(c.vmid, f) }));
@@ -925,48 +970,84 @@ function accessBox(c) {
   return section(t("accessTitle"), h("p", { class: "muted" }, t("accessText")),
     open.length ? h("div", { class: "group" }, open.map(row)) : h("p", { class: "state good" }, icon("check"), t("accessGood")),
     accepted.length > 0 && disclosure("accepted" + c.vmid, t("accessAccepted", { n: accepted.length }), h("div", { class: "group" }, accepted.map(row))),
-    h("p", { class: "muted small" }, t("accessCheckedAt", { time: moment(found.ts) }), found.partial && " · " + t("accessPartial")), accessButton(),
+    h("p", { class: "muted small" }, t("accessCheckedAt", { time: moment(found.ts) }), found.partial && ". " + t("accessPartial")), accessButton(),
     h("p", { class: "muted small" }, t("accessLimit")),
-    h("div", { class: "group row section" }, h("h2", {}, t("accessAi")), h("p", { class: "muted" }, t("accessAiText")), h("div", {}, copyButton(t("task_access", { vmid: c.vmid }), "copyTask"))));
+    disclosure("access-ai" + c.vmid, t("accessAi"), h("div", { class: "section" },
+      h("p", { class: "muted" }, t("accessAiText")), copyButton(t("task_access", { vmid: c.vmid }), "copyTask"))));
 }
-function containerPage(c) {
+function containerPage(c, tab) {
   const waiting = data.pending.filter((r) => r.vmid === c.vmid);
-  const mine = [...data.running, ...data.recent].filter((r) => r.vmid === c.vmid).slice(0, 8);
-  const folders = (list) => h("ul", { class: "group paths" }, list.map((p) => h("li", {}, icon("lock"), p)));
-  const connected = "access" in c;
+  const findings = "access" in c ? accessOpen(c.vmid).length : 0;
+  return [h("header", { class: "guest-head" },
+    h("div", { class: "breadcrumb" }, h("a", { href: "#/guests" }, t("allGuests")),
+      c.name && h("span", { class: "unit-id" }, kindOf(c.vmid))),
+    h("div", { class: "title-row" }, heading(nameOf(c.vmid)),
+      h("p", { class: "status" }, accessLabel(c),
+        h("span", { class: c.status === "running" ? "running" : "" }, powerLabel(c))))),
+    ...tabs(guestLink(c), tab, nameOf(c.vmid), [
+      ["", "overview", () => h("div", { class: "overview" }, guestOverview(c, waiting, findings)), waiting.length],
+      ["rules", "rules", () => guestRules(c)],
+      ["access", "permissions", () => guestAccess(c), findings],
+      ["history", "history", () => historyPage(c.vmid)],
+    ])];
+}
+function guestOverview(c, waiting, findings) {
+  const issues = data.problems.filter((p) => p.vmid === c.vmid && !p.ignored);
+  const recent = data.recent.find((r) => r.vmid === c.vmid);
+  const running = data.running.filter((r) => r.vmid === c.vmid);
+  const test = data.tests[c.vmid];
+  return [
+    waiting.length > 0 && section(t("requests"), waiting.map((r) =>
+      disclosure("review-" + r.id, [h("span", {}, actionTitle(r.action)), time(r.created), h("span", { class: "review" }, t("reviewRequest")), h("span", { class: "collapse" }, t("close"))], approval(r)))),
+    running.length > 0 && section(t("running"), h("ul", { class: "group" }, running.map((r) => requestEntry(r, true)))),
+    (issues.length > 0 || findings > 0) && section(t("problems"), h("div", { class: "group" }, issues.map((p) => problemRow(p, true)),
+      findings > 0 && h("a", { class: "task warning", href: guestLink(c) + "/access" }, icon("lock"),
+        h("span", {}, t("accessFound", { name: nameOf(c.vmid) })), icon("chevron")))),
+    test && h("p", { class: "state " + (test.ok ? "good" : "bad") }, icon(test.ok ? "check" : "x"), t(test.ok ? "testedAt" : "testFailed", { time: moment(test.ts) })),
+    !waiting.length && !running.length && !issues.length && !findings && h("div", { class: "group" },
+      h("div", { class: "task" }, icon("inbox"), h("span", {}, t("none"))),
+      h("a", { class: "task", href: guestLink(c) + "/rules" }, icon("sliders"),
+        h("span", {}, c.own.length ? t("ownRules", { list: c.own.map((cat) => t("c_" + cat)).join(", ") }) : t("defaults")), icon("chevron")),
+      h("a", { class: "task", href: guestLink(c) + "/access" }, icon("lock"),
+        h("span", {}, "access" in c ? [t("own"), ", ", t(c.shell ? "shell" : "noShell")] : c.rules.vm && c.rules.vm !== "never" ? t("c_vm") : t("noInside")), icon("chevron"))),
+    recent && section(t("recent"), h("ul", { class: "group" }, requestEntry(recent, true))),
+    noteBox(c.vmid),
+  ];
+}
+function guestRules(c) {
   const categories = Object.keys(c.rules);
   const own = c.own.filter((cat) => cat in c.rules);
-  return [h("div", { class: "section" }, h("a", { class: "shortcut back", href: "#/guests" }, icon("chevron"), t("allGuests")),
-      heading(nameOf(c.vmid), [kindOf(c.vmid), powerLabel(c), accessLabel(c)].join(" · "))),
-    waiting.length > 0 && h("div", { class: "section" }, waiting.map(approval)),
-    !connected && h("section", { class: "group row section" }, h("h2", {}, t("access")), h("p", {}, t("accessHint")),
-      c.type !== "qemu" && [h("p", { class: "muted" }, t("onHost")), addCommand(c.vmid)]),
-    data.problems.some((p) => p.vmid === c.vmid && !p.ignored) && section(t("problems"), h("div", { class: "group" }, data.problems.filter((p) => p.vmid === c.vmid && !p.ignored).map(problemRow))),
-    noteBox(c.vmid),
-    data.tests[c.vmid] && h("p", { class: "state " + (data.tests[c.vmid].ok ? "good" : "bad") }, icon(data.tests[c.vmid].ok ? "check" : "x"), t(data.tests[c.vmid].ok ? "testedAt" : "testFailed", { time: moment(data.tests[c.vmid].ts) })),
-    categories.length > 0 && profiles(c),
-    ruleGroups(c),
+  return [categories.length ? profiles(c) : h("p", { class: "muted" }, t("noRules")),
+    ruleGroup(c, false), ruleGroup(c, true),
     categories.length > 0 && h("div", { class: "title-row" }, own.length
       ? [h("p", { class: "muted small" }, t("ownRules", { list: own.map((cat) => t("c_" + cat)).join(", ") })), button(t("resetRules"), () => ask({
         title: t("resetRules"), text: t("resetText"), label: t("resetRules"), password: own.some((cat) => STRICT[data.defaults[cat]] < STRICT[c.rules[cat]] || c.shell === false),
         run: (password) => api("/api/rule", { vmid: c.vmid, before: c.rules, modes: Object.fromEntries(own.map((cat) => [cat, null])), password }) }), "", { "data-key": "reset" + c.vmid })]
       : h("a", { class: "shortcut", href: "#/rules" }, icon("sliders"), t("defaults"), icon("chevron"))),
-    !data.guest_control && noControl(),
-    connected && section(t("access"), h("dl", { class: "group facts" },
+    !data.guest_control && noControl()];
+}
+function guestAccessHint(c) {
+  return c.rules.vm && c.rules.vm !== "never" ? [t("c_vm"), ": ", t("m_" + c.rules.vm), ". ", t("n_vm")] : t("accessHint");
+}
+function guestAccess(c) {
+  if (!("access" in c)) return section(t("access"), h("p", {}, guestAccessHint(c)),
+    c.type !== "qemu" && [h("p", { class: "muted" }, t("onHost")), addCommand(c.vmid)]);
+  const folders = (list) => h("ul", { class: "group paths" }, list.map((p) => h("li", {}, icon("lock"), p)));
+  return [accessBox(c), section(t("access"), h("dl", { class: "group facts" },
       h("dt", {}, t("own")), h("dd", {}, c.shell ? t("shell") : t("noShell")),
       h("dt", {}, t("logs")), h("dd", {}, c.logs ? t("logsYes") : t("logsNo")),
       c.compose.length > 0 && [h("dt", {}, t("composeApps")), h("dd", {}, c.compose.join(", "))],
       c.open.length > 0 && [h("dt", {}, t("open")), h("dd", {}, c.open.map((p) => h("div", {}, h("code", {}, p))))]),
       h("p", { class: "muted small" }, where()), command(fromHost("pve-mcp add " + c.vmid))),
-    connected && accessBox(c),
-    connected && section(t("locked"), c.protect.length ? folders(c.protect) : h("p", { class: "muted" }, t("nothingLocked"))),
-    mine.length > 0 && section(t("recent"), h("ul", { class: "group" }, mine.map((r) => requestEntry(r, true))))];
+    section(t("locked"), c.protect.length ? folders(c.protect) : h("p", { class: "muted" }, t("nothingLocked")))];
 }
 
 // ---- History ----
-const past = { view: "important", vmid: "", days: "0", q: "", items: null, before: null, version: -1, run: 0 };
+// Keep the global filters separate from the history of the selected guest.
+const historyState = (vmid = "") => ({ view: vmid ? "all" : "important", vmid, days: "0", q: "", items: null, before: null, version: -1, run: 0 });
+let globalHistory = historyState(), guestHistory = null;
 /** more: the next page. Otherwise the newest entries, older ones that are already loaded stay. */
-async function loadHistory(more) {
+async function loadHistory(past, more) {
   const run = ++past.run, version = data.version;
   const query = new URLSearchParams({ view: past.view, vmid: past.vmid, days: past.days, q: past.q, ...(more ? { before: String(past.before) } : {}) });
   try {
@@ -979,13 +1060,13 @@ async function loadHistory(more) {
       if (!kept.length) past.before = page.before;
     }
     past.version = version;
-  } catch (err) { if (err.status === 401) return showLogin(); problem = explain(err); past.items ??= []; past.version = version; }
-  if (data && route().key === "history") render(true);
-}
-function filterHistory(change) {
-  Object.assign(past, change, { items: null, before: null });
-  render(true);
-  loadHistory();
+  } catch (err) {
+    if (run !== past.run || !data) return;
+    if (route().past !== past) { past.run = 0; return; }
+    if (err.status === 401) return showLogin();
+    problem = explain(err); past.items ??= []; past.version = version;
+  }
+  if (data && route().past === past) render(true);
 }
 /** Puts what the AI has only looked at in one guest within half an hour into one entry. */
 function timeline(items) {
@@ -1043,45 +1124,83 @@ function readsEntry(g) {
     icon("eye"), h("div", { class: "below" }, h("p", {}, [first !== last && `${first} – ${last}`, names && t("from", { name: names })].filter(Boolean).join(", ")), h("p", {}, lines.join(", ")),
       commands.length > 0 && disclosure("g" + g.items.at(-1).n, t("cmd"), h("ul", { class: "commands" }, commands.map((e) => h("li", {}, time(e.ts), h("code", {}, e.detail.cmd_preview), e.detail.rc > 0 && h("span", {}, t("exitCode", { rc: e.detail.rc }))))))));
 }
-function historyPage() {
-  if (past.version !== data.version && past.items) queueMicrotask(() => loadHistory());
-  else if (!past.items && past.run === 0) queueMicrotask(() => loadHistory());
+function historyPage(vmid) {
+  const past = vmid ? guestHistory : globalHistory;
+  if (past.version !== data.version && (past.items || !past.run)) queueMicrotask(() => loadHistory(past));
+  function filterHistory(change) {
+    clearTimeout(past.timer);
+    past.timer = null;
+    Object.assign(past, change, { items: null, before: null });
+    loadHistory(past);
+    if (route().past === past) {
+      render(true);
+      scrollTo(0, 0);
+    }
+  }
   const guests = [...data.containers, ...data.guests].sort((a, b) => a.vmid - b.vmid);
   const choice = (key, label, options) => h("select", { class: "input", "aria-label": label, "data-key": "h-" + key, onchange: (e) => filterHistory({ [key]: e.target.value }) },
     options.map(([value, text]) => h("option", { value, selected: past[key] === value }, text)));
   const views = ["important", "changes", "decisions", "errors", "all"];
-  const row = (i) => (i.type === "request" ? requestEntry(i) : i.type === "reads" ? readsEntry(i) : eventEntry(i));
-  const untouched = !past.q && !past.vmid && past.days === "0";
-  return [heading(t("history"), t("historyLead")),
-    h("div", { class: "filters" },
+  const row = (i) => (i.type === "request" ? requestEntry(i, !!vmid) : i.type === "reads" ? readsEntry(i) : eventEntry(i));
+  const untouched = !past.q && (vmid || !past.vmid) && past.days === "0";
+  const countFilters = Number(!vmid && !!past.vmid) + Number(past.days !== "0");
+  return [!vmid && heading(t("history"), t("historyLead")),
+    h("div", { class: "filters" + (past.expanded ? " expanded" : "") },
       h("div", { class: "segments", role: "radiogroup", "aria-label": t("view") }, views.map((view) => h("label", {},
         h("input", { type: "radio", name: "view", value: view, checked: past.view === view, "data-key": "h-" + view, onchange: () => filterHistory({ view }) }), h("span", {}, t("v_" + view))))),
       h("div", { class: "filter-row" },
         h("label", { class: "search" }, icon("search"), h("input", { type: "search", placeholder: t("searchHistory"), "aria-label": t("searchHistory"), value: past.q, "data-key": "h-q",
           oninput(e) { past.q = e.target.value; clearTimeout(past.timer); past.timer = setTimeout(() => filterHistory({}), 300); } })),
-        choice("vmid", t("guest"), [["", t("everyGuest")], ...guests.map((g) => [String(g.vmid), `${g.name || kindOf(g.vmid)} (${g.vmid})`])]),
+        button([icon("sliders"), t("filters"), count(countFilters)], () => { past.expanded = !past.expanded; render(true); },
+          "filter-toggle", { "aria-expanded": String(!!past.expanded), "data-key": "filter-toggle" }),
+        !vmid && choice("vmid", t("guest"), [["", t("everyGuest")], ...guests.map((g) => [String(g.vmid), `${g.name || kindOf(g.vmid)} (${g.vmid})`])]),
         choice("days", t("period"), ["0", "1", "7", "30"].map((d) => [d, t("d_" + d)])))),
     !past.items ? h("div", { class: "bone" })
       : past.items.length ? h("div", { class: "days" }, byDay(timeline(past.items), (i) => i.ts, row))
       : empty("history", t(!untouched ? "nothingFound" : past.view === "important" ? "nothingImportant" : past.view === "all" ? "noHistory" : "nothingFound"), past.view !== "all" && t("nothingFoundText"),
         past.view !== "all" && button(t("showAll"), () => filterHistory({ view: "all" }))),
-    past.before && h("div", { class: "actions center" }, button(t("older"), (e) => { e.currentTarget.disabled = true; loadHistory(true); }, "", { "data-key": "h-more" }))];
+    past.before && h("div", { class: "actions center" }, button(t("older"), (e) => { e.currentTarget.disabled = true; loadHistory(past, true); }, "", { "data-key": "h-more" }))];
 }
 
 // ---- Shell ----
+function settingsPage() {
+  const item = (href, symbol, label, active) => h("a", { class: "task", href }, icon(symbol), h("span", {}, t(label)),
+    active !== undefined && h("small", { class: "state" + (active ? " good" : "") }, t(active ? "active" : "inactive")), icon("chevron"));
+  return [heading(t("settings")), h("div", { class: "group settings" },
+    item("#/connect", "plug", "connections"),
+    item("#/notify", "bell", "notify", !!data.notify),
+    item("#/rules", "sliders", "defaults"),
+    item("#/rules/maintenance", "restart", "upkeep", data.maintenance.on))];
+}
 function route() {
-  const [, page, id] = location.hash.split("/");
+  const [, page, id, tab] = location.hash.split("/");
   const c = page === "ct" && [...data.containers, ...data.guests].find((x) => String(x.vmid) === id);
-  return c ? { key: "ct" + c.vmid, title: nameOf(c.vmid), page: () => containerPage(c) }
-    : page === "guests" ? { key: "guests", title: t("guests"), page: guestsPage }
-    : page === "connect" ? { key: "connect", title: t("connect"), page: connectPage }
-    : page === "problems" ? { key: "problems", title: t("problems"), page: problemsPage }
-    : page === "access" ? { key: "access", title: t("aiAccess"), page: accessPage }
-    : page === "rules" ? { key: "rules", title: t("defaults"), page: rulesPage }
-    : page === "notify" ? { key: "notify", title: t("notify"), page: notifyPage }
-    : page === "history" ? { key: "history", title: t("history"), page: historyPage } : { key: "requests", title: t("requests"), page: requestsPage };
+  if (c) {
+    if (tab === "history" && guestHistory?.vmid !== id) {
+      clearTimeout(guestHistory?.timer);
+      guestHistory = historyState(id);
+    }
+    return { key: "ct" + id, title: nameOf(c.vmid), page: () => containerPage(c, tab), past: tab === "history" && guestHistory };
+  }
+  const settings = (label, content) => ({ key: "settings", title: t(label), page: () => [
+    page === "connect" && id === "new" ? back("#/connect", t("connections")) : back("#/settings", t("settings")), content(id)] });
+  switch (page) {
+    case "settings": return { key: page, title: t(page), page: settingsPage };
+    case "connect": return settings("connections", connectPage);
+    case "notify": return settings("notify", notifyPage);
+    case "rules": return settings("defaults", rulesPage);
+    case "guests": return { key: page, title: t(page), page: () => guestsPage(id) };
+    case "problems": return { key: page, title: t(page), page: () => problemsPage(id) };
+    case "access": return { key: page, title: t("aiAccess"), page: accessPage };
+    case "history": return { key: page, title: t(page), page: historyPage, past: globalHistory };
+    default: return { key: "requests", title: t("requests"), page: requestsPage };
+  }
 }
 const count = (n) => n > 0 && h("span", { class: "count" }, String(n));
+function requestCount(n) {
+  const label = t("requests") + ": " + n;
+  return n > 0 && h("span", { class: "count pending", role: "img", "aria-label": label, title: label }, icon("inbox"), String(n));
+}
 function updateThemeButton() {
   const toggle = document.getElementById("theme");
   if (!toggle) return;
@@ -1109,21 +1228,22 @@ function emergencyButton(kind) {
 }
 function sidebar(current) {
   const link = (key, href, symbol, label, extra) => h("a", { class: "nav-row", href, "aria-current": current === key ? "page" : null, "data-key": "nav" + key }, icon(symbol), h("span", {}, label), extra);
-  const guest = (c) => link("ct" + c.vmid, guestLink(c), c.type === "qemu" ? "vm" : "box", nameOf(c.vmid),
-    [h("span", { class: "number" }, String(c.vmid)), count(data.pending.filter((r) => r.vmid === c.vmid).length)]);
+  const guest = (c) => h("a", { class: "nav-row nav-guest", href: guestLink(c), "data-key": "navct" + c.vmid,
+    "aria-current": current === "ct" + c.vmid ? "page" : null, title: [kindOf(c.vmid), powerLabel(c)].join(", ") },
+    h("span", { class: "number" }, kindOf(c.vmid)), h("bdi", {}, c.name),
+    requestCount(data.pending.filter((r) => r.vmid === c.vmid).length));
   return h("aside", { class: "sidebar", id: "sidebar" },
     h("div", { class: "brand" }, h("img", { src: "/icon.svg", alt: "", width: "20", height: "20" }), t("title"), themeButton()),
     h("nav", { "aria-label": t("menu"), onclick(e) {
       if (e.target.closest("a") && document.querySelector(".shell.open")) menu(false);
     } },
       link("requests", "#/requests", "inbox", t("requests"), count(data.pending.length)),
-      link("problems", "#/problems", "alert", t("problems"), count(serious().length)),
+      link("problems", "#/problems", "alert", t("problems"), count(serious().length + healthRows().length)),
+      link("guests", "#/guests", "search", t("allGuests")),
       link("access", "#/access", "lock", t("aiAccess"), count(data.containers.filter((c) => accessOpen(c.vmid).length).length)),
       link("history", "#/history", "history", t("history")),
-      link("connect", "#/connect", "plug", t("connect")),
-      link("notify", "#/notify", "bell", t("notify")),
-      link("rules", "#/rules", "sliders", t("defaults")),
-      h("h2", {}, t("containers")), link("guests", "#/guests", "search", t("allGuests")),
+      link("settings", "#/settings", "sliders", t("settings")),
+      h("h2", {}, t("containers")),
       data.containers.length ? data.containers.map(guest) : h("p", { class: "row muted small" }, t("noContainersText")),
       data.guests.length > 0 && [h("h2", {}, t("others")), data.guests.map(guest)]),
     h("footer", {}, emergencyButton("nav-row"),
@@ -1153,7 +1273,7 @@ function render(force) {
   const state = JSON.stringify([{ ...data, now: 0, version: 0 }, r.key, lang, offline, problem, unlocking]);
   // Nothing new, or a password is being typed: leave the page alone
   const typing = document.querySelector("main .field input");
-  if (!force && state === shown && !typing && r.key === "history" && past.items && past.version !== data.version) return loadHistory();
+  if (!force && state === shown && !typing && r.past?.items && r.past.version !== data.version) return loadHistory(r.past);
   if (!force && (state === shown || typing)) return;
   shown = state;
   const focused = document.activeElement;
@@ -1162,15 +1282,20 @@ function render(force) {
   const oldNav = document.querySelector(".sidebar nav");
   const scroll = oldNav?.scrollTop || 0;
   const wasOpen = !!document.querySelector(".shell.open");
-  const moved = document.querySelector(".column")?.dataset.route !== r.key;
-  const previous = new Set([...document.querySelectorAll(".approval")].map((el) => el.getAttribute("aria-labelledby")));
+  const moved = document.querySelector(".column")?.dataset.route !== location.hash;
+  // A poll can arrive before the browser dispatches the asynchronous toggle event.
+  for (const el of document.querySelectorAll("main details[data-key]")) {
+    if (el.open) opened.add(el.dataset.key);
+    else opened.delete(el.dataset.key);
+  }
+  if (moved) opened.delete("notify-guide");
   document.getElementById("app").replaceChildren(h("div", { class: "shell" + (wasOpen ? " open" : "") },
     sidebar(r.key), h("button", { type: "button", class: "scrim", "aria-label": t("close"), onclick: () => menu(false) }),
     h("div", { class: "workspace", inert: wasOpen },
       h("div", { class: "topbar" }, button(icon("menu"), () => menu(true), "ghost", {
         "aria-label": t("menu"), "aria-controls": "sidebar", "aria-expanded": String(wasOpen) }),
-        h("a", { href: "#/requests" }, t("title"), count(data.pending.length)), emergencyButton("ghost")),
-      h("main", {}, h("div", { class: "column" + (moved ? " enter" : ""), "data-route": r.key },
+        h("a", { href: "#/requests" }, h("img", { src: "/icon.svg", alt: "", width: "18", height: "18" }), t("title"), requestCount(data.pending.length)), emergencyButton("ghost")),
+      h("main", {}, h("div", { class: "column", "data-route": location.hash, "data-page": r.key },
         offline && h("div", { class: "notice", role: "alert" }, icon("alert"), h("p", {}, t("offline"))),
         data.guest_problem && h("div", { class: "notice", role: "status" }, icon("alert"), h("p", {}, t("guestProblem"), " ", data.guest_problem)),
         problem && h("div", { class: "notice", role: "alert" }, icon("alert"), h("p", {}, problem), h("button", { type: "button", class: "button ghost", "aria-label": t("close"), onclick: () => { problem = ""; render(); } }, icon("x"))),
@@ -1178,11 +1303,6 @@ function render(force) {
           data.frozen === "web" && button(t("resume"), () => ask({ title: t("resume"), label: t("resume"), password: true, run: (password) => api("/api/freeze", { on: false, password }) }))),
         r.page())))));
   document.querySelector(".sidebar nav").scrollTop = scroll;
-  if (!moved) {
-    for (const card of document.querySelectorAll(".approval")) {
-      if (!previous.has(card.getAttribute("aria-labelledby"))) card.classList.add("enter");
-    }
-  }
   updateThemeButton();
   if (focus) {
     const el = document.querySelector(`[data-key="${CSS.escape(focus)}"]`);
@@ -1217,7 +1337,8 @@ addEventListener("hashchange", () => {
   document.getElementById("dialog").close();
   document.querySelector(".shell")?.classList.remove("open");
   connectState.made = null; // the key is shown only once
-  editing = null;
+  // Keep the draft when switching between tabs of the same guest.
+  if (editing && route().key !== (editing.vmid ? "ct" + editing.vmid : "guests")) editing = null;
   render(true);
   scrollTo(0, 0);
 });
@@ -1233,7 +1354,10 @@ function showLogin() {
   data = null;
   guestQuery = "";
   connectState.made = null;
-  Object.assign(past, { items: null, before: null, version: -1, run: 0, q: "", vmid: "" });
+  clearTimeout(globalHistory.timer);
+  clearTimeout(guestHistory?.timer);
+  globalHistory = historyState();
+  guestHistory = null;
   outputs.clear();
   notes.clear();
   editing = null;
