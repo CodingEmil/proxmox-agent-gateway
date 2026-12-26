@@ -334,6 +334,14 @@ function icon(name) {
   svg.append(...ICONS[name].map(([tag, attrs]) => fill(document.createElementNS("http://www.w3.org/2000/svg", tag), attrs, [])));
   return svg;
 }
+// Same shape as icon.svg, but the dot follows the text colour of the chosen theme.
+function logo() {
+  const el = (tag, attrs) => fill(document.createElementNS("http://www.w3.org/2000/svg", tag), attrs, []);
+  const svg = el("svg", { viewBox: "7 7 53 53", class: "logo", "aria-hidden": "true" });
+  svg.append(el("path", { d: "M20 20v-8h16a11 11 0 0 1 0 22H20v10", fill: "none", stroke: "#ff7c37", "stroke-width": "10" }),
+    el("circle", { cx: "20", cy: "54", r: "6", fill: "currentColor" }));
+  return svg;
+}
 const button = (label, onclick, kind = "", props = {}) => h("button", { type: "button", class: `button ${kind}`, onclick, ...props }, label);
 
 async function api(path, body) {
@@ -1233,7 +1241,7 @@ function sidebar(current) {
     h("span", { class: "number" }, kindOf(c.vmid)), h("bdi", {}, c.name),
     requestCount(data.pending.filter((r) => r.vmid === c.vmid).length));
   return h("aside", { class: "sidebar", id: "sidebar" },
-    h("div", { class: "brand" }, h("img", { src: "/icon.svg", alt: "", width: "20", height: "20" }), t("title"), themeButton()),
+    h("div", { class: "brand" }, logo(), t("title"), themeButton()),
     h("nav", { "aria-label": t("menu"), onclick(e) {
       if (e.target.closest("a") && document.querySelector(".shell.open")) menu(false);
     } },
@@ -1294,7 +1302,7 @@ function render(force) {
     h("div", { class: "workspace", inert: wasOpen },
       h("div", { class: "topbar" }, button(icon("menu"), () => menu(true), "ghost", {
         "aria-label": t("menu"), "aria-controls": "sidebar", "aria-expanded": String(wasOpen) }),
-        h("a", { href: "#/requests" }, h("img", { src: "/icon.svg", alt: "", width: "18", height: "18" }), t("title"), requestCount(data.pending.length)), emergencyButton("ghost")),
+        h("a", { href: "#/requests" }, logo(), t("title"), requestCount(data.pending.length)), emergencyButton("ghost")),
       h("main", {}, h("div", { class: "column", "data-route": location.hash, "data-page": r.key },
         offline && h("div", { class: "notice", role: "alert" }, icon("alert"), h("p", {}, t("offline"))),
         data.guest_problem && h("div", { class: "notice", role: "status" }, icon("alert"), h("p", {}, t("guestProblem"), " ", data.guest_problem)),
@@ -1370,7 +1378,7 @@ function showLogin() {
   const field = h("input", { type: "password", id: "pw", name: "password", autocomplete: "current-password", required: true, "aria-describedby": "pw-help" });
   const submit = h("button", { type: "submit", class: "button primary" }, t("login"));
   document.getElementById("app").replaceChildren(h("main", { class: "login" },
-    h("div", { class: "head" }, h("img", { src: "/icon.svg", alt: "", width: "36", height: "36" }), h("h1", {}, t("title")), h("p", { class: "muted" }, t("loginIntro"))),
+    h("div", { class: "head" }, logo(), h("h1", {}, t("title")), h("p", { class: "muted" }, t("loginIntro"))),
     h("form", {
       async onsubmit(event) {
         event.preventDefault();
