@@ -72,6 +72,6 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 
 ## What can the AI really read?
 
-After connecting a container and then once a day, the gateway checks this by itself, with the rights of the AI but without the AI. It looks for readable passwords and private keys, photos, documents, databases, backups, passwords in command lines and access to Docker. It reports only the kind, the folder and a number. The page of the container shows it, with the command for locking or a button for what is intended. The AI only learns which kinds were found, not where.
+After connecting a container and then once a day, the gateway checks this by itself, with the rights of the AI but without the AI. It looks for readable passwords and private keys, photos, documents, databases, backups, passwords in command lines and access to Docker. It reports only the kind, the folder and a number. The page **AI access** shows it for all containers and can start the check at once. The page of a container shows the details, with the command for locking or a button for what is intended. The AI only learns which kinds were found, not where.
 
 A result without findings is no guarantee. The check knows typical places and file names, looks only at a part of very large folders, does not search all of `/etc`, and does not test whether a local service answers without a login. An approved root command can still read everything.

@@ -918,6 +918,16 @@ def test_problems(b: Browser) -> None:
     said = server.get_open_problems()
     assert "Storage nas is 93 % full" in [p["problem"] for p in said["problems"]] and said["waiting_for_the_user"] == 0, said
     assert b.post("/api/ignore", key="backup_none:110", on=True) == (200, None)
+    # What can the AI read? The website only writes a file, the check itself runs as root
+    asked, health = STATE / "check-request", CONFIG / "health.json"
+    assert not b.call("/api/state")[1]["access_checking"] and not asked.exists()
+    assert b.post("/api/access-check") == (200, None) and asked.exists() and b.call("/api/state")[1]["access_checking"]
+    first = asked.stat().st_mtime_ns
+    assert b.post("/api/access-check") == (200, None) and asked.stat().st_mtime_ns == first, "not again while it runs"
+    old = health.read_text() if health.exists() else None
+    health.write_text(json.dumps({"ts": int(time.time()) + 1, "problems": []}))
+    assert not b.call("/api/state")[1]["access_checking"]
+    health.unlink() if old is None else health.write_text(old)
     # "Check now" reaches the watch once, and the page shows it until the watch is done
     recheck = lambda done: server.ask_website("recheck", done=done)["now"]
     assert not recheck(False) and not b.call("/api/state")[1]["checking"]

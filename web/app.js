@@ -112,7 +112,8 @@ const TEXT = {
     e_problem: "Problem gefunden", "e_problem-gone": "Problem gelöst", e_maintenance: "Wartung fertig: {ok} erfolgreich, {failed} fehlgeschlagen", e_note: "Notizen geändert", e_plan: "Automatische Wartung geändert", e_preview: "Vorschau",
     notes: "Notizen", serverNotes: "Notizen zum Server", notesHint: "Wofür ist dieser Gast da, was ist besonders? Die KI liest das vor der Arbeit und ergänzt es. Keine Passwörter.", noNotes: "Noch keine Notizen", serverHint: "Was sollte jemand wissen, der deinen Server verwaltet? Die KI liest das zuerst und ergänzt es. Keine Passwörter.",
     apps: "Apps überwachen", appsText: "Das Gateway ruft diese Adressen alle 5 Minuten auf und meldet sich, wenn eine App nicht antwortet.", appName: "Name, z. B. Immich", appUrl: "Adresse, z. B. http://192.168.1.20:2283", add: "Hinzufügen", remove: "Entfernen", works: "Antwortet", notYet: "Noch nicht geprüft", err_invalid: "Bitte prüfe die Eingabe.",
-    accessTitle: "Was die KI hier lesen kann", accessText: "Das Gateway prüft das täglich selbst, mit den Rechten der KI. Es schaut nach Art und Anzahl und schickt keine Inhalte an die KI.", accessGood: "Nichts Auffälliges gefunden", accessPartial: "Sehr große Ordner wurden nur teilweise geprüft.", accessNot: "Noch nicht geprüft. Im Gateway-Container:", accessOff: "Die KI hat hier keine eigenen Befehle und kann nichts frei lesen.",
+    aiAccess: "KI-Zugriff", aiAccessLead: "Was die KI in deinen Containern lesen kann. Das Gateway prüft das täglich selbst.", accessKinds: "Offen: {list}", accessFixed: "Nur feste Aktionen", accessNever: "Noch nicht geprüft", accessNone: "Noch kein Container verbunden. In andere Gäste kommt die KI nicht hinein.", accessOthers: "In alle anderen Gäste kommt die KI nicht hinein.",
+    accessTitle: "Was die KI hier lesen kann", accessText: "Das Gateway prüft das täglich selbst, mit den Rechten der KI. Es schaut nach Art und Anzahl und schickt keine Inhalte an die KI.", accessGood: "Nichts Auffälliges gefunden", accessPartial: "Sehr große Ordner wurden nur teilweise geprüft.", accessNot: "Noch nicht geprüft.", accessOff: "Die KI hat hier keine eigenen Befehle und kann nichts frei lesen.",
     accessLimit: "Grün heißt nicht garantiert sicher: Ein Geheimnis in einer unauffälligen Datei kann übersehen werden, und ein Root-Befehl, den du erlaubst, darf alles lesen.", accessCheckedAt: "Geprüft: {time}", accessOk: "Ist gewollt", accessBack: "Wieder beachten", accessAccepted: "Von dir erlaubt ({n})", accessFound: "Die KI kann in {name} etwas Vertrauliches lesen",
     ac_secret: "Passwörter oder Schlüssel", ac_cmdline: "Passwort in der Befehlszeile", ac_docker: "Voller Zugriff auf Docker", ac_media: "Fotos und Videos", ac_docs: "Dokumente", ac_db: "Datenbank", ac_backup: "Backup", ac_logs: "Logs, obwohl du sie gesperrt hast",
     accessLock: "Zum Sperren im Gateway-Container, danach wird neu geprüft:", accessFix_cmdline: "Lege das Passwort in eine Datei, die nur root lesen darf, statt es beim Start mitzugeben.", accessFix_docker: "Entziehe anderen Benutzern das Schreibrecht auf diese Datei.", accessFix_system: "Entziehe den Dateien das Leserecht für andere: chmod o-r",
@@ -240,7 +241,8 @@ const TEXT = {
     e_problem: "Problem found", "e_problem-gone": "Problem solved", e_maintenance: "Maintenance done: {ok} successful, {failed} failed", e_note: "Notes changed", e_plan: "Automatic maintenance changed", e_preview: "Preview",
     notes: "Notes", serverNotes: "Notes about the server", notesHint: "What is this guest for, what is special? The AI reads this before it works here and adds to it. No passwords.", noNotes: "No notes yet", serverHint: "What should somebody know who looks after your server? The AI reads this first and adds to it. No passwords.",
     apps: "Watch apps", appsText: "The gateway opens these addresses every 5 minutes and tells you when an app does not answer.", appName: "Name, e.g. Immich", appUrl: "Address, e.g. http://192.168.1.20:2283", add: "Add", remove: "Remove", works: "Answers", notYet: "Not checked yet", err_invalid: "Please check what you have entered.",
-    accessTitle: "What the AI can read here", accessText: "The gateway checks this every day by itself, with the rights of the AI. It looks at kind and number and sends no content to the AI.", accessGood: "Found nothing suspicious", accessPartial: "Very large folders were only checked in part.", accessNot: "Not checked yet. In the gateway container:", accessOff: "The AI has no commands of its own here and cannot read freely.",
+    aiAccess: "AI access", aiAccessLead: "What the AI can read in your containers. The gateway checks this every day by itself.", accessKinds: "Open: {list}", accessFixed: "Fixed actions only", accessNever: "Not checked yet", accessNone: "No container is connected yet. The AI cannot get into other guests.", accessOthers: "The AI cannot get into any of the other guests.",
+    accessTitle: "What the AI can read here", accessText: "The gateway checks this every day by itself, with the rights of the AI. It looks at kind and number and sends no content to the AI.", accessGood: "Found nothing suspicious", accessPartial: "Very large folders were only checked in part.", accessNot: "Not checked yet.", accessOff: "The AI has no commands of its own here and cannot read freely.",
     accessLimit: "Green does not mean guaranteed safe: a secret in an ordinary file can be missed, and a root command that you allow may read everything.", accessCheckedAt: "Checked: {time}", accessOk: "This is intended", accessBack: "Pay attention again", accessAccepted: "Allowed by you ({n})", accessFound: "The AI can read something private in {name}",
     ac_secret: "Passwords or keys", ac_cmdline: "Password in a command line", ac_docker: "Full access to Docker", ac_media: "Photos and videos", ac_docs: "Documents", ac_db: "Database", ac_backup: "Backup", ac_logs: "Logs, although you have locked them",
     accessLock: "To lock it, in the gateway container. Then it is checked again:", accessFix_cmdline: "Put the password into a file that only root can read, instead of passing it at the start.", accessFix_docker: "Take the right to write to this file away from other users.", accessFix_system: "Take the right to read these files away from others: chmod o-r",
@@ -890,10 +892,26 @@ function rulesPage() {
 const SEVERE = ["secret", "cmdline", "docker"];
 const accessKey = (vmid, f) => `access:${vmid}:${f.kind}:${f.path}`.slice(0, 200);
 const accessOpen = (vmid) => (data.health?.access?.[vmid]?.found || []).filter((f) => !data.accepted.includes(accessKey(vmid, f)));
+const accessButton = () => button([icon("restart"), h("span", {}, t(data.access_checking ? "checkingNow" : "checkNow"))], (e) => attempt(e, () => api("/api/access-check", {})), "", { "data-key": "access-check", disabled: data.access_checking });
+function accessPage() {
+  const checked = Math.min(...data.containers.map((c) => data.health?.access?.[c.vmid]?.ts).filter(Boolean));
+  const row = (c) => {
+    const open = accessOpen(c.vmid), known = !c.shell || data.health?.access?.[c.vmid];
+    const kinds = [...new Set(open.map((f) => t("ac_" + f.kind)))].join(", ");
+    return h("a", { class: "row access-row", href: "#/ct/" + c.vmid }, h("div", {}, h("h3", {}, nameOf(c.vmid)), h("p", { class: "muted small" }, kindOf(c.vmid))),
+      h("span", { class: "state " + (open.length ? "bad" : known ? "good" : "") }, icon(open.length ? "alert" : known ? "check" : "history"),
+        open.length ? t("accessKinds", { list: kinds }) : t(!c.shell ? "accessFixed" : known ? "accessGood" : "accessNever")), icon("chevron"));
+  };
+  const rows = [...data.containers].sort((a, b) => accessOpen(b.vmid).length - accessOpen(a.vmid).length || a.vmid - b.vmid);
+  return [h("div", { class: "title-row top" }, heading(t("aiAccess"), t("aiAccessLead")),
+    rows.length > 0 && h("div", { class: "check-now" }, accessButton(), Number.isFinite(checked) && h("p", { class: "muted small" }, t("checkedAt", { time: moment(checked) })))),
+    rows.length ? h("div", { class: "group" }, rows.map(row)) : empty("shield", t("accessNone")),
+    rows.length > 0 && h("p", { class: "muted small section" }, t("accessOthers")), h("p", { class: "muted small" }, t("accessLimit"))];
+}
 function accessBox(c) {
   const found = data.health?.access?.[c.vmid];
   if (!c.shell) return section(t("accessTitle"), h("p", { class: "state good" }, icon("check"), t("accessOff")));
-  if (!found) return section(t("accessTitle"), h("p", { class: "muted" }, t("accessNot")), command("pve-mcp check " + c.vmid));
+  if (!found) return section(t("accessTitle"), h("p", { class: "muted" }, t("accessNot")), accessButton());
   const open = accessOpen(c.vmid), accepted = found.found.filter((f) => !open.includes(f));
   const row = (f) => {
     const on = accepted.includes(f), folder = f.path.startsWith("/") && f.kind !== "docker";
@@ -907,7 +925,7 @@ function accessBox(c) {
   return section(t("accessTitle"), h("p", { class: "muted" }, t("accessText")),
     open.length ? h("div", { class: "group" }, open.map(row)) : h("p", { class: "state good" }, icon("check"), t("accessGood")),
     accepted.length > 0 && disclosure("accepted" + c.vmid, t("accessAccepted", { n: accepted.length }), h("div", { class: "group" }, accepted.map(row))),
-    h("p", { class: "muted small" }, t("accessCheckedAt", { time: moment(found.ts) }), found.partial && " · " + t("accessPartial")),
+    h("p", { class: "muted small" }, t("accessCheckedAt", { time: moment(found.ts) }), found.partial && " · " + t("accessPartial")), accessButton(),
     h("p", { class: "muted small" }, t("accessLimit")),
     h("div", { class: "group row section" }, h("h2", {}, t("accessAi")), h("p", { class: "muted" }, t("accessAiText")), h("div", {}, copyButton(t("task_access", { vmid: c.vmid }), "copyTask"))));
 }
@@ -1058,6 +1076,7 @@ function route() {
     : page === "guests" ? { key: "guests", title: t("guests"), page: guestsPage }
     : page === "connect" ? { key: "connect", title: t("connect"), page: connectPage }
     : page === "problems" ? { key: "problems", title: t("problems"), page: problemsPage }
+    : page === "access" ? { key: "access", title: t("aiAccess"), page: accessPage }
     : page === "rules" ? { key: "rules", title: t("defaults"), page: rulesPage }
     : page === "notify" ? { key: "notify", title: t("notify"), page: notifyPage }
     : page === "history" ? { key: "history", title: t("history"), page: historyPage } : { key: "requests", title: t("requests"), page: requestsPage };
@@ -1099,6 +1118,7 @@ function sidebar(current) {
     } },
       link("requests", "#/requests", "inbox", t("requests"), count(data.pending.length)),
       link("problems", "#/problems", "alert", t("problems"), count(serious().length)),
+      link("access", "#/access", "lock", t("aiAccess"), count(data.containers.filter((c) => accessOpen(c.vmid).length).length)),
       link("history", "#/history", "history", t("history")),
       link("connect", "#/connect", "plug", t("connect")),
       link("notify", "#/notify", "bell", t("notify")),

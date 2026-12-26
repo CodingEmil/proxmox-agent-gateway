@@ -16,7 +16,7 @@ export LC_ALL=C.UTF-8
 REPO=CodingEmil/proxmox-agent-gateway
 REF="${PVE_MCP_REF:-master}"   # set by newest_release
 TARBALL="https://codeload.github.com/$REPO/tar.gz/$REF"
-FILES=(server.py watch.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer
+FILES=(server.py watch.py enroll-ct.sh ct-ops-broker pve-mcp proxmox-mcp-filter proxmox-mcp.service proxmox-mcp-check.service proxmox-mcp-check.timer proxmox-mcp-check.path
   web.py guests.py connect.py web/index.html web/app.js web/style.css web/icon.svg web/inter.woff2 proxmox-mcp-web.service)
 API_USER=ai-agent@pve
 CONTROL_USER=ai-control@pve
@@ -181,7 +181,7 @@ install -m 0644 web/index.html web/app.js web/style.css web/icon.svg web/inter.w
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
 ln -sf /usr/local/sbin/pve-mcp /usr/bin/pve-mcp   # `pct enter` has no /usr/local/sbin in PATH
-install -m 0644 proxmox-mcp.service proxmox-mcp-web.service proxmox-mcp-check.service proxmox-mcp-check.timer /etc/systemd/system/
+install -m 0644 proxmox-mcp.service proxmox-mcp-web.service proxmox-mcp-check.service proxmox-mcp-check.timer proxmox-mcp-check.path /etc/systemd/system/
 echo "[[ \$- == *i* ]] && timeout --foreground 10 pve-mcp status" >> /root/.bashrc
 rm -rf /root/proxmox-mcp-src
 
@@ -559,7 +559,7 @@ Read-only (e.g. for Proxmox services, kernel, ZFS and backups). Secrets are reda
 
 Enable?')"; then host_logs || msg_warn "$(L "Nicht eingerichtet. Später im Gateway: pve-mcp host-logs" "Not set up. Later in the gateway: pve-mcp host-logs")"; fi
   web="$(ct pve-mcp web-password </dev/null)" || die "$(L "Die Website konnte nicht eingerichtet werden: $web" "Cannot set up the website: $web")"
-  run "$(L "Dienst starten" "Start the service")" ct systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
+  run "$(L "Dienst starten" "Start the service")" ct systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer proxmox-mcp-check.path
   DONE=1
 
   printf ' %s→%s %s ...' "$BL" "$CL" "$(L "Warte auf Dienste" "Waiting for services")"

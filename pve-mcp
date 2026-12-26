@@ -2268,14 +2268,14 @@ def cmd_web_password(a) -> int:
 
 REPO = "CodingEmil/proxmox-agent-gateway"
 AGENT_FILES = ("enroll-ct.sh", "ct-ops-broker")
-UNITS = ("proxmox-mcp-web.service", "proxmox-mcp.service", "proxmox-mcp-check.timer")
+UNITS = ("proxmox-mcp-web.service", "proxmox-mcp.service", "proxmox-mcp-check.timer", "proxmox-mcp-check.path")
 INSTALL = {  # file in the repository -> (folder on the gateway, mode). install.sh does the same for a new gateway.
     **{f: ("/opt/proxmox-mcp", 0o644) for f in ("server.py", "watch.py", "web.py", "guests.py", "connect.py")},
     **{f: ("/opt/proxmox-mcp/web", 0o644) for f in ("web/index.html", "web/app.js", "web/style.css", "web/icon.svg", "web/inter.woff2")},
     **{f: ("/opt/proxmox-mcp", 0o755) for f in AGENT_FILES},
     **{f: ("/usr/local/sbin", 0o755) for f in ("pve-mcp", "proxmox-mcp-filter")},
     **{f: ("/etc/systemd/system", 0o644) for f in ("proxmox-mcp.service", "proxmox-mcp-web.service", "proxmox-mcp-check.service",
-                                                   "proxmox-mcp-check.timer")},
+                                                   "proxmox-mcp-check.timer", "proxmox-mcp-check.path")},
 }
 
 

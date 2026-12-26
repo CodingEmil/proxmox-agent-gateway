@@ -50,6 +50,12 @@ check "pve-mcp unfreeze lifts it" "$(test -e /var/lib/proxmox-mcp-web/FREEZE && 
 check "website user cannot read the SSH keys" "$(runuser -u proxmox-mcp-web -- cat /etc/proxmox-mcp/broker_key 2>/dev/null | wc -c)" 0
 nft list table inet proxmox_mcp | grep -q 'dport 8444 ip saddr !=' && echo "[PASS] gateway: firewall covers the website"
 
+# The website has no root and no keys, but a file that it writes starts the check
+rm -f /etc/proxmox-mcp/health.json; systemctl start proxmox-mcp-check.path
+runuser -u proxmox-mcp-web -- sh -c 'date > /var/lib/proxmox-mcp-web/check-request'
+for _ in {1..90}; do [[ ! -s /etc/proxmox-mcp/health.json ]] || break; sleep 1; done
+check "website can start the check" "$(test -s /etc/proxmox-mcp/health.json && echo yes || echo no)" yes
+
 # pve-mcp upgrade: a good version is installed, a broken one is rolled back
 new=/tmp/new-version; rm -rf $new; mkdir $new; tar -cz "${FILES[@]/#/./}" | tar -xz -C $new
 echo "# new version" >> $new/server.py

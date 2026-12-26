@@ -341,3 +341,8 @@ dialog[open]::backdrop, .open .scrim { animation: fade var(--duration) var(--eas
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after, dialog::backdrop { transition: none !important; animation: none !important; }
 }
+
+.access-row { display: flex; align-items: center; gap: .75rem; color: inherit; text-decoration: none; }
+.access-row > div { flex: 1; min-width: 0; }
+.access-row > .state { max-width: 58%; white-space: normal; overflow-wrap: anywhere; }
+.access-row svg { flex: none; }

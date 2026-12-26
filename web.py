@@ -253,6 +253,7 @@ class Store:
         self.push_problem = ""
         self.targets: tuple = (None, {})
         self.saved: dict | None = None  # rules, read once after every change
+        self.access_asked = 0  # when the admin has asked for a new check of what the AI can read
         self.recheck = ("", 0.0)  # "asked" or "running", since when: the admin wants to know now
         self.version = 0  # tells the page that the history has something new
         self.db = sqlite3.connect(path)
@@ -1251,7 +1252,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
             "containers": containers, "guests": others, "guest_control": store.guests.configured, "guest_problem": store.guests.problem,
             "ai_seen": store.ai_seen(), "clients": store.clients(), "defaults": store.rules(DEFAULTS), "features": store.guests.features,
             "shared": {"on": not store.setting("shared_off"), "seen": int(store.setting("shared_seen") or 0) or None},
-            "gateway": GATEWAY_VMID or store.guests.gateway or None, "health": read_health(), "accepted": sorted(k for k in store.ignored() if k.startswith("access:")), "grantable": [c for c, v in CATEGORIES.items() if "auto" in v[1]],
+            "gateway": GATEWAY_VMID or store.guests.gateway or None, "health": (health := read_health()), "access_checking": access_checking(health), "accepted": sorted(k for k in store.ignored() if k.startswith("access:")), "grantable": [c for c, v in CATEGORIES.items() if "auto" in v[1]],
             "with_password": WITH_PASSWORD,
             "choices": {**{c: list(v[1]) for c, v in CATEGORIES.items()}, "snapshot": SNAPSHOT_MODES},
             "notify": {"topic": store.setting("topic"), "server": NTFY_SERVER, "problem": store.push_problem, "quiet": store.setting("problems_quiet") == "1"} if store.setting("topic") else None,
@@ -1280,10 +1281,23 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         store.ignore(data["key"], data["on"])
         return JSONResponse({"ok": True})
 
+    def access_checking(health: dict | None) -> bool:
+        done = (health or {}).get("ts")
+        return time.time() - store.access_asked < 600 and not (isinstance(done, (int, float)) and done >= store.access_asked)
+
     async def check(request: Request) -> Response:
         await body(request)
         if not store.checking():
             store.recheck = ("asked", time.monotonic())
+            store.notify()
+        return JSONResponse({"ok": True})
+
+    async def access_check(request: Request) -> Response:
+        """This process has no key for the containers. A changed file starts the daily check, which runs as root."""
+        await body(request)
+        if not access_checking(read_health()):
+            store.access_asked = int(time.time())
+            (STATE / "check-request").write_text(f"{store.access_asked}\n")
             store.notify()
         return JSONResponse({"ok": True})
 
@@ -1453,7 +1467,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         Route("/api/login", login, methods=["POST"]), Route("/api/logout", logout, methods=["POST"]),
         Route("/api/state", state), Route("/api/history", history), Route("/api/clients", add_client, methods=["POST"]),
         Route("/api/clients/remove", remove_client, methods=["POST"]), Route("/api/grant", grant, methods=["POST"]),
-        Route("/api/notes/{vmid:int}", note, methods=["GET", "POST"]), Route("/api/ignore", ignore, methods=["POST"]), Route("/api/apps", apps, methods=["POST"]), Route("/api/check", check, methods=["POST"]), Route("/api/maintenance", maintenance, methods=["POST"]),
+        Route("/api/notes/{vmid:int}", note, methods=["GET", "POST"]), Route("/api/ignore", ignore, methods=["POST"]), Route("/api/apps", apps, methods=["POST"]), Route("/api/check", check, methods=["POST"]), Route("/api/access-check", access_check, methods=["POST"]), Route("/api/maintenance", maintenance, methods=["POST"]),
         Route("/api/requests/{id}", details), Route("/api/requests/{id}", decide, methods=["POST"]),
         Route("/api/requests/{id}/snapshot", way_back), Route("/api/requests/{id}/undo", undo, methods=["POST"]),
         Route("/api/rule", rule, methods=["POST"]), Route("/api/freeze", freeze, methods=["POST"]),

@@ -88,7 +88,7 @@ install -m 0644 web/* /opt/proxmox-mcp/web/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
 ln -sf /usr/local/sbin/pve-mcp /usr/bin/pve-mcp   # `pct enter` has no /usr/local/sbin in PATH
-install -m 0644 proxmox-mcp.service proxmox-mcp-web.service proxmox-mcp-check.service proxmox-mcp-check.timer /etc/systemd/system/
+install -m 0644 proxmox-mcp.service proxmox-mcp-web.service proxmox-mcp-check.service proxmox-mcp-check.timer proxmox-mcp-check.path /etc/systemd/system/
 install -m 0640 env.example /etc/proxmox-mcp/env
 # Show the container overview in every new root shell
 grep -qs 'pve-mcp status' /root/.bashrc || echo '[[ $- == *i* ]] && timeout --foreground 10 pve-mcp status' >> /root/.bashrc
@@ -143,7 +143,7 @@ If Proxmox uses its own certificate, for example from Let's Encrypt, put the CA 
 ```bash
 systemctl daemon-reload
 pve-mcp web-password    # sets up the website and prints its password
-systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
+systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer proxmox-mcp-check.path
 pve-mcp doctor
 ```
 
