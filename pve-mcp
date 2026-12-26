@@ -1331,7 +1331,7 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
     if not shell and not ops and not interactive:  # --yes must not turn "fixed actions only" into a shell
         raise CliError(L("Dieser Container hat nur feste Aktionen: --ops angeben oder den Assistenten ohne --yes starten",
                          "This container allows fixed actions only: pass --ops or start the wizard without --yes"))
-    script = community_app(scan["script"]) if scan["script"] else ""
+    script = community_app(scan["script"]) if scan["script"] and scan["script"] not in BASE_SYSTEMS else ""  # Debian itself has system updates
     # --yes never allows more than before
     app_update = bool(script and ops and (a.app_update or (old.get("app_update") is not False if interactive else old.get("app_update") is True)))
     if a.app_update and not app_update:

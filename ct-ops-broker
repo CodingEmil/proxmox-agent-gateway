@@ -1271,6 +1271,10 @@ def handle_request(req: dict, cfg: dict) -> dict:
         claim_job(rid, action, direct=True)
     if verb == "restart":
         res = handle_restart(cfg, req.get("service", ""))
+    elif verb == "plan-service":  # is this service protected? Asked before the admin gets a question
+        if not cfg.get("ops_enabled"):
+            raise PermissionError("ops not enabled in this container")
+        res = {"service": allowed_unit(req.get("service", ""))}
     elif verb == "service":
         res = handle_service(cfg, req.get("service", ""), req.get("action", ""))
     elif verb == "install":

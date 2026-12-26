@@ -21,7 +21,7 @@ All **49 tools** require an authenticated MCP connection and carry standard MCP 
 | `get_backup_status()` | Jobs, uncovered guests, up to 30 recent backup runs, latest backup age/PBS verification per VMID, `partial`, `errors` and `storages_checked` | `PVEAuditor` |
 | `get_network_status()` | Interfaces and bridges | `PVEAuditor` |
 | `get_guest_details(vmid)` | Filtered configuration including numbered devices, mounts, disks and interfaces, metrics and snapshots | `PVEAuditor` |
-| `get_failed_task_log(node, upid, max_lines=100)` | Bounded, redacted tail log for a stopped task with `exitstatus != OK` (marked untrusted) | `PVEAuditor` |
+| `get_failed_task_log(node, upid, max_lines=100, first_line=0)` | End of the redacted log of a stopped task with `exitstatus != OK`, plus earlier lines with errors or warnings. `first_line=1` reads all of it, part by part (marked untrusted) | `PVEAuditor` |
 | `get_guest_metrics(vmid, timeframe="day")` | Server-aggregated RRD trends (`min`/`avg`/`max`/`last`) for `hour`, `day`, `week` or `month`. For LXCs also disk growth per day and days until full | `PVEAuditor` |
 
 ### Investigating a reboot without host changes
@@ -40,7 +40,7 @@ Enabled when configured via `pve-mcp pbs-init` (returns `{"configured": false}` 
 |---|---|---|
 | `get_pbs_status()` | PBS version, resources, cached pending updates (GET-only), datastores, GC/verify/prune/sync jobs, failed tasks (7d) and disks/ZFS | PBS `Audit` |
 | `get_pbs_backups(vmid=None)` | Server-summarized backup coverage, verification issues and uncovered PVE guests across stores/namespaces, or latest 10 snapshots for one `vmid` | PBS `Audit` |
-| `get_pbs_task_log(upid, max_lines=100)` | Bounded, redacted tail log for a stopped PBS task with `exitstatus != OK` (marked untrusted) | PBS `Audit` |
+| `get_pbs_task_log(upid, max_lines=100, first_line=0)` | The same for a stopped PBS task with `exitstatus != OK` (marked untrusted) | PBS `Audit` |
 
 To remove PBS integration later: `rm -f /etc/systemd/system/proxmox-mcp.service.d/pbs.conf /etc/proxmox-mcp/pbs_token /etc/proxmox-mcp/pbs.pem`, remove `PBS_*` from `/etc/proxmox-mcp/env`, then run `systemctl daemon-reload && systemctl restart proxmox-mcp.service`.
 

@@ -121,6 +121,8 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
             return self.answer({"data": [{"storage": "backups", "content": "backup,vztmpl"}, {"storage": "local-lvm", "content": "rootdir,images"}, {"storage": "not-allowed", "content": "rootdir,vztmpl"}]})
         if path == "nodes/pve/storage/backups/content?content=vztmpl":
             return self.answer({"data": [{"volid": "backups:vztmpl/debian-13.tar.zst"}]})
+        if path == "nodes/pve/storage/backups/content?content=backup":
+            return self.answer({"data": [{"volid": "backups:backup/a", "vmid": 105, "ctime": 100}, {"volid": "backups:backup/b", "vmid": 105, "ctime": 300, "size": 2 * 1024 ** 3}]})
         if parts[2] == "storage" and "content=backup&vmid=" in path:
             taken = {"105": [100, 300, 200]}.get(path.rpartition("=")[2], [])
             return self.answer({"data": [{"volid": f"backups:backup/x-{c}.tar.zst", "ctime": c} for c in taken]})
@@ -252,6 +254,10 @@ def fake_container(vmid: int, _host: str, payload: dict, timeout: int = 0, reque
         ran.append((vmid, job))
         jobs[request_id] = {"verb": job["verb"], "polls": 0}
         return {"job_id": request_id, "state": "running", "request_id": request_id}
+    if verb == "plan-service":
+        if payload["service"] == "ssh":
+            raise RuntimeError("policy_denied: Service 'ssh.service' is protected")
+        return {"service": payload["service"]}
     if verb == "plan-file-edit":
         if payload["old"] == "typo":
             raise RuntimeError("invalid_argument: old_text does not occur in the file")
@@ -685,6 +691,8 @@ def test_inside(b: Browser) -> None:
     assert b.call(path, {"password": PASSWORD})[0] == 200
     wait_for(lambda: ran[-1] == (105, {"verb": "file-undo", "edit": res["job_id"]}), "undo")
     wait_for(lambda: b.post(path, password=PASSWORD) == (409, "gone"), "only once")
+    waiting = len(b.call("/api/state")[1]["pending"])
+    assert "protected" in denied(server.set_service, 105, "ssh", "stop", "x") and len(b.call("/api/state")[1]["pending"]) == waiting, "nobody is asked about a protected service"
     res = server.set_service(105, "nginx", "stop", "Wartung")
     assert b.post(f"/api/requests/{res['job_id']}", decision="deny", note="Erst\u200bheute")[0] == 400
     assert b.post(f"/api/requests/{res['job_id']}", decision="deny", note="Erst heute Abend") == (200, None)
@@ -910,6 +918,12 @@ def test_problems(b: Browser) -> None:
     said = server.get_open_problems()
     assert "Storage nas is 93 % full" in [p["problem"] for p in said["problems"]] and said["waiting_for_the_user"] == 0, said
     assert b.post("/api/ignore", key="backup_none:110", on=True) == (200, None)
+    # "Check now" reaches the watch once, and the page shows it until the watch is done
+    recheck = lambda done: server.ask_website("recheck", done=done)["now"]
+    assert not recheck(False) and not b.call("/api/state")[1]["checking"]
+    assert b.post("/api/check") == (200, None) and b.call("/api/state")[1]["checking"]
+    assert recheck(False) and not recheck(False) and b.call("/api/state")[1]["checking"]
+    assert not recheck(True) and not b.call("/api/state")[1]["checking"]
     said = server.get_open_problems()
     assert said["ignored_by_admin"] == 1 and "110" not in str(said["problems"])
     report("cluster")
@@ -1040,6 +1054,7 @@ def test_backup_test(b: Browser) -> None:
     writes.clear()
     assert "no backup of guest 110" in denied(server.test_backup, 110, "x")
     b.post(f"/api/requests/{server.test_backup(105, 'x')['job_id']}", decision="deny")
+    assert server.ask_website("backups")["backups"]["105"] == {"ts": 300, "storage": "backups", "size_gib": 2.0, "verified": None, "protected": False}
 
     async def run() -> None:
         with mock.patch.object(module, "STATE", TMP), mock.patch.object(module, "CONFIG", CONFIG), mock.patch.object(guests, "TEST_RUN_SECONDS", 0):

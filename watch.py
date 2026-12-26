@@ -44,6 +44,8 @@ PROBLEMS = {
     "backup_test": ("critical", "The backup of guest {vmid} did not pass the test: {why}"),
     "vm_disk": ("warning", "{path} in VM {vmid} is {pct} % full"),
     "backup_failed": ("warning", "The last backup on node {node} had errors"),
+    "backup_unstable": ("warning", "{count} backup runs on node {node} failed or had warnings in the last 7 days, the newest one is fine"),
+    "backup_unseen": ("info", "The gateway cannot see how old the backups are. Proxmox shows them only to a token that may make backups: pve-mcp guest-control --add backup"),
     "pbs_verify": ("critical", "The backup {name} on the Backup Server is damaged"),
     "app_down": ("critical", "The app {name} does not answer at {url}: {why}"),
     "ct_unreachable": ("warning", "The gateway does not reach container {vmid}"),
@@ -72,10 +74,10 @@ def percent(used, total) -> int | None:
 
 
 class Watcher:
-    def __init__(self, fetch, targets, broker_health, backup_status, pbs_backups, report, frozen, apps=list, vms=list, vm_info=dict):
+    def __init__(self, fetch, targets, broker_health, backup_status, pbs_backups, report, frozen, apps=list, vms=list, vm_info=dict, recheck=lambda done: False):
         self.fetch, self.targets, self.broker_health = fetch, targets, broker_health
         self.backup_status, self.pbs_backups, self.report, self.frozen = backup_status, pbs_backups, report, frozen
-        self.apps_to_check, self.open_vms, self.vm_info = apps, vms, vm_info
+        self.apps_to_check, self.open_vms, self.vm_info, self.recheck = apps, vms, vm_info, recheck
         self.asked_at = -60.0
         self.boot: dict[int, bool] = {}       # guests that should start with the host
         self.reported: dict[str, set] = {}    # group -> keys of the last report
@@ -168,11 +170,17 @@ class Watcher:
         found += [problem("backup_old", v, int(v), days=round(b["age_hours"] / 24)) for v, b in state["latest_backups"].items()
                   if b["age_hours"] > OLD_BACKUP_HOURS and int(v) in known]  # also without a job: that may be on purpose, an old backup is not
         newest: dict[str, dict] = {}
+        bad: dict[str, int] = {}
         for run in state["recent_backups"]:  # newest first
-            newest.setdefault(str(run.get("node")), run)
+            node = str(run.get("node"))
+            newest.setdefault(node, run)
+            bad[node] = bad.get(node, 0) + (run.get("status") == "warning_or_error" and time.time() - (run.get("starttime") or 0) < 7 * 86400)
+        found += [problem("backup_unstable", node, node=node, count=n) for node, n in bad.items() if n >= 2 and newest[node].get("status") != "warning_or_error"]
         found += [problem("backup_failed", node, node=node, **({"upid": run["upid"]} if run.get("upid") else {})) for node, run in newest.items()
                   if run.get("status") == "warning_or_error" and time.time() - (run.get("starttime") or 0) < 7 * 86400]
         pbs = self.pbs_backups()
+        if state["storages_checked"] and not state["latest_backups"] and not pbs.get("configured"):
+            found.append(problem("backup_unseen", "all"))
         found += [problem("pbs_verify", f"{p['store']}/{p['ns']}/{p['group']}", name=p["group"]) for p in pbs.get("problems") or [] if "verify_failed" in p["issues"]]
         return found
 
@@ -281,7 +289,19 @@ class Watcher:
                     with self.running:
                         good = self.check(group)
                     due[group] = time.monotonic() + (every.get(group, SLOW_SECONDS) if good else FAST_SECONDS)
-            time.sleep(15)
+            self.on_request()
+            time.sleep(5)
+
+    def on_request(self) -> None:
+        """The admin has pressed "check now" on the website."""
+        try:
+            if self.recheck(False):
+                try:
+                    self.check_all()
+                finally:
+                    self.recheck(True)
+        except (RuntimeError, KeyError):  # the website restarts
+            pass
 
 
 def app_error(url: str) -> str:

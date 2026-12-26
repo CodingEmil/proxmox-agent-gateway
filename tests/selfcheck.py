@@ -823,22 +823,37 @@ def run_upid_regex_test():
     assert upid_re.fullmatch(good) and upid_re.fullmatch(good).group(1) == "proxmox"
     for bad in ("UPID:../etc:0001A2B3:00123456:675AB123:vzdump:110:root@pam:", "UPID:pve:nothex", ""):
         assert not upid_re.fullmatch(bad), bad
-    request = mock.Mock(return_value=([{"t": "first"}], 7002))
-    fetch = mock.Mock(side_effect=[{"status": "stopped", "exitstatus": "unexpected status"},
-                                   [{"t": "end"}, {"t": "token=hidden"}]])
+    book = [f"line {n}" for n in range(1, 7003)]
+    book[4999], book[-2:] = "ERROR: Backup of VM 118 failed", ["command '" + "x" * 5000 + "' failed: token=hidden no space left", "end"]
+
+    def fetch(path):
+        if path.endswith("/status"):
+            return {"status": "stopped", "exitstatus": "unexpected status"}
+        start, count = (int(v) for v in re.search(r"start=(\d+)&limit=(\d+)$", path).groups())
+        return [{"n": start + i + 1, "t": t} for i, t in enumerate(book[start:start + count])]
     ns = load_server_subset({
-        "get_failed_task_log", "UPID_RE", "NODE_RE", "sanitize_text", "MAX_OUTPUT_CHARS",
+        "get_failed_task_log", "task_log_part", "log_line", "TROUBLE_RE", "UPID_RE", "NODE_RE", "sanitize_text", "MAX_OUTPUT_CHARS",
         "_STRIP_RE", "REDACT_PATTERNS",
-    }, fetch=fetch, pve_get=request)
-    log = ns["get_failed_task_log"]("proxmox", good, 2)
-    assert log["lines"] == ["end", "token=[REDACTED]"] and log["truncated"]
-    assert fetch.call_args.args[0].endswith("start=7000&limit=2")
-    print("[PASS] 14. UPID_RE validation and actual tail of long PVE task logs")
+    }, fetch=fetch, pve_get=lambda path, with_total: (fetch(path), len(book)))
+    read = ns["get_failed_task_log"]
+    log = read("proxmox", good, 2)
+    assert log["lines"][1] == "end" and log["shown"].startswith("lines 7001 to 7002 of 7002, this is the real end"), log
+    assert log["lines"][0].startswith("command '") and log["lines"][0].endswith("no space left") and "hidden" not in log["lines"][0] and len(log["lines"][0]) < 900, "the reason stands at the end of a long line"
+    assert log["earlier_errors_and_warnings"] == ["5000: ERROR: Backup of VM 118 failed"], log
+    seen, at = [], 1
+    while at:
+        part = read("proxmox", good, 200, at)
+        seen += part["lines"]
+        more = re.search(r"go on with first_line=(\d+)", part["shown"])
+        at = int(more[1]) if more else 0
+    assert len(seen) == 7002 and seen[:2] == ["line 1", "line 2"], "the AI can read all of it"
+    assert read("proxmox", good, 5, 9000)["lines"] == []
+    print("[PASS] 14. UPID_RE validation and the whole of long PVE task logs")
 
 
 def run_pbs_offline_tests():
     pbs_names = {
-        "MAX_OUTPUT_CHARS", "_STRIP_RE", "REDACT_PATTERNS", "sanitize_text",
+        "MAX_OUTPUT_CHARS", "_STRIP_RE", "REDACT_PATTERNS", "sanitize_text", "task_log_part", "log_line", "TROUBLE_RE",
         "UPID_RE", "PBS_STORE_RE", "PBS_NS_RE", "PBS_TYPES", "PBS_ID_RE",
         "PBS_UPID_RE", "PBS_MAX_UPID_LEN", "PBS_SNAPSHOT_READ_CAP",
         "validate_vmid", "normalize_task_status", "pbs_state",
@@ -1023,9 +1038,9 @@ def run_pbs_offline_tests():
         http_calls.clear()
         fake_status["val"] = {"status": "stopped", "exitstatus": "WARNINGS: 2", "worker_type": "verificationjob", "starttime": 1, "endtime": 2}
         log_res = ns["get_pbs_task_log"](good_pbs[2], max_lines=10)
-        assert any("start=11990&limit=12" in c for c in http_calls), http_calls
-        assert len(log_res["lines"]) == 10 and log_res["truncated"] is True and log_res["untrusted"] is True
-        assert "line 12001" in log_res["lines"][-1]
+        assert any("start=11990&limit=10" in c for c in http_calls), http_calls
+        assert len(log_res["lines"]) == 10 and "11991 to 12000 of 12000" in log_res["shown"] and log_res["untrusted"] is True
+        assert "line 11999" in log_res["lines"][-1]
         assert all("secret123" not in l and "PBSAPIToken=[REDACTED]" in l for l in log_res["lines"]), log_res["lines"][:2]
         print("[PASS] 20. get_pbs_task_log policy (failed-only, pre-HTTP validation, >5000 tail paging, redacted)")
 
@@ -1116,6 +1131,7 @@ def run_backup_tests():
         return response
 
     ns["fetch"] = fetch
+    ns["ask_website"] = lambda op, timeout: {"backups": {}}
     status = ns["get_backup_status"]
     with mock.patch.dict(fixtures, {storage_path: RuntimeError("Proxmox HTTP 500")}):
         result = status()
@@ -1130,7 +1146,11 @@ def run_backup_tests():
     assert not status()["partial"] and status()["storages_checked"] == 1
     with mock.patch.dict(fixtures, {content_path: []}):
         result = status()
-        assert result["partial"] and "visibility" in str(result["errors"]) and result["storages_checked"] == 1
+        assert result["partial"] and "No backups visible" in str(result["errors"]) and result["storages_checked"] == 1
+        # The website may see them, if the admin has allowed backups
+        ns["ask_website"] = lambda op, timeout: {"backups": {"102": {"ts": 50, "storage": "store"}}}
+        result = status()
+        assert not result["partial"] and result["latest_backups"]["102"]["age_hours"] > 1000, result
     with mock.patch.dict(fixtures, {storage_path: [{"storage": "store", "active": 0}]}):
         assert status()["partial"] and status()["storages_checked"] == 0
     print("[PASS] 25. PVE backup partial failures, inactive storage and numeric strings")
@@ -1379,6 +1399,20 @@ def run_watch_test():
     disks, api["nodes/pve/disks/list"] = api["nodes/pve/disks/list"], TimeoutError("timed out")
     assert w.check("hosts") and "zfs:pve/tank" in keys("hosts") and not any(k.startswith("disk_") for k in keys("hosts")), reports["hosts"]
     api["nodes/pve/disks/list"] = disks
+    # Failed runs stay visible although the newest one is fine, and nobody claims to know the age of backups that he cannot see
+    seen = dict(backup)
+    backup.update(latest_backups={}, recent_backups=[{"node": "pve", "status": "OK", "starttime": now - 50}, *({"node": "pve", "status": "warning_or_error", "starttime": now - d * 86400} for d in (1, 2, 9))])
+    w.check("backups")
+    assert {"backup_unstable:pve", "backup_unseen:all"} <= keys("backups") and "backup_failed:pve" not in keys("backups"), reports["backups"]
+    assert next(p for p in reports["backups"] if p["code"] == "backup_unstable")["params"]["count"] == 2
+    backup.update(seen)
+    # "Check now" on the website
+    asked = [True]
+    w.recheck = lambda done: asked.append(done) or asked[0]
+    w.asked_at = -100
+    reports.clear()
+    w.on_request()
+    assert set(reports) == set(watch.GROUPS) and asked[1:] == [False, True], (reports.keys(), asked)
     # A guest that restarts is no problem, one that stays away is
     guests[0]["status"] = "stopped"
     w.check("cluster")

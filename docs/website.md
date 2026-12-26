@@ -53,13 +53,13 @@ An unanswered request expires after 24 hours. You are signed out after 12 hours 
 
 ## The gateway looks by itself
 
-It only reads for this, with the token for monitoring and the broker in connected containers. Every problem is shown on the website, given to the AI by `get_open_problems` and sent to your phone as "Your gateway has found a problem", at most once an hour and without details. A problem disappears when it is solved.
+It only reads for this, with the token for monitoring and the broker in connected containers. Every problem is shown on the website, given to the AI by `get_open_problems` and sent to your phone as "Your gateway has found a problem", at most once an hour and without details. A problem disappears when it is solved. **Check now** looks at once.
 
 | Looks at | How often |
 |---|---|
 | Nodes, storage from 85 %, disks of containers from 90 %, guests that should run but are off | 5 minutes, reported when it is still there the second time |
 | Apps that you enter under **Watch apps**: does the address answer? | 5 minutes, the same |
-| Backups: jobs, guests without one, older than 8 days, errors, damaged ones on the Backup Server | 1 hour |
+| Backups: jobs, guests without one, runs with errors, damaged ones on the Backup Server. Older than 8 days: only if [backups are allowed](#website-and-approvals), because Proxmox shows them to nobody else | 1 hour |
 | Host: system disk, memory, core services, SMART and wear of disks, ZFS, certificates, waiting updates, restart for a new kernel | 1 hour |
 | Connected containers with maintenance rights: failed services, Docker, disks, lack of memory | 1 hour |
 | VMs that you have opened for the AI: disks from 90 % | 1 hour |

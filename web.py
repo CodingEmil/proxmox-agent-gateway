@@ -253,6 +253,7 @@ class Store:
         self.push_problem = ""
         self.targets: tuple = (None, {})
         self.saved: dict | None = None  # rules, read once after every change
+        self.recheck = ("", 0.0)  # "asked" or "running", since when: the admin wants to know now
         self.version = 0  # tells the page that the history has something new
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
@@ -543,6 +544,9 @@ class Store:
         return {**{v: g["name"] for v, g in self.guests.known.items()}, **{v: str(e.get("name") or "") for v, e in self.containers().items()}}
 
     # ---- What the gateway has found by itself, see watch.py ----
+
+    def checking(self) -> bool:
+        return bool(self.recheck[0]) and time.monotonic() - self.recheck[1] < 300
 
     def report_problems(self, group: str, items: list) -> None:
         """All problems of one group of checks. What is no longer in the list is solved."""
@@ -1039,6 +1043,14 @@ async def socket_reply(store: Store, req: dict) -> dict:
     if op == "problems":
         store.report_problems(str(req.get("group")), req.get("items"))
         return {}
+    if op == "backups":
+        return {"backups": await store.guests.newest_backups()}
+    if op == "recheck":  # the watch asks every few seconds whether it should look now, and tells when it is done
+        now = not req.get("done") and store.recheck[0] == "asked"
+        if now or req.get("done"):
+            store.recheck = ("running" if now else "", time.monotonic())
+            store.notify()
+        return {"now": now}
     if op == "apps":
         return {"apps": store.apps()}
     if op == "situation":
@@ -1231,7 +1243,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         others = [{"vmid": vmid, **{k: g[k] for k in ("name", "type", "status")}, "rules": store.rules(vmid), "own": store.own_rules(vmid), "grants": store.grants(vmid)}
                   for vmid, g in sorted(store.guests.known.items()) if vmid not in connected]
         return JSONResponse({
-            "now": time.time(), "version": store.version, "problems": store.problems(), "apps": store.apps(), "watched": int(store.setting("watched") or 0) or None,
+            "now": time.time(), "version": store.version, "checking": store.checking(), "problems": store.problems(), "apps": store.apps(), "watched": int(store.setting("watched") or 0) or None,
             "noted": store.noted(), "tests": {r["vmid"]: {"ts": r["ts"], "ok": bool(r["ok"]), "taken": r["taken"]} for r in store.db.execute("SELECT * FROM tests WHERE ok IS NOT NULL")}, "maintenance": {**store.maintenance(), "guests": store.maintained(), "running": store.setting("maintenance_run") not in ("", "null")}, "frozen": "cli" if frozen_by_cli() else "web" if frozen_by_web() else None,
             # Oldest first: a new request must not move the buttons under the finger
             "pending": store.by_state("pending")[::-1], "running": store.by_state("approved", "running"),
@@ -1266,6 +1278,13 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         if not isinstance(data.get("key"), str) or type(data.get("on")) is not bool:
             return error("invalid", 400)
         store.ignore(data["key"], data["on"])
+        return JSONResponse({"ok": True})
+
+    async def check(request: Request) -> Response:
+        await body(request)
+        if not store.checking():
+            store.recheck = ("asked", time.monotonic())
+            store.notify()
         return JSONResponse({"ok": True})
 
     async def apps(request: Request) -> Response:
@@ -1434,7 +1453,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
         Route("/api/login", login, methods=["POST"]), Route("/api/logout", logout, methods=["POST"]),
         Route("/api/state", state), Route("/api/history", history), Route("/api/clients", add_client, methods=["POST"]),
         Route("/api/clients/remove", remove_client, methods=["POST"]), Route("/api/grant", grant, methods=["POST"]),
-        Route("/api/notes/{vmid:int}", note, methods=["GET", "POST"]), Route("/api/ignore", ignore, methods=["POST"]), Route("/api/apps", apps, methods=["POST"]), Route("/api/maintenance", maintenance, methods=["POST"]),
+        Route("/api/notes/{vmid:int}", note, methods=["GET", "POST"]), Route("/api/ignore", ignore, methods=["POST"]), Route("/api/apps", apps, methods=["POST"]), Route("/api/check", check, methods=["POST"]), Route("/api/maintenance", maintenance, methods=["POST"]),
         Route("/api/requests/{id}", details), Route("/api/requests/{id}", decide, methods=["POST"]),
         Route("/api/requests/{id}/snapshot", way_back), Route("/api/requests/{id}/undo", undo, methods=["POST"]),
         Route("/api/rule", rule, methods=["POST"]), Route("/api/freeze", freeze, methods=["POST"]),

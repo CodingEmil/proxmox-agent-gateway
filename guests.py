@@ -396,6 +396,24 @@ class Guests:
 
     # ---- Does a backup really work? Restore it as a copy, start that without network, delete it again ----
 
+    async def newest_backups(self) -> dict[str, dict]:
+        """The newest backup of every guest. The token for monitoring cannot see them, this one can where the admin has allowed backups."""
+        await self.refresh()
+        newest: dict[str, dict] = {}
+        for node in sorted({g["node"] for g in self.known.values()}):
+            for storage in self.features["backup"]:
+                try:
+                    rows = await self.api("GET", f"nodes/{node}/storage/{storage}/content?content=backup")
+                except RuntimeError:  # not on this node
+                    continue
+                for r in rows or []:
+                    vmid, taken = str(r.get("vmid")), r.get("ctime")
+                    if vmid.isdigit() and isinstance(taken, (int, float)) and taken > newest.get(vmid, {"ts": 0})["ts"]:
+                        size, state = r.get("size"), (r.get("verification") or {}).get("state")
+                        newest[vmid] = {"ts": int(taken), "storage": storage, "size_gib": round(size / 1024 ** 3, 2) if isinstance(size, (int, float)) else None,
+                                        "verified": state if state in ("ok", "failed") else None, "protected": r.get("protected") in (1, "1")}
+        return newest
+
     async def prepare_test(self, vmid: int, guest: dict) -> dict:
         can = self.features["create"]
         if not can or not can["storages"] or not self.features["backup"]:

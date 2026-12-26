@@ -462,6 +462,7 @@ def check_services(c: Container) -> None:
         res = c.changed({"verb": "service", "service": "demo-sleep", "action": action}, f"e{i}" * 8)
         assert res["healthy"] and res["active_state"] == state and res["at_boot"] == boot, res
     assert "error" in c.changed({"verb": "service", "service": "ssh", "action": "stop"}, "e9" * 8), "ssh is protected"
+    assert "protected" in c.broker(verb="plan-service", service="ssh")["detail"] and c.broker(verb="plan-service", service="demo-sleep")["service"] == "demo-sleep.service"
     c.root("rm /etc/systemd/system/demo-sleep.service; systemctl daemon-reload")
 
 
