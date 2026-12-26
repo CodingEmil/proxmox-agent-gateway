@@ -126,6 +126,9 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   remove_broker
   remove_firewall
   rm -rf /usr/local/sbin/ai-ops-exec /etc/security/limits.d/ai-ops.conf /etc/systemd/logind.conf.d/ai-ops.conf
+  for unit_dir in /etc/systemd/system/user@*.service.d; do
+    [[ ! -f "$unit_dir/ai-ops.conf" ]] || { rm -f "$unit_dir/ai-ops.conf"; rmdir --ignore-fail-on-non-empty "$unit_dir"; }
+  done
   msg_ok "$(L "Wrapper, Broker, sudoers, Limits und logind-Konfiguration entfernt" "Removed wrapper, broker, sudoers, limits and logind configuration")"
   for deny_file in /etc/cron.deny /etc/at.deny; do
     if [[ -f "$deny_file" ]]; then sed -i '/^ai-ops$/d' "$deny_file"; fi
@@ -187,8 +190,14 @@ if [[ "$ALLOW_JOURNAL" -eq 1 ]]; then
     msg_warn "$(L "Gruppe systemd-journal fehlt: ai-ops sieht das System-Journal nicht" "Group systemd-journal is missing: ai-ops cannot see the system journal")"
   fi
 fi
+# Every command ends with killing what ai-ops has left behind, its session manager as well. That is no crash.
+SESSION_UNIT="user@$(id -u ai-ops).service"
+install -d -m 0755 "/etc/systemd/system/$SESSION_UNIT.d"
+printf '[Service]\nSuccessExitStatus=SIGKILL\n' > "/etc/systemd/system/$SESSION_UNIT.d/ai-ops.conf"
+systemctl daemon-reload
 # Running processes keep their old groups (and an open journal) until they end.
 kill_user ai-ops
+systemctl reset-failed "$SESSION_UNIT" >/dev/null 2>&1 || true   # from the time before this setting
 loginctl disable-linger ai-ops >/dev/null 2>&1 || true
 
 for deny_file in /etc/cron.deny /etc/at.deny; do
@@ -284,7 +293,7 @@ table inet ai_ops_guard {
     oifname "br-*" counter reject
     oifname "podman*" counter reject
     oifname "cni*" counter reject
-    tcp dport { 1433, 3306, 5432, 5984, 6379, 8086, 9200, 11211, 27017 } counter reject
+    tcp dport { 1433, 2019, 2375, 2376, 3306, 3307, 5432, 5433, 5984, 6333, 6334, 6379, 6380, 7700, 8086, 9200, 11211, 27017, 27018 } counter reject
   }
 }
 EOF

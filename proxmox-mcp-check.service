@@ -5,6 +5,6 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/pve-mcp check --all
+ExecStart=/usr/local/sbin/pve-mcp check --all --health
 # 1 = a container has a problem. pve-mcp status shows it.
 SuccessExitStatus=1

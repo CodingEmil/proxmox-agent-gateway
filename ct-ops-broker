@@ -5,9 +5,9 @@ Invoked ONLY via SSH forced command as 'ai-broker' with sudo:
   ai-broker ALL=(root) NOPASSWD: /usr/local/sbin/ct-ops-broker ""
 
 Reads one JSON line from stdin, validates strictly against /etc/ct-ops-broker/config.json,
-executes safe maintenance verbs (restart, update, plan-update, repair, app-update, cleanup, compose ps|logs|pull|up|restart,
-plan-compose, docker-status, disk-usage, check), and writes one JSON response line to stdout.
-update, repair, app-update and compose pull|up can also run as a job (start, job) in a systemd unit of their own.
+executes safe maintenance verbs (restart, service, update, plan-update, repair, install, app-update, cleanup, file-edit,
+file-undo, compose ps|logs|pull|up|restart, plan-compose, docker-status, disk-usage, health, check), and writes one JSON response
+line to stdout. update, repair, install, app-update and compose pull|up can also run as a job (start, job) in a systemd unit of their own.
 """
 import base64
 import datetime
@@ -37,7 +37,12 @@ AUDIT_LOG = Path("/var/log/ct-ops-broker-audit.jsonl")
 LOCK_FILE = Path("/run/ct-ops-broker.lock")
 JOB_DIR = Path("/var/lib/ct-ops-broker/jobs")
 
+FILES_DIR = Path("/var/lib/ct-ops-broker/files")  # old versions of files that file-edit has changed
+
 AI_USER = "ai-ops"
+AUDIT_MAX_BYTES = 10_000_000  # then a new file starts, one old file is kept
+MAX_EDIT_BYTES = 512 * 1024
+KEEP_FILES = 100
 MAX_REQUEST_BYTES = 262_144  # an upgrade carries the new broker
 MAX_CAPTURE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 32_768
@@ -95,7 +100,15 @@ LOGIN_ENV = ["env", "-i", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin
              "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "DEBIAN_FRONTEND=noninteractive"]
 COMPOSE_VERBS = ("ps", "logs", "pull", "up", "restart")
 # Long changes, they run as a job. Every change needs a signature, see check_approval.
-JOB_VERBS = ("update", "repair", "app-update", "root-exec", "upgrade")
+JOB_VERBS = ("update", "repair", "app-update", "root-exec", "upgrade", "install")
+DIRECT_CHANGES = ("restart", "service", "file-edit", "file-undo")
+SERVICE_ACTIONS = {"start": ["start"], "stop": ["stop"], "enable": ["enable", "--now"], "disable": ["disable", "--now"]}
+# No "-" at the end: apt would take that as remove
+PACKAGES_RE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,79}[a-z0-9+.](?: [a-z0-9][a-z0-9+.-]{0,79}[a-z0-9+.]){0,19}")
+# file-edit never touches these: accounts, SSH, sudo and what keeps the AI in its place. Also not what the kernel provides.
+EDIT_DENIED = ("/proc", "/sys", "/dev", "/run", "/boot", "/etc/ct-ops-broker", "/etc/sudoers", "/etc/sudoers.d", "/etc/ssh", "/etc/pam.d",
+               "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/security", "/var/lib/ct-ops-broker", "/usr/local/sbin/ct-ops-broker",
+               "/usr/local/sbin/ai-ops-exec", "/home/ai-ops", "/home/ai-broker", "/etc/systemd/system/ai-ops-firewall.service")
 JOB_UNIT_PREFIX = "ct-ops-job-"
 DENIED_SERVICES = {
     "ssh.service", "sshd.service",
@@ -242,6 +255,8 @@ def audit(verb: str, ok: bool, detail: dict | None = None, request_id: str | Non
     }
     try:
         AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        if AUDIT_LOG.exists() and AUDIT_LOG.stat().st_size > AUDIT_MAX_BYTES:
+            os.replace(AUDIT_LOG, AUDIT_LOG.with_suffix(".old.jsonl"))
         with AUDIT_LOG.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError:
@@ -489,9 +504,8 @@ def _safe_capture_snapshot(compose_base: list[str] | None = None) -> tuple[set[s
         return None, None, sanitize_line(str(exc), 128)
 
 
-def handle_restart(cfg: dict, service: str) -> dict:
-    if not cfg.get("ops_enabled"):
-        raise PermissionError("ops not enabled in this container")
+def allowed_unit(service: str) -> str:
+    """The real name of a unit that the AI may restart, start or stop. Refuses protected ones, also under another name."""
     unit = normalize_service_unit(service)
     if service_denied(unit):
         raise PermissionError(f"Service '{unit}' is protected")
@@ -501,6 +515,33 @@ def handle_restart(cfg: dict, service: str) -> dict:
     canonical = props.get("Id", "").strip() or unit
     if not canonical.endswith(".service") or service_denied(canonical, props):
         raise PermissionError(f"Resolved service '{canonical}' is protected")
+    return canonical
+
+
+def handle_service(cfg: dict, service: str, action: str) -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    if not isinstance(action, str) or action not in SERVICE_ACTIONS:
+        raise ValueError(f"action must be one of {', '.join(SERVICE_ACTIONS)}")
+    unit = allowed_unit(service)
+    with ops_lock():
+        rc, _, err = run_cmd(["systemctl", *SERVICE_ACTIONS[action], "--", unit], timeout=45)
+    if rc == 0 and action in ("start", "enable"):
+        time.sleep(RESTART_SETTLE_SECONDS)
+    _, out, _ = run_cmd(["systemctl", "show", "-p", "ActiveState,SubState,Result,UnitFileState", "--", unit], timeout=5)
+    st = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    active = st.get("ActiveState", "unknown")
+    healthy = rc == 0 and (active in ("inactive", "failed") if action in ("stop", "disable")
+                           else active == "active" or active == "inactive" and st.get("Result") == "success")
+    audit(f"service-{action}", healthy, {"service": unit, "active": active})
+    return {"service": unit, "action": action, "exit_code": rc, "healthy": healthy, "active_state": active,
+            "at_boot": st.get("UnitFileState"), "stderr": sanitize_text(err, 2048)}
+
+
+def handle_restart(cfg: dict, service: str) -> dict:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    canonical = allowed_unit(service)
     with ops_lock():  # not in the middle of an update
         rc, _, err = run_cmd(["systemctl", "restart", "--", canonical], timeout=30)
     time.sleep(RESTART_SETTLE_SECONDS)  # a crash loop still reports "active" right after the restart
@@ -584,6 +625,159 @@ def handle_root_exec(cfg: dict, command: str) -> dict:
     return run_change(cfg, "root-exec", [*LOGIN_ENV, "bash", "-c", command], JOB_TIMEOUT_SECONDS)
 
 
+def handle_install(cfg: dict, packages: str) -> dict:
+    if not isinstance(packages, str) or not PACKAGES_RE.fullmatch(packages):
+        raise ValueError("Invalid package names")
+    if run_cmd(["apt-cache", "show", "--", *packages.split(" ")], timeout=60)[0] != 0:
+        run_cmd(["apt-get", "update", "-qq"], timeout=300)  # the list of packages may be old or missing
+    return handle_packages(cfg, "install", f"{APT_GET} --no-remove install -- {packages}")
+
+
+# ---- One text file: replace a passage, keep the old version ----
+
+@contextmanager
+def parent_folder(path: str):
+    """(descriptor of the folder, name in it). Follows no symbolic link, so nobody can lead root to another place."""
+    parts = path.strip("/").split("/")
+    folder = os.open("/", os.O_PATH | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            inner = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = inner
+        yield folder, parts[-1]
+    except FileNotFoundError:
+        raise ValueError(f"{path} does not exist") from None
+    except OSError as exc:
+        raise PermissionError(f"{path} cannot be opened ({exc.strerror}). Symbolic links are not followed, use the real path") from None
+    finally:
+        os.close(folder)
+
+
+def open_file(path: str, flags: int) -> int:
+    with parent_folder(path) as (folder, name):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o644, dir_fd=folder)
+
+
+def check_edit_path(cfg: dict, path: str) -> None:
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path \
+            or len(path) > 400 or path == "/" or any(ord(c) < 32 for c in path):
+        raise ValueError("path must be absolute and normalized, e.g. /etc/app.conf")
+    if any(path == d or path.startswith(d + "/") for d in EDIT_DENIED) or "/.ssh/" in path:
+        raise PermissionError("This file is protected")
+    protect = cfg.get("protect_paths", [])
+    if any(path == p or path.startswith(p.rstrip("/") + "/") for p in protect) or inside_locked(path, protect):
+        raise PermissionError("This file is in a folder that the admin has locked")
+    safe, reason = check_dir_safe_for_ai_ops(path)
+    if not safe:
+        raise PermissionError(f"path refused: {reason}")
+
+
+def read_text_file(path: str) -> str:
+    with os.fdopen(open_file(path, os.O_RDONLY), "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise ValueError("Not a regular file")
+        data = fh.read(MAX_EDIT_BYTES + 1)
+    if len(data) > MAX_EDIT_BYTES:
+        raise ValueError(f"The file is larger than {MAX_EDIT_BYTES // 1024} KiB")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("Not a text file (UTF-8)") from None
+    if "\0" in text:
+        raise ValueError("Not a text file")
+    return text
+
+
+def write_text_file(path: str, text: str, create: bool = False) -> None:
+    """Writes into the existing file: owner, rights and the bind mounts of single files into Docker stay."""
+    flags = os.O_WRONLY | (os.O_CREAT | os.O_EXCL if create else 0)
+    with os.fdopen(open_file(path, flags), "wb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise ValueError("Not a regular file")
+        fh.write(text.encode("utf-8"))
+        fh.truncate()
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def replaced(text: str, old: str, new: str) -> str:
+    count = text.count(old)
+    if count != 1:
+        raise ValueError("old_text does not occur in the file" if count == 0 else f"old_text occurs {count} times, add more lines around it")
+    return text.replace(old, new)
+
+
+def check_edit_texts(old, new) -> None:
+    if not isinstance(old, str) or not isinstance(new, str) or old == new or max(len(old), len(new)) > 4000 or "\0" in old + new:
+        raise ValueError("old_text and new_text must be different texts of up to 4000 characters")
+
+
+def handle_plan_edit(cfg: dict, path: str, old: str, new: str) -> dict:
+    """Finds a typing error before the admin is asked. Says nothing about a file that ai-ops cannot read itself."""
+    check_edit_path(cfg, path)
+    check_edit_texts(old, new)
+    readable = run_cmd(["runuser", "-u", AI_USER, "--", "test", "-r", path], timeout=5)[0] == 0
+    if readable:
+        if not old:
+            raise ValueError("The file exists already, old_text must be a passage of it")
+        replaced(read_text_file(path), old, new)
+    return {"ok": True, "checked": readable}
+
+
+def handle_file_edit(cfg: dict, path: str, old: str, new: str) -> dict:
+    check_edit_path(cfg, path)
+    check_edit_texts(old, new)
+    create = not old
+    with ops_lock():
+        if create and os.path.lexists(path):
+            raise ValueError("The file exists already")
+        before = None if create else read_text_file(path)
+        after = new if create else replaced(before, old, new)
+        FILES_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for extra in sorted(FILES_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[KEEP_FILES - 1:]:
+            extra.unlink(missing_ok=True)
+        # The old version is safe on the disk before anything changes
+        kept = FILES_DIR / f"{_current_request_id}.json"
+        with os.fdopen(os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+            json.dump({"path": path, "before": before, "after": hashlib.sha256(after.encode()).hexdigest()}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            write_text_file(path, after, create)
+        except OSError:  # e.g. the disk is full: no half-written file
+            if not create:
+                write_text_file(path, before)
+            raise
+    audit("file-edit", True, {"path": sanitize_line(path, 300)})
+    return {"path": path, "created": create, "exit_code": 0, "undo": True}
+
+
+def handle_file_undo(cfg: dict, edit: str) -> dict:
+    """Back to the version before file-edit, unless somebody has changed the file since then."""
+    if not isinstance(edit, str) or not REQUEST_ID_RE.fullmatch(edit):
+        raise ValueError("Invalid edit")
+    try:
+        kept = json.loads((FILES_DIR / f"{edit}.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError("The old version of this file is no longer there") from None
+    path = kept["path"]
+    check_edit_path(cfg, path)
+    with ops_lock():
+        if hashlib.sha256(read_text_file(path).encode()).hexdigest() != kept["after"]:
+            raise ValueError(f"{path} has been changed again since then, please compare it by hand")
+        if kept["before"] is None:
+            with parent_folder(path) as (folder, name):
+                os.unlink(name, dir_fd=folder)
+        else:
+            write_text_file(path, kept["before"])
+        (FILES_DIR / f"{edit}.json").unlink(missing_ok=True)
+    audit("file-undo", True, {"path": sanitize_line(path, 300)})
+    return {"path": path, "exit_code": 0, "deleted": kept["before"] is None}
+
+
 UPGRADE_FILES = ("enroll-ct.sh", "ct-ops-broker")
 
 
@@ -601,7 +795,7 @@ def handle_upgrade(cfg: dict, files: dict, args: list) -> dict:
 
 def changes_something(req: dict) -> bool:
     verb = req.get("verb")
-    return (verb in JOB_VERBS or verb == "restart" or verb == "compose" and req.get("action") in ("pull", "up", "restart")
+    return (verb in JOB_VERBS or verb in DIRECT_CHANGES or verb == "compose" and req.get("action") in ("pull", "up", "restart")
             or verb == "cleanup" and req.get("dry_run") is False)
 
 
@@ -791,6 +985,34 @@ def handle_docker_status(cfg: dict) -> dict:
     return {"installed": rc != 127, "containers": containers, "exit_code": rc, "stderr": sanitize_text(err, 2048)}
 
 
+def handle_health(cfg: dict) -> dict:
+    """What an administrator would look at first: failed services, broken Docker containers, full disks, lack of memory."""
+    if not cfg.get("ops_enabled"):
+        raise PermissionError("ops not enabled in this container")
+    docker = [{"name": c["name"].lstrip("/"), "why": "unhealthy" if c["health"] == "unhealthy" else "restarting" if c["state"] == "restarting"
+               else f"exit {c['exit_code']}"} for c in (handle_docker_status(cfg)["containers"] if shutil.which("docker") else [])
+              if c["health"] == "unhealthy" or c["state"] == "restarting"
+              # Stopped on purpose is fine: only those that should be running
+              or c["state"] in ("exited", "dead") and c["exit_code"] not in (0, 137, 143) and c["restart_policy"] in ("always", "unless-stopped", "on-failure")]
+    disks, seen = [], set()
+    protect = cfg.get("protect_paths", [])
+    for line in Path("/proc/self/mounts").read_text(encoding="utf-8", errors="replace").splitlines():
+        device, path, kind = line.split(" ")[:3]
+        # No network drives: a dead one would hang here
+        if kind in ("ext4", "ext3", "xfs", "btrfs", "zfs") and "\\" not in path and os.path.isdir(path) and not inside_locked(path, protect):
+            with suppress(OSError):
+                st = os.statvfs(path)
+                key = (device, st.f_blocks)
+                if st.f_blocks and key not in seen:
+                    seen.add(key)
+                    disks.append({"path": sanitize_line(path), "pct": round(100 * (1 - st.f_bavail / st.f_blocks)), "free_mib": st.f_bavail * st.f_frsize // 1024 ** 2,
+                                  "inodes_pct": round(100 * (1 - st.f_ffree / st.f_files)) if st.f_files else None})
+    kills = 0
+    with suppress(OSError, ValueError):
+        kills = next((int(v) for k, v in (x.split() for x in Path("/sys/fs/cgroup/memory.events").read_text().splitlines()) if k == "oom_kill"), 0)
+    return {"failed_units": sorted(capture_failed_units()), "docker": docker, "disks": sorted(disks, key=lambda d: -d["pct"])[:20], "oom_kills": kills}
+
+
 def free_mib(path: str) -> int:
     while not os.path.isdir(path):
         path = os.path.dirname(path)
@@ -962,7 +1184,7 @@ def handle_start(cfg: dict, job: dict, request_id: str | None, approval=None) ->
     if not isinstance(job, dict) or not (
             job.get("verb") in JOB_VERBS
             or job.get("verb") == "compose" and job.get("action") in ("pull", "up")):
-        raise ValueError("Only update, repair, app-update, root-exec and compose pull or up can run as a job")
+        raise ValueError("Only update, repair, install, app-update, root-exec and compose pull or up can run as a job")
     if request_id is None:
         raise ValueError("A job needs a request_id")
     check_approval(job, request_id, approval)
@@ -1049,6 +1271,18 @@ def handle_request(req: dict, cfg: dict) -> dict:
         claim_job(rid, action, direct=True)
     if verb == "restart":
         res = handle_restart(cfg, req.get("service", ""))
+    elif verb == "plan-service":  # is this service protected? Asked before the admin gets a question
+        if not cfg.get("ops_enabled"):
+            raise PermissionError("ops not enabled in this container")
+        res = {"service": allowed_unit(req.get("service", ""))}
+    elif verb == "service":
+        res = handle_service(cfg, req.get("service", ""), req.get("action", ""))
+    elif verb == "install":
+        res = handle_install(cfg, req.get("packages", ""))
+    elif verb in ("file-edit", "plan-file-edit"):
+        res = (handle_file_edit if verb == "file-edit" else handle_plan_edit)(cfg, req.get("path"), req.get("old"), req.get("new"))
+    elif verb == "file-undo":
+        res = handle_file_undo(cfg, req.get("edit"))
     elif verb == "update":
         res = handle_packages(cfg, "update", UPDATE_SH)
     elif verb == "repair":
@@ -1063,6 +1297,8 @@ def handle_request(req: dict, cfg: dict) -> dict:
         res = handle_cleanup(cfg, req.get("target", ""), req.get("dry_run") is not False)
     elif verb == "disk-usage":
         res = handle_disk_usage(cfg, req.get("path", "/"))
+    elif verb == "health":
+        res = handle_health(cfg)
     elif verb == "docker-status":
         res = handle_docker_status(cfg)
     elif verb == "plan-update":

@@ -42,6 +42,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
@@ -460,6 +461,11 @@ def non_audit_privs(perms) -> list[str]:
     return sorted(bad)
 
 
+def hidden_nodes(perms: dict) -> bool:
+    """A role on /nodes replaces the rights from /. Without Sys.Audit in it, nobody sees memory, disks and services of the host."""
+    return any((p == "/nodes" or p.startswith("/nodes/")) and "Sys.Audit" not in privs for p, privs in perms.items())
+
+
 def upsert_env(path: Path, updates: dict[str, str]) -> None:
     """Atomically upsert KEY=VALUE entries in an env file while keeping comments and other keys."""
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
@@ -695,11 +701,19 @@ def bootstrap_oneliner(pubkey: str, own_ip: str, now: datetime.datetime | None =
 
 
 def ask(prompt: str, default_yes: bool = False) -> bool:
-    try:
-        ans = input(prompt).strip().lower()
-    except EOFError:
-        return False
-    return ans in ("j", "ja", "y", "yes") or (default_yes and ans == "")
+    for _ in range(3):
+        try:
+            ans = input(prompt)
+        except EOFError:
+            return False
+        # A web console may send invisible characters along, for example of an arrow key or a paste
+        ans = "".join(c for c in re.sub(r"\x1b(\[[0-9;?]*[ -/]*[@-~]|O.)?", "", ans) if c.isprintable()).strip().lower()
+        if ans in ("j", "ja", "y", "yes") or default_yes and ans == "":
+            return True
+        if ans in ("n", "nein", "no", ""):
+            return False
+        warn(L("Das habe ich nicht verstanden. Bitte j oder n eingeben.", "I did not understand that. Please enter y or n."))
+    return False
 
 
 def new_enroll_key(folder: Path) -> str:
@@ -957,6 +971,169 @@ OPEN_SH = CANDIDATES_SH + r"""
   | sort -u | while IFS= read -r d; do if [ -x "$d" ] || [ -r "$d" ]; then printf 'O\t%s\n' "$d"; fi; done
 exit 0
 """
+
+# Runs as ai-ops inside the container, through stdin of python3: what can the AI really read? Prints kinds, folders and
+# numbers as JSON, never names of files or their content. argv: "1" if logs are locked, then the Compose folders.
+ACCESS_PY = r'''
+import json, os, re, stat, sys, time
+END = time.monotonic() + 35
+SYSTEM = set("bin boot dev etc home lib lib32 lib64 libx32 lost+found media mnt opt proc run sbin snap srv sys tmp usr var".split())
+SKIP = set("node_modules site-packages dist-packages vendor venv .venv .git __pycache__ .cache cache test tests testdata fixtures example examples samples locale locales i18n migrations licenses docs doc".split())
+SKIP_LIB = set("apt dpkg systemd ucf PackageKit command-not-found docker containerd containers python fwupd polkit-1 pam misc logrotate plocate private update-notifier ct-ops-broker ghostscript man-db".split())
+MEDIA = re.compile(r"\.(jpe?g|heic|heif|raw|raf|cr2|cr3|nef|arw|dng|mp4|mov|mkv|avi|m4v)$", re.I)
+DOCS = re.compile(r"\.(pdf|docx?|odt|xlsx?|ods|eml|mbox)$", re.I)
+DATA = re.compile(r"\.(db|sqlite3?|ibd|mdb)$", re.I)
+DUMP = re.compile(r"\.(sql|dump)(\.(gz|zst|xz|bz2))?$", re.I)
+ARCHIVE = re.compile(r"\.(tar|tgz|zip|7z|zst|gz)$", re.I)
+ENV = re.compile(r"^\.env(\..+)?$|\.env$")
+NO_REAL = re.compile(r"(example|sample|template|dist|default)", re.I)
+KEYFILE = re.compile(r"(\.(key|pem)|^id_(rsa|dsa|ecdsa|ed25519))$")
+NAMED = re.compile(r"(\.(kdbx|p12|pfx)|^\.(pgpass|netrc|git-credentials|my\.cnf))$")
+CONFIG = re.compile(r"\.(conf|cfg|cnf|ini|ya?ml|json|toml|properties|service)$", re.I)
+SETTING = re.compile(r"""^\s*(?:-\s*|export\s+|Environment=\s*)?["']?[\w.-]*(?:passw(?:or)?d|passphrase|secret|token|api_?key|private_?key)[\w-]*["']?\s*[:=]\s*["']?([^\s"',;]+)["']?,?\s*$""", re.I)
+ARGUMENT = re.compile(r"--?[\w-]*(?:password|passwd|secret|token|api-?key)[= ]([^\s-]\S{5,})|://[^/\s:@]+:([^/\s@]{4,})@", re.I)
+FAKE = re.compile(r"^(change_?me|password|secret|example|your|xxx|none|null|true|false|disabled|enabled|default|\W*$)|[${}<>]|^/|^https?:", re.I)
+found, seen, left = {}, set(), []
+
+def add(kind, folder, n=1):
+    hit = found.setdefault((kind, add.root), [0, folder])
+    hit[0] += n
+    hit[1] = os.path.commonpath([hit[1], folder]) if folder.startswith("/") else folder
+
+def head(path, size):
+    """Never a pipe or a link: those could hang or lead away."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read(size).decode("utf-8", "replace") if stat.S_ISREG(os.fstat(fd).st_mode) else ""
+
+def has_secret(path, strict):
+    for line in head(path, 200_000).splitlines():
+        m = SETTING.match(line)
+        value = m[1] if m else ""
+        if len(value) >= (8 if strict else 6) and not FAKE.search(value) and not value.isdigit() and (not strict or re.search(r"[\d\W_]", value)):
+            return True
+    return False
+
+def look(folder, name, path, count):
+    readable = lambda: os.access(path, os.R_OK)
+    big = lambda least: os.stat(path, follow_symlinks=False).st_size >= least
+    low = name.lower()
+    for kind, pattern in (("media", MEDIA), ("docs", DOCS)):
+        if pattern.search(name):
+            # After three real ones in a folder there is no need to touch every photo of it on a slow disk
+            if count[kind][-3:] == [folder] * 3 or readable() and big(10_240):
+                count[kind].append(folder)
+            return
+    if ENV.search(name) and not NO_REAL.search(name):
+        if readable() and has_secret(path, False):
+            add("secret", folder)
+    elif KEYFILE.search(name):
+        if readable() and "PRIVATE KEY-----" in head(path, 4096):
+            add("secret", folder)
+    elif NAMED.search(name):
+        if readable() and big(1):
+            add("secret", folder)
+    elif DATA.search(name):
+        if readable() and big(10_240):
+            add("db", folder)
+    elif DUMP.search(name) or ARCHIVE.search(name) and "backup" in path.lower() and not re.match(r"(dpkg|apt|alternatives)\.", low):
+        if readable() and big(10_240):
+            add("backup", folder)
+    elif CONFIG.search(name) and not NO_REAL.search(name) and not low.startswith(("package", "tsconfig", "composer")):
+        if readable() and has_secret(path, True):
+            add("secret", folder)
+
+def walk(root, least, depth=6, limit=8000):
+    add.root = root
+    stop, stack, count = min(END, time.monotonic() + 6), [(root, 0)], {"media": [], "docs": []}
+    while stack:
+        folder, level = stack.pop()
+        try:
+            st = os.stat(folder)
+            if (st.st_dev, st.st_ino) in seen:
+                continue
+            seen.add((st.st_dev, st.st_ino))
+            with os.scandir(folder) as rows:
+                for e in rows:
+                    limit -= 1
+                    if limit < 0 or time.monotonic() > stop:
+                        left.append(root)
+                        stack = []
+                        break
+                    if e.is_symlink():
+                        continue
+                    if e.is_dir():
+                        if e.name.lower() not in SKIP and level < depth and e.path not in ("/home/ai-ops", "/home/ai-broker"):
+                            stack.append((e.path, level + 1))
+                    elif e.is_file():
+                        try:
+                            look(folder, e.name, e.path, count)
+                        except OSError:
+                            pass
+        except OSError:
+            continue
+    for kind, folders in count.items():
+        if len(folders) >= least:
+            add(kind, os.path.commonpath(folders), len(folders))
+
+def children(folder, skip=()):
+    try:
+        return sorted(os.path.join(folder, n) for n in os.listdir(folder) if n not in skip and os.path.isdir(os.path.join(folder, n)) and not os.path.islink(os.path.join(folder, n)))
+    except OSError:
+        return []
+
+logs_locked, projects = sys.argv[1] == "1", sys.argv[2:]
+own = [*children("/srv"), *children("/home", ("ai-ops", "ai-broker")), *children("/media"), *children("/mnt")]
+try:
+    for line in open("/proc/self/mounts", encoding="utf-8", errors="replace"):
+        path, kind = line.split(" ")[1:3]
+        if path != "/" and "\\" not in path and os.path.isdir(path) and not path.startswith(("/proc", "/sys", "/dev", "/run", "/var/lib/docker", "/var/lib/containers")) and kind not in ("tmpfs", "proc", "sysfs", "overlay", "cgroup2", "devpts", "mqueue", "fuse.lxcfs", "ramfs", "squashfs"):
+            own.append(path)
+except OSError:
+    pass
+# Small and telling places first, large ones last
+for path in ("/etc/systemd/system", "/etc/default"):
+    add.root = path
+    for folder, _, names in os.walk(path):
+        for n in names[:500]:
+            if not os.path.islink(os.path.join(folder, n)) and os.access(os.path.join(folder, n), os.R_OK) and has_secret(os.path.join(folder, n), True):
+                add("secret", folder)
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        if os.stat("/proc/" + pid).st_uid != os.getuid():
+            with open("/proc/" + pid + "/cmdline", "rb") as fh:
+                m = ARGUMENT.search(fh.read(20_000).decode("utf-8", "replace").replace("\0", " "))
+            if m and not FAKE.search(m[1] or m[2]):
+                with open("/proc/" + pid + "/comm", encoding="utf-8", errors="replace") as fh:
+                    add.root = fh.read().strip()
+                add("cmdline", add.root)
+    except OSError:
+        pass
+for path in ("/run/docker.sock", "/run/podman/podman.sock", "/run/containerd/containerd.sock", "/var/lib/incus/unix.socket"):
+    if os.access(path, os.W_OK):
+        add.root = path
+        add("docker", path)
+if logs_locked:
+    add.root = "/var/log"
+    for n in (os.listdir("/var/log") if os.access("/var/log", os.R_OK) else []):
+        p = os.path.join("/var/log", n)
+        if os.path.isfile(p) and os.access(p, os.R_OK) and os.path.getsize(p) and not re.match(r"(dpkg|alternatives|bootstrap|fontconfig|wtmp|btmp|lastlog|faillog|README)", n):
+            add("logs", "/var/log")
+for root in dict.fromkeys(projects):
+    walk(root, 20)
+for root in ["/var/backups", *children("/opt"), *children("/var/www"), *children("/", SYSTEM), *children("/var/lib", SKIP_LIB)]:
+    walk(root, 20)
+for root in dict.fromkeys(own):
+    walk(root, 5)
+print(json.dumps({"found": [{"kind": k, "path": p, "count": n} for (k, _), (n, p) in found.items()][:60], "partial": sorted(set(left))[:20]}))
+'''
+
+ACCESS_KINDS = {"secret": L("Passwörter oder Schlüssel", "Passwords or keys"), "cmdline": L("Passwort in der Befehlszeile von", "Password in the command line of"),
+                "docker": L("Voller Zugriff auf Docker", "Full access to Docker"), "media": L("Fotos und Videos", "Photos and videos"), "docs": L("Dokumente", "Documents"),
+                "db": L("Datenbank", "Database"), "backup": L("Backup", "Backup"), "logs": L("Logs, obwohl gesperrt", "Logs, although locked")}
 
 LABELS = {"photos": L("Fotos und Videos", "Photos and videos"), "docs": L("Dokumente", "Documents"), "music": L("Musik", "Music"), "db": L("Datenbank", "Database")}
 
@@ -1311,8 +1488,8 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
     def plan(ops: bool, compose: dict):
         for p in a.protect:
             if any(blocks_compose(p, c) for c in compose.values()):
-                raise CliError(L(f"{p} enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner",
-                                 f"{p} contains a Compose project and cannot be locked as a whole, only its subfolders"))
+                raise CliError(L(f"{p} enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner. Passwortdateien darin sperrt der Assistent ohne --protect",
+                                 f"{p} contains a Compose project and cannot be locked as a whole, only its subfolders. The wizard without --protect locks password files in it"))
         return folder_choices(scan, mounts, old_protect, list(compose.values()), stay_open)
 
     # Recommendation: maintenance for a new container, otherwise what the admin chose before
@@ -1325,7 +1502,7 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
     if not shell and not ops and not interactive:  # --yes must not turn "fixed actions only" into a shell
         raise CliError(L("Dieser Container hat nur feste Aktionen: --ops angeben oder den Assistenten ohne --yes starten",
                          "This container allows fixed actions only: pass --ops or start the wizard without --yes"))
-    script = community_app(scan["script"]) if scan["script"] else ""
+    script = community_app(scan["script"]) if scan["script"] and scan["script"] not in BASE_SYSTEMS else ""  # Debian itself has system updates
     # --yes never allows more than before
     app_update = bool(script and ops and (a.app_update or (old.get("app_update") is not False if interactive else old.get("app_update") is True)))
     if a.app_update and not app_update:
@@ -1389,8 +1566,8 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
             warn(L("Bitte einen absoluten Pfad ohne Anführungszeichen eingeben, z. B. /opt/geheim",
                    "Please enter an absolute path without quotes, e.g. /opt/secret"))
         elif any(blocks_compose(p, c) for c in compose.values()):
-            warn(L("Enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner",
-                   "Contains a Compose project and cannot be locked as a whole, only its subfolders"))
+            warn(L("Enthält ein Compose-Projekt und kann nicht als Ganzes gesperrt werden, nur Unterordner. Passwortdateien darin sperrt der Assistent ohne --protect",
+                   "Contains a Compose project and cannot be locked as a whole, only its subfolders. The wizard without --protect locks password files in it"))
         elif remote(f'p={shlex.quote(p)}; [ -e "$p" ] && [ "$(readlink -f "$p")" = "$p" ]')[0] != 0:
             warn(L(f"{p} gibt es im Container nicht (oder der Pfad enthält einen Symlink)",
                    f"{p} does not exist in the container (or the path contains a symlink)"))
@@ -1404,9 +1581,9 @@ def choose_access(a, remote, config: dict, old: dict, interactive: bool) -> Acce
     return Access(ops, shell, compose, protect, left_open, app_update)
 
 
-def enroll_args(entry: dict) -> list[str]:
+def enroll_args(entry: dict, gateway_ip: str = "") -> list[str]:
     """Options of enroll-ct.sh for the rights in targets.json."""
-    args = ["--lang", LANG, "--mcp-ip", mcp_ip(), "--pubkey", (CONFIG_DIR / "ai_ops_key.pub").read_text().strip()]
+    args = ["--lang", LANG, "--mcp-ip", gateway_ip or mcp_ip(), "--pubkey", (CONFIG_DIR / "ai_ops_key.pub").read_text().strip()]
     for p in entry.get("protect_paths") or []:
         args += ["--protect", p]
     if entry["access"] == "ops":
@@ -1502,7 +1679,8 @@ def cmd_add(a) -> int:
     set_known_host(ip, res["host_key"])
     update_targets(lambda t: t["containers"].update({str(vmid): entry}))
     ok(L("Freigabe auf dem Gateway gespeichert", "Access saved on the gateway"))
-    rc = cmd_check(argparse.Namespace(vmid=vmid, all=False))
+    rc = cmd_check(argparse.Namespace(vmid=vmid, all=False, health=False))
+    write_health(doctor_checks())
     print("\n" + box([
         paint(L(f"✓ CT {vmid} ({name}) ist verbunden", f"✓ CT {vmid} ({name}) is connected"), "green", "bold") if rc == 0
         else paint(L(f"! CT {vmid} ({name}) eingetragen, Prüfung fehlgeschlagen",
@@ -1549,6 +1727,17 @@ def new_open_folders(out: str, entry: dict) -> list[str]:
     return new[:50]
 
 
+def access_found(out: str) -> dict | None:
+    """The answer of ACCESS_PY. It comes from a container, so only the expected survives."""
+    try:
+        data = json.loads(out)
+        found = [{"kind": f["kind"], "path": printable(f["path"])[:180], "count": f["count"]} for f in data["found"][:60]
+                 if f["kind"] in ACCESS_KINDS and isinstance(f["path"], str) and type(f["count"]) is int]
+        return {"ts": int(time.time()), "found": sorted(found, key=lambda f: (list(ACCESS_KINDS).index(f["kind"]), f["path"])), "partial": bool(data["partial"])}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def check_one(vmid: str, entry: dict) -> dict:
     ip = str(entry.get("host", ""))
     res = {"ts": now_iso(), "host": ip, "tcp22": tcp22(ip), "ssh": "-", "broker": "-"}
@@ -1562,6 +1751,10 @@ def check_one(vmid: str, entry: dict) -> dict:
             res["ssh"] = "ok" if rc == 0 else "timeout" if rc < 0 else f"fail rc={rc}"
             if rc == 0:
                 res["new_open"] = new_open_folders(out.decode("utf-8", errors="replace"), entry)
+                # Counter-check with the rights of the AI, but without the AI: what can it really read?
+                script = "python3 -I - " + " ".join(shlex.quote(d) for d in ["1" if entry.get("deny_logs") else "0", *dirs])
+                rc, out = run_capped(ssh_args(CONFIG_DIR / "ai_ops_key", "ai-ops", ip, kh) + [script], ACCESS_PY.encode(), 58)
+                res["access"] = access_found(out.decode("utf-8", errors="replace")) if rc == 0 else None
         if entry.get("access") == "ops":
             rc, out = run_capped(ssh_args(CONFIG_DIR / "broker_key", "ai-broker", ip, kh), b'{"verb":"check"}\n', 60)
             try:
@@ -1603,6 +1796,14 @@ def cmd_check(a) -> int:
     update_status(lambda s: (s["containers"].update(results), s.update(updated=now_iso())))
     for vmid, r in results.items():
         print(check_line(vmid, containers[vmid], r, COLOR))
+    if a.health:
+        try:
+            update = os.environ.get("MCP_UPDATE_CHECK", "on") != "off" and update_available()
+        except (CliError, OSError, ValueError, AttributeError):
+            update = None
+        write_health(doctor_checks(), update)
+    elif (CONFIG_DIR / "health.json").is_file():
+        write_health(None)  # the website shows the same as this command
     good = sum(r["ok"] for r in results.values())
     if len(results) > 1:
         print(paint(L(f"\n{good}/{len(results)} Container OK", f"\n{good}/{len(results)} containers OK"), "bold"))
@@ -1626,6 +1827,8 @@ def check_line(vmid: str, entry: dict, r: dict, color: bool) -> str:
         line += "\n    " + paint(L(f"! Für die KI lesbar, aber nicht entschieden: {printable(', '.join(r['new_open']))[:300]}"
                                  f"  →  pve-mcp add {vmid}",
                                    f"! The AI can read these, but nobody has decided it: {printable(', '.join(r['new_open']))[:300]}  →  pve-mcp add {vmid}"), "yellow", on=color)
+    for f in (r.get("access") or {}).get("found", [])[:8]:
+        line += "\n    " + paint(L("! Die KI kann lesen: ", "! The AI can read: ") + f"{ACCESS_KINDS[f['kind']]}  {f['path']}", "yellow", on=color)
     if r.get("broker_failures"):
         line += "\n    " + paint(f"! {printable(str(r['broker_failures']))[:500]}", "yellow", on=color)
     return line
@@ -1875,6 +2078,17 @@ def new_password() -> str:
 GUEST_USER = "ai-control@pve"
 GUEST_ROLE = "AIGuestControl"
 GUEST_PRIVS = ("VM.Audit", "VM.PowerMgmt", "VM.Config.Memory", "VM.Config.CPU", "VM.Snapshot")
+# Extra rights that the admin can add: name -> (role, rights for guests, rights for storages)
+GUEST_EXTRAS = {
+    "backup": ("AIGuestBackup", ("VM.Backup",), ("Datastore.AllocateSpace", "Datastore.Audit")),
+    "disk": ("AIGuestDisk", ("VM.Config.Disk",), ("Datastore.AllocateSpace", "Datastore.Audit")),
+    "vm": ("AIGuestAgent", ("VM.GuestAgent.Unrestricted",), ()),
+    "options": ("AIGuestOptions", ("VM.Config.Options",), ()),
+    "create": ("AIGuestCreate", ("VM.Allocate", "VM.Audit", "VM.PowerMgmt", "VM.Config.CPU", "VM.Config.Disk", "VM.Config.Memory", "VM.Config.Network", "VM.Config.Options", "SDN.Use"),
+               ("Datastore.AllocateSpace", "Datastore.Audit")),
+}
+GUEST_POOL = "ai"  # new containers go in here, so that the right to create and delete covers nothing else
+GUEST_OPTIONAL = {p for _, guest, storage in GUEST_EXTRAS.values() for p in guest + storage} | {"VM.Monitor"}  # until Proxmox VE 8
 
 
 def guest_token_problem(full_token: str) -> str | None:
@@ -1884,17 +2098,30 @@ def guest_token_problem(full_token: str) -> str | None:
     except (CliError, OSError) as exc:
         return L(f"Der Token funktioniert nicht: {exc}", f"The token does not work: {exc}")
     have = {p for privs in perms.values() if isinstance(privs, dict) for p in privs} if isinstance(perms, dict) else set()
-    if extra := sorted(have - set(GUEST_PRIVS)):
+    if extra := sorted(have - set(GUEST_PRIVS) - GUEST_OPTIONAL):
         return L("Der Token darf zu viel: ", "The token may do too much: ") + ", ".join(extra[:8])
     if missing := sorted(set(GUEST_PRIVS) - have):
         return L("Dem Token fehlen Rechte: ", "The token lacks rights: ") + ", ".join(missing)
     return None
 
 
+def extra_rights(perms: dict) -> list[str]:
+    """What the admin has allowed beyond the basics, in words."""
+    have = {p for privs in perms.values() for p in privs}
+    names = {"VM.Backup": L("Backups starten", "start backups"), "VM.Config.Disk": L("Festplatten vergrößern", "enlarge disks"), "VM.GuestAgent.Unrestricted": L("Befehle in VMs", "commands in VMs"),
+             "VM.Monitor": L("Befehle in VMs", "commands in VMs"), "VM.Allocate": L("Container anlegen", "create containers"), "VM.Config.Options": L("Autostart ändern", "change the start at boot")}
+    if "VM.Allocate" in have:  # this role brings some of the other rights along, but only for its own pool
+        have = {p for path, privs in perms.items() if not path.startswith("/pool/") for p in privs} | {"VM.Allocate"}
+    return [text for priv, text in names.items() if priv in have]
+
+
 def ensure_guest_token_file() -> None:
     """The website service needs the file, empty means not set up."""
     if not (CONFIG_DIR / "guest_token").exists():
         atomic_write(CONFIG_DIR / "guest_token", "", 0o600)
+
+
+HOST_LOG_PRIVS = "Sys.Audit Sys.Syslog"
 
 
 def cmd_host_logs(a) -> int:
@@ -1910,16 +2137,59 @@ def cmd_host_logs(a) -> int:
         return 0
     print(L("Damit darf die KI das Host-Journal von Proxmox lesen (nur lesend, Geheimnisse werden geschwärzt).\n",
             "This lets the AI read the Proxmox host journal (read-only, secrets are redacted).\n"))
-    print(paint(L("Füge das in die Shell des Proxmox-Hosts ein. Es vergibt nur das Leserecht Sys.Syslog:",
-                  "Paste this into the shell of the Proxmox host. It only grants the read-only Sys.Syslog right:"), "bold") + "\n")
+    print(paint(L("Füge das in die Shell des Proxmox-Hosts ein. Es vergibt nur Leserechte (Sys.Audit und Sys.Syslog):",
+                  "Paste this into the shell of the Proxmox host. It only grants read rights (Sys.Audit and Sys.Syslog):"), "bold") + "\n")
     print("\n".join([
-        f'pveum role add {role} --privs "Sys.Syslog" 2>/dev/null || pveum role modify {role} --privs "Sys.Syslog"',
+        # A role on /nodes replaces the read rights from /, so it has to bring Sys.Audit along
+        f'pveum role add {role} --privs "{HOST_LOG_PRIVS}" 2>/dev/null || pveum role modify {role} --privs "{HOST_LOG_PRIVS}"',
         f"pveum acl modify /nodes --users {user} --tokens '{tok}' --roles {role}",
     ]) + "\n")
     return 0
 
 
+def guest_extra(name: str, storages: list[str]) -> int:
+    """Commands for the Proxmox host that give the token of the website one more right."""
+    path = CONFIG_DIR / "guest_token"
+    token = path.read_text().strip().rpartition("=")[0] if path.is_file() else ""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9._-]+![A-Za-z0-9._-]+", token):
+        raise CliError(L("Zuerst einrichten: pve-mcp guest-control", "First set it up: pve-mcp guest-control"))
+    role, guest_privs, storage_privs = GUEST_EXTRAS[name]
+    if any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,99}", s) for s in storages):
+        raise CliError(L("Ungültiger Speichername", "Invalid name of a storage"))
+    print({"backup": L("Damit kann die KI anfragen, ein Backup zu starten. Nur auf den Speicher, den du hier nennst. Alte Backups löscht sie nie.",
+                       "This lets the AI ask to start a backup. Only to the storage that you name here. It never deletes old backups."),
+           "disk": L("Damit kann die KI anfragen, eine Festplatte zu vergrößern, höchstens um 100 GB auf einmal. Verkleinern geht nie.",
+                     "This lets the AI ask to enlarge a disk, by at most 100 GB at a time. It can never shrink one."),
+           "options": L("Damit kann die KI anfragen, ob ein Gast mit dem Host startet.", "This lets the AI ask whether a guest starts together with the host."),
+           "create": L(f"Damit kann die KI anfragen, neue Container anzulegen. Sie kommen in den Pool {GUEST_POOL}. Nur dort gilt das Recht, deine anderen Gäste bleiben außen vor.\n"
+                       "Nenne mit --storage den Speicher für die Festplatten und den für die Templates. Heißt deine Bridge nicht vmbr0, ändere sie in der letzten Zeile.",
+                       f"This lets the AI ask for new containers. They go into the pool {GUEST_POOL}. The right counts only there, not for your other guests.\n"
+                       "Name the storage for the disks and the one for the templates with --storage. If your bridge is not vmbr0, change it in the last line."),
+           "vm": L("Damit kann die KI Befehle in VMs anfragen. Der QEMU-Gastagent muss in der VM laufen. Danach schaltest du jede VM einzeln auf der Website frei.",
+                   "This lets the AI ask for commands in VMs. The QEMU guest agent has to run in the VM. After that you open each VM on the website.")}[name] + "\n")
+    if storage_privs and not storages:
+        print(L("  Ersetze SPEICHER durch den Namen aus Proxmox, zum Beispiel local.\n", "  Replace STORAGE by the name in Proxmox, for example local.\n"))
+        storages = [L("SPEICHER", "STORAGE")]
+    print(paint(L("Füge das in die Shell des Proxmox-Hosts ein:", "Paste this into the shell of the Proxmox host:"), "bold") + "\n")
+    user, privs = token.split("!")[0], " ".join(guest_privs + storage_privs)
+    lines = [f'pveum role add {role} --privs "{privs}" 2>/dev/null || pveum role modify {role} --privs "{privs}"']
+    places = ["/vms"]
+    if name == "create":
+        lines.append(f"pveum pool add {GUEST_POOL} 2>/dev/null || true")
+        places = [f"/pool/{GUEST_POOL}"]
+    places += [f"/storage/{s}" for s in storages] + (["/sdn/zones/localnetwork/vmbr0"] if name == "create" else [])
+    lines += [f"pveum acl modify {where} --users {user} --tokens '{token}' --roles {role}" for where in places]
+    print("\n".join(lines) + "\n")
+    if name == "vm":
+        print(paint(L("  Auf Proxmox VE 8 heißt das Recht VM.Monitor statt VM.GuestAgent.Unrestricted.", "  On Proxmox VE 8 the right is called VM.Monitor instead of VM.GuestAgent.Unrestricted."), "dim"))
+    print(paint(L("  Wieder entziehen: ", "  Take it away again: ") + f"pveum role delete {role}", "dim"))
+    info(L(f"Die Website bemerkt das nach spätestens 5 Minuten: {web_url()}/#/rules", f"The website notices this within 5 minutes: {web_url()}/#/rules"))
+    return 0
+
+
 def cmd_guest_control(a) -> int:
+    if a.add:
+        return guest_extra(a.add, a.storage)
     path = CONFIG_DIR / "guest_token"
     ensure_guest_token_file()
     if a.remove:
@@ -1998,14 +2268,14 @@ def cmd_web_password(a) -> int:
 
 REPO = "CodingEmil/proxmox-agent-gateway"
 AGENT_FILES = ("enroll-ct.sh", "ct-ops-broker")
-UNITS = ("proxmox-mcp-web.service", "proxmox-mcp.service", "proxmox-mcp-check.timer")
+UNITS = ("proxmox-mcp-web.service", "proxmox-mcp.service", "proxmox-mcp-check.timer", "proxmox-mcp-check.path")
 INSTALL = {  # file in the repository -> (folder on the gateway, mode). install.sh does the same for a new gateway.
-    **{f: ("/opt/proxmox-mcp", 0o644) for f in ("server.py", "web.py", "guests.py", "connect.py")},
+    **{f: ("/opt/proxmox-mcp", 0o644) for f in ("server.py", "watch.py", "web.py", "guests.py", "connect.py")},
     **{f: ("/opt/proxmox-mcp/web", 0o644) for f in ("web/index.html", "web/app.js", "web/style.css", "web/icon.svg", "web/inter.woff2")},
     **{f: ("/opt/proxmox-mcp", 0o755) for f in AGENT_FILES},
     **{f: ("/usr/local/sbin", 0o755) for f in ("pve-mcp", "proxmox-mcp-filter")},
     **{f: ("/etc/systemd/system", 0o644) for f in ("proxmox-mcp.service", "proxmox-mcp-web.service", "proxmox-mcp-check.service",
-                                                   "proxmox-mcp-check.timer")},
+                                                   "proxmox-mcp-check.timer", "proxmox-mcp-check.path")},
 }
 
 
@@ -2038,6 +2308,58 @@ def unpack(data: bytes, dest: Path) -> str:
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or not (dest / "pve-mcp").is_file():
         raise CliError(L("Das Archiv von GitHub ist unvollständig", "The archive from GitHub is incomplete"))
     return commit
+
+
+def newest_release() -> str:
+    """Tag of the newest release. As long as there is none, the branch master."""
+    try:
+        tag = str(json.loads(fetch(f"https://api.github.com/repos/{REPO}/releases/latest", 1_000_000)).get("tag_name") or "")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "master"
+        raise CliError(L(f"GitHub antwortet mit HTTP {exc.code}, bitte später noch einmal versuchen", f"GitHub answers with HTTP {exc.code}, please try again later")) from exc
+    except (OSError, ValueError, AttributeError) as exc:
+        raise CliError(L(f"GitHub ist nicht erreichbar: {exc}", f"GitHub is not reachable: {exc}")) from exc
+    return tag if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}", tag) else "master"
+
+
+def newer(old: str, new: str) -> bool:
+    """False if new is an ancestor of old: a gateway that is ahead of the release must not go back."""
+    if not re.fullmatch(r"[0-9a-f]{40}", old):
+        return True
+    try:
+        return json.loads(fetch(f"https://api.github.com/repos/{REPO}/compare/{old}...{new}", 5_000_000)).get("status") not in ("behind", "identical")
+    except (OSError, ValueError, AttributeError, CliError):
+        return True
+
+
+def update_available() -> bool:
+    installed = read_json(CONFIG_DIR / "version", {}) if (CONFIG_DIR / "version").is_file() else {}
+    old = str(installed.get("commit") or "")
+    if not re.fullmatch(r"[0-9a-f]{40}", old):
+        return False  # the first `pve-mcp upgrade` finds out
+    ref = str(installed.get("ref")) if installed.get("pinned") is True else newest_release()
+    new = str(json.loads(fetch(f"https://api.github.com/repos/{REPO}/commits/{urllib.parse.quote(ref, safe='')}", 5_000_000)).get("sha") or "")
+    return bool(re.fullmatch(r"[0-9a-f]{40}", new)) and new != old and newer(old, new)
+
+
+def write_health(checks: list[dict] | None, update: bool | None = None) -> None:
+    """For the website, which runs without root and cannot check this itself. None keeps what is known about the gateway or an update."""
+    path = CONFIG_DIR / "health.json"
+    before = read_json(path, {}) if path.is_file() else {}
+    status = load_status().get("containers", {})
+    connected = {k for k, v in load_targets()["containers"].items() if isinstance(v, dict) and v.get("access") in ("unprivileged", "ops")}
+    known = {k: v for k, v in status.items() if k in connected and isinstance(v, dict)}
+    data = {"ts": int(time.time()) if checks is not None else before.get("ts", 0),
+            "problems": before.get("problems", []) if checks is None else [{"check": c["check"], "detail": c["detail"][:400]} for c in checks if c["status"] != "OK" and c["check"] != "freeze_state"][:20],
+            "update": bool(before.get("update")) if update is None else update,
+            "open": sorted(int(k) for k, v in known.items() if v.get("new_open")),
+            "access": {k: v["access"] for k, v in known.items() if isinstance(v.get("access"), dict)},
+            "offline": sorted(int(k) for k, v in known.items() if v.get("ok") is False)}
+    try:
+        atomic_write(path, json.dumps(data, ensure_ascii=False) + "\n", 0o644)
+    except OSError as exc:
+        warn(f"health.json: {exc}")
 
 
 def show_changes(old: str, new: str) -> None:
@@ -2256,10 +2578,13 @@ def cmd_upgrade(a) -> int:
     version_file = CONFIG_DIR / "version"
     if a.source:  # second half: this is already the new pve-mcp
         upgrade_gateway(Path(a.source))
-        atomic_write(version_file, json.dumps({"commit": a.commit, "ref": a.ref, "installed": now_iso()}) + "\n")
-        return 0 if upgrade_containers() else 1
+        atomic_write(version_file, json.dumps({"commit": a.commit, "ref": a.ref, "pinned": a.pinned, "installed": now_iso()}) + "\n")
+        done = upgrade_containers()
+        write_health(doctor_checks(), update=False)
+        return 0 if done else 1
     installed = read_json(version_file, {}) if version_file.is_file() else {}
-    ref = a.ref or installed.get("ref") or "master"
+    pinned = a.ref != "release" if a.ref else installed.get("pinned") is True
+    ref = (a.ref or str(installed.get("ref"))) if pinned else newest_release()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}", ref) or ".." in ref:
         raise CliError(L("Ungültige Version", "Invalid version"))
     step(1, 3, L("Neue Version suchen", "Look for a new version"))
@@ -2270,16 +2595,16 @@ def cmd_upgrade(a) -> int:
             raise CliError(L(f"GitHub ist nicht erreichbar oder kennt diese Version nicht: {exc}",
                              f"GitHub is not reachable or does not know this version: {exc}")) from exc
         old = str(installed.get("commit") or "")
-        is_new = commit != old
+        is_new = commit != old and (bool(a.ref) or newer(old, commit))
         if is_new and not old and same_files(Path(tmp)):  # fresh from the installer, which does not know the commit
-            atomic_write(version_file, json.dumps({"commit": commit, "ref": ref, "installed": now_iso()}) + "\n")
+            atomic_write(version_file, json.dumps({"commit": commit, "ref": ref, "pinned": pinned, "installed": now_iso()}) + "\n")
             is_new = False
         if is_new:
-            ok(L(f"Neue Version {commit[:7]}", f"New version {commit[:7]}") + (L(f", installiert ist {old[:7]}", f", installed is {old[:7]}") if old else ""))
+            ok(L(f"Neue Version {commit[:7]} ({ref})", f"New version {commit[:7]} ({ref})") + (L(f", installiert ist {old[:7]}", f", installed is {old[:7]}") if old else ""))
             if re.fullmatch(r"[0-9a-f]{40}", old):
                 show_changes(old, commit)
         else:
-            ok(L(f"Das Gateway ist aktuell ({commit[:7]})", f"The gateway is up to date ({commit[:7]})"))
+            ok(L(f"Das Gateway ist aktuell ({(old or commit)[:7]})", f"The gateway is up to date ({(old or commit)[:7]})"))
         if a.check:
             waiting = outdated_containers()
             if waiting and not is_new:
@@ -2292,9 +2617,112 @@ def cmd_upgrade(a) -> int:
             step(2, 3, L("Gateway aktualisieren", "Upgrade the gateway"))
             # The new version installs itself, so it knows its own files and steps
             sys.stdout.flush()
-            return subprocess.run([sys.executable, "-B", f"{tmp}/pve-mcp", "upgrade", "--from", tmp, "--commit", commit, "--ref", ref]).returncode
+            return subprocess.run([sys.executable, "-B", f"{tmp}/pve-mcp", "upgrade", "--from", tmp, "--commit", commit, "--ref", ref, *(["--pinned"] if pinned else [])]).returncode
     step(3, 3, L("Container aktualisieren", "Upgrade the containers"))
     return 0 if upgrade_containers() else 1
+
+
+# ==================== New address of the gateway ====================
+
+def is_own_ip(ip: str) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((ip, 0))
+        return True
+    except OSError:
+        return False
+
+
+def current_ip() -> str:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect((PVE_HOST, PVE_PORT))  # UDP connect sends nothing
+        return s.getsockname()[0]
+
+
+def new_certificate(ip: str, folder: Path) -> None:
+    """CA and certificate for this address, like install.sh. The key of the CA is thrown away: nobody can sign more with it."""
+    key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-noenc", "-days", "3650"]
+    run_quiet("openssl", "req", "-x509", *key, "-subj", "/CN=proxmox-mcp CA", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+              "-keyout", str(folder / "ca.key"), "-out", str(folder / "mcp-ca.crt"))
+    run_quiet("openssl", "req", "-x509", *key, "-CA", str(folder / "mcp-ca.crt"), "-CAkey", str(folder / "ca.key"), "-subj", f"/CN={ip}",
+              "-addext", "basicConstraints=critical,CA:FALSE", "-addext", f"subjectAltName=IP:{ip},IP:127.0.0.1,DNS:localhost",
+              "-addext", "extendedKeyUsage=serverAuth", "-keyout", str(folder / "server.key"), "-out", str(folder / "server.crt"))
+
+
+def move_container(vmid: int, entry: dict, ip: str) -> bool:
+    """Tell a container the new address of the gateway. After that it no longer answers to the old one."""
+    job = {"verb": "upgrade", "files": agent_payload(), "args": enroll_args(entry, ip)}
+    job_id = ask_broker(entry, signed_job(vmid, job))["job_id"]
+    lost, end = 0, time.monotonic() + 300
+    while time.monotonic() < end:
+        time.sleep(3)
+        try:
+            state = ask_broker(entry, {"verb": "job", "job_id": job_id, "wait": 5}, 30)
+        except CliError:
+            lost += 1
+            if lost >= 4:
+                return True  # it listens to the new address now
+            continue
+        lost = 0
+        if state.get("state") == "finished":
+            return (state.get("result") or {}).get("exit_code") == 0
+        if state.get("state") == "interrupted":
+            return False
+    return False
+
+
+def cmd_change_ip(a) -> int:
+    old = os.environ.get("MCP_HOST_IP", "").strip()
+    new = a.ip or current_ip()
+    try:
+        addr = ipaddress.IPv4Address(new)
+    except ValueError:
+        raise CliError(L(f"{new} ist keine IPv4-Adresse", f"{new} is not an IPv4 address")) from None
+    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified or new in cluster_blocked_ips():
+        raise CliError(L(f"{new} kann nicht die Adresse des Gateways sein", f"{new} cannot be the address of the gateway"))
+    if new == old:
+        ok(L(f"Das Gateway ist schon auf {new} eingestellt", f"The gateway is already set to {new}"))
+        return 0
+    here = is_own_ip(new)
+    connected = {k: v for k, v in load_targets()["containers"].items() if isinstance(v, dict) and v.get("access") in ("unprivileged", "ops")}
+    movable = {} if here else {k: v for k, v in connected.items() if v["access"] == "ops" and v.get("agent")}
+    print(box([paint(L(f"Neue Adresse: {old or '?'}  →  {new}", f"New address: {old or '?'}  →  {new}"), "bold"), "",
+               L("  Das Gateway bekommt ein neues Zertifikat und startet neu.", "  The gateway gets a new certificate and restarts."),
+               L("  Jedes KI-Programm braucht danach einen neuen Zugang von der Website.", "  Every AI program then needs a new access from the website."),
+               *([] if here else [L("  Die neue Adresse stellst du danach in Proxmox beim Container ein.", "  After that, set the new address of the container in Proxmox.")])], "yellow"))
+    if not a.yes and not ask(L(f"{paint('?', 'yellow', 'bold')} Jetzt umstellen? [j/N] ", f"{paint('?', 'yellow', 'bold')} Change it now? [y/N] ")):
+        raise CliError(L("Abgebrochen, es wurde nichts verändert.", "Cancelled, nothing was changed."))
+    with tempfile.TemporaryDirectory(prefix="pve-mcp-ip-", dir=CONFIG_DIR) as tmp:
+        new_certificate(new, Path(tmp))
+        moved = set()
+        for vmid, entry in sorted(movable.items(), key=lambda kv: int(kv[0])):
+            info(L(f"CT {vmid} bekommt die neue Adresse ...", f"Telling CT {vmid} the new address ..."))
+            try:
+                if move_container(int(vmid), entry, new):
+                    moved.add(vmid)
+            except (CliError, OSError, subprocess.SubprocessError) as exc:
+                warn(f"CT {vmid}: {exc}")
+        for name, mode in (("server.key", 0o600), ("server.crt", 0o644), ("mcp-ca.crt", 0o644)):
+            write_file(CONFIG_DIR / name, Path(tmp, name).read_bytes(), mode)
+    port = os.environ.get("MCP_PORT") or "8443"
+    hosts = [h for h in os.environ.get("MCP_ALLOWED_HOSTS", "").split(",") if h.strip() and h.strip() != f"{old}:{port}"]
+    changes = {"MCP_HOST_IP": new, "MCP_ALLOWED_HOSTS": ",".join(dict.fromkeys([f"{new}:{port}", *(hosts or [f"127.0.0.1:{port}", f"localhost:{port}"])]))}
+    if os.environ.get("MCP_IP"):
+        changes["MCP_IP"] = new
+    upsert_env(CONFIG_DIR / "env", changes)
+    os.environ.update(changes)
+    if load_targets().get("mcp_ip"):
+        update_targets(lambda t: t.update({"mcp_ip": new}))
+    run_quiet("systemctl", "restart", "proxmox-mcp-web.service", "proxmox-mcp.service")
+    ok(L(f"Das Gateway ist auf {new} eingestellt", f"The gateway is set to {new}"))
+    left = sorted(set(connected) - moved, key=int)
+    steps = [] if here else [L(f"Stelle in Proxmox beim Gateway-Container unter Netzwerk {new} ein und starte ihn neu", f"In Proxmox, set {new} in the network of the gateway container and restart it")]
+    if left:
+        steps.append(L(f"Verbinde neu, in der Shell des Proxmox-Hosts mit dem Installer und add: {', '.join(left)}", f"Connect again, in the shell of the Proxmox host with the installer and add: {', '.join(left)}"))
+    steps.append(L(f"Erstelle für jedes KI-Programm einen neuen Zugang: https://{new}:{os.environ.get('MCP_WEB_PORT') or '8444'}/#/connect",
+                   f"Create a new access for each AI program: https://{new}:{os.environ.get('MCP_WEB_PORT') or '8444'}/#/connect"))
+    print("\n" + box([paint(L("Noch zu tun", "Still to do"), "bold"), *(f"  {i}. {s}" for i, s in enumerate(steps, 1))], "cyan"))
+    return 0
 
 
 def cmd_language(a) -> int:
@@ -2303,7 +2731,8 @@ def cmd_language(a) -> int:
     return 0
 
 
-def cmd_doctor(a) -> int:
+def doctor_checks() -> list[dict]:
+    """Every check of the gateway: {"check", "status": OK, WARN or FAIL, "detail"}."""
     checks: list[dict] = []
 
     def add_check(name: str, status: str, detail: str) -> None:
@@ -2323,6 +2752,11 @@ def cmd_doctor(a) -> int:
     add_check("secret_files", "FAIL" if bad_secrets else "OK",
               "; ".join(bad_secrets) if bad_secrets else L(f"alle {len(secret_files)} Geheimnisse root-only (0600)",
                   f"all {len(secret_files)} secrets are readable for root only (0600)"))
+
+    host_ip = os.environ.get("MCP_HOST_IP", "").strip()
+    if host_ip and not is_own_ip(host_ip):
+        add_check("ip_address", "FAIL", L(f"Das Gateway hat die Adresse {host_ip} nicht mehr, Zertifikat und Schlüssel hängen daran  →  pve-mcp change-ip",
+                                          f"The gateway no longer has the address {host_ip}, its certificate and keys depend on it  →  pve-mcp change-ip"))
 
     # 2. Public config / certs
     missing_pub = [f for f in ("pve.pem", "server.crt", "env") if not (CONFIG_DIR / f).is_file()]
@@ -2352,6 +2786,10 @@ def cmd_doctor(a) -> int:
                 root_cnt = len(perms.get("/", {})) if isinstance(perms, dict) and isinstance(perms.get("/"), dict) else 0
                 add_check("token_least_privilege", "OK", L(f"nur Audit-Rechte über alle Pfade ({root_cnt} Rechte auf /)",
                     f"only audit rights on all paths ({root_cnt} rights on /)"))
+            if hidden_nodes(perms):
+                fix = f'pveum role modify AIHostLogs --privs "{HOST_LOG_PRIVS}"'
+                add_check("host_access", "FAIL", L(f"Das Gateway sieht den Zustand des Proxmox-Hosts nicht. In der Shell des Hosts: {fix}",
+                                                   f"The gateway cannot see the state of the Proxmox host. In the shell of the host: {fix}"))
         except (CliError, OSError, ValueError) as exc:
             add_check("token_least_privilege", "WARN", L(f"nicht prüfbar: {exc}", f"cannot be checked: {exc}"))
         blocked_ips = cluster_blocked_ips()
@@ -2479,8 +2917,9 @@ def cmd_doctor(a) -> int:
     guest_file = CONFIG_DIR / "guest_token"
     if guest_file.is_file() and (guest_token := guest_file.read_text().strip()):
         problem = guest_token_problem(guest_token)
+        more = [] if problem else extra_rights(pve_get("access/permissions", guest_token))
         add_check("guest_control", "FAIL" if problem else "OK", problem or L("Token darf nur Start, Stopp, RAM, CPU und Snapshots",
-            "the token can only start, stop, set memory and CPU, and make snapshots"))
+            "the token can only start, stop, set memory and CPU, and make snapshots") + (L(", von dir erlaubt: ", ", allowed by you: ") + ", ".join(more) if more else ""))
     else:
         add_check("guest_control", "OK", L("nicht eingerichtet (optional: pve-mcp guest-control)",
             "not set up (optional: pve-mcp guest-control)"))
@@ -2545,6 +2984,12 @@ def cmd_doctor(a) -> int:
         mb = audit_path.stat().st_size / (1024 * 1024)
         add_check("audit_log_size", "WARN" if mb > 100 else "OK", f"{mb:.1f} MiB")
 
+    return checks
+
+
+def cmd_doctor(a) -> int:
+    checks = doctor_checks()
+    write_health(checks)
     fails = sum(c["status"] == "FAIL" for c in checks)
     warns = sum(c["status"] == "WARN" for c in checks)
     if a.json:
@@ -2571,7 +3016,7 @@ def cmd_client_config(_a) -> int:
         paint(L("KI-Programm verbinden", "Connect an AI client"), "bold"), "",
         L("  Am einfachsten auf der Website, Seite „KI verbinden“:", "  Easiest on the website, page “Connect AI”:"),
         f"  {paint(web_url() + '/#/connect', 'cyan')}", "",
-        L("  Dort gibt es für jedes Programm einen fertigen Block zum Einfügen.", "  It has a ready block to paste for each program."),
+        L("  Dort bekommt jedes KI-Programm einen eigenen Schlüssel und einen fertigen Prompt.", "  There every AI program gets a key of its own and a ready prompt."),
     ], "cyan"))
     print(L("\nVon Hand, für jedes andere Programm:", "\nBy hand, for any other program:"))
     print(f"  URL          https://{mcp_ip()}:{os.environ.get('MCP_PORT') or '8443'}/mcp  (Streamable HTTP)\n"
@@ -2819,6 +3264,7 @@ def cmd_token_help(_a) -> int:
 # ==================== Offline selftest ====================
 
 def selftest() -> int:
+    from unittest import mock
     global CONFIG_DIR, STATE_DIR
     tmp = Path(tempfile.mkdtemp(prefix="pve-mcp-selftest-"))
     saved = (CONFIG_DIR, STATE_DIR)
@@ -3020,6 +3466,15 @@ def selftest() -> int:
                 raise AssertionError(f"Must fail-closed on {bad_shape!r}")
             except ValueError:
                 pass
+        for typed, default, want in ((["\x1b[200~j\x1b[201~"], True, True), (["\x1b[Aj"], True, True), (["?", "n"], True, False), (["x"] * 3, True, False), ([""], False, False), ([""], True, True)):
+            with mock.patch("builtins.input", side_effect=typed), contextlib.redirect_stdout(io.StringIO()):
+                assert ask("", default) is want, (typed, default)
+        basic = {p: 1 for p in GUEST_PRIVS}
+        assert extra_rights({"/vms": basic}) == [] and len(extra_rights({"/vms": {**basic, "VM.Backup": 1}, "/storage/x": {"Datastore.AllocateSpace": 1}})) == 1
+        assert len(extra_rights({"/vms": basic, "/pool/ai": {p: 1 for p in GUEST_EXTRAS["create"][1]}})) == 1
+        # A role on /nodes replaces the read rights from /
+        assert hidden_nodes({"/": {"Sys.Audit": 1}, "/nodes": {"Sys.Syslog": 1}}) and hidden_nodes({"/nodes/pve": {"Sys.Syslog": 1}})
+        assert not hidden_nodes({"/": {"Sys.Audit": 1}, "/nodes": {p: 1 for p in HOST_LOG_PRIVS.split()}, "/vms": {"VM.Audit": 1}})
         print("[PASS] 12. non_audit_privs (propagate=False/0, Subpfade & fail-closed bei leer/ungültig)")
 
         # 13. upsert_env, PBS drop-in, token-help PBS section, pbs_config_state & Anti-SSRF PBS_HOST
@@ -3148,7 +3603,7 @@ def selftest() -> int:
         # Overview: aligned, plain without color, every command has working --help
         ov = overview(False)
         rows = [l for l in ov.splitlines() if any(l.startswith(f"  {n} ") for g in COMMANDS.values() for n in g)]
-        assert len(rows) == 15 and all(l[20] == " " and l[21] != " " for l in rows), ov
+        assert len(rows) == 16 and all(l[20] == " " and l[21] != " " for l in rows), ov
         assert max(map(len, ov.splitlines())) <= 100 and ANSI_RE.sub("", overview(True)) == ov
         for name in (n for g in COMMANDS.values() for n in g):
             try:
@@ -3193,6 +3648,7 @@ COMMANDS = {
                                 "Allow start, stop, memory, CPU and snapshots through the website")),
         "host-logs": ("", L("Leserecht für das Proxmox-Host-Journal ein- oder ausschalten",
                             "Turn read access to the Proxmox host journal on or off")),
+        "change-ip": ("[IP]", L("Dem Gateway eine neue Adresse geben", "Give the gateway a new address")),
         "language": ("en|de", L("Sprache der Befehlszeile ändern", "Change the language of the command line")),
         "token-help": ("", L("Befehle für einen Proxmox-API-Token mit minimalen Rechten anzeigen",
                              "Show commands for a Proxmox API token with minimal rights")),
@@ -3264,6 +3720,7 @@ def main(argv=None) -> int:
     s.add_argument("vmid", type=int, nargs="?", metavar="VMID", help=vmid_help)
     s.add_argument("--all", action="store_true", help=L("Alle verbundenen Container prüfen",
         "Check all connected containers"))
+    s.add_argument("--health", action="store_true", help=argparse.SUPPRESS)  # the daily check: also tells the website
     s = cmds["remove"]
     s.add_argument("vmid", type=int, nargs="?", metavar="VMID", help=vmid_help)
     s.add_argument("--all", action="store_true", help=L("Alle Container trennen", "Disconnect all containers"))
@@ -3275,7 +3732,13 @@ def main(argv=None) -> int:
         "Reason, shown in status"))
     s = cmds["language"]
     s.add_argument("lang", choices=("en", "de"), help="en / de")
+    s = cmds["change-ip"]
+    s.add_argument("ip", nargs="?", metavar="IP", help=L("Neue Adresse (ohne Angabe: die, die das Gateway jetzt hat)", "New address (without it: the one that the gateway has now)"))
+    s.add_argument("--yes", action="store_true", help=L("Ohne Rückfrage", "Without asking"))
     s = cmds["guest-control"]
+    s.add_argument("--add", choices=tuple(GUEST_EXTRAS), help=L("Ein weiteres Recht: Backups starten, Festplatten vergrößern, in VMs arbeiten, Autostart ändern oder Container anlegen",
+        "One more right: start backups, enlarge disks, work in VMs, change the start at boot or create containers"))
+    s.add_argument("--storage", action="append", default=[], metavar="NAME", help=L("Speicher dafür (mehrfach möglich)", "Storage for it (can be repeated)"))
     s.add_argument("--remove", action="store_true", help=L("Wieder ausschalten", "Turn it off again"))
     s = cmds["host-logs"]
     s.add_argument("--remove", action="store_true", help=L("Wieder ausschalten", "Turn it off again"))
@@ -3283,8 +3746,9 @@ def main(argv=None) -> int:
     s.add_argument("--check", action="store_true", help=L("Nur nachsehen, ob es etwas Neues gibt",
         "Only look whether there is something new"))
     s.add_argument("--yes", action="store_true", help=L("Ohne Rückfrage aktualisieren", "Upgrade without asking"))
-    s.add_argument("--ref", metavar=L("ZWEIG", "BRANCH"), help=L("Andere Version statt master, z. B. zum Testen. Gilt auch für spätere Updates",
-        "Another version instead of master, e.g. for testing. Later upgrades use it too"))
+    s.add_argument("--ref", metavar=L("ZWEIG", "BRANCH"), help=L("Zweig oder Version statt der neuesten Veröffentlichung, gilt auch für spätere Updates. Zurück: --ref release",
+        "Branch or version instead of the newest release, later upgrades use it too. Back: --ref release"))
+    s.add_argument("--pinned", action="store_true", help=argparse.SUPPRESS)
     s.add_argument("--from", dest="source", metavar=L("ORDNER", "FOLDER"), help=L("Aus einem Checkout statt von GitHub installieren",
         "Install from a checkout instead of GitHub"))
     s.add_argument("--commit", default="", help=argparse.SUPPRESS)
@@ -3326,6 +3790,7 @@ def main(argv=None) -> int:
         "language": cmd_language,
         "pbs-init": cmd_pbs_init,
         "client-config": cmd_client_config,
+        "change-ip": cmd_change_ip,
         "token-help": cmd_token_help,
     }
     try:

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the containers when the admin asks for it on the website
+
+# The website runs without root and has no keys. It can only write this file, which starts the usual check.
+[Path]
+PathChanged=/var/lib/proxmox-mcp-web/check-request
+Unit=proxmox-mcp-check.service
+
+[Install]
+WantedBy=paths.target

@@ -6,6 +6,7 @@ Usage:
   python3 tests/selfcheck.py --live   # Also tests live MCP server on the gateway LXC over HTTPS
 """
 import ast
+import contextlib
 import http.client
 import importlib.machinery
 import importlib.util
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -332,6 +334,7 @@ def run_offline_tests():
     print("[PASS] 12. compose ps (NDJSON + JSON array) & pre/post service_diff")
 
     run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg)
+    run_file_edit_test(br, ops_cfg)
     print("\nALL 18 HOST-FREE BROKER SECURITY TESTS PASSED!")
 
 
@@ -498,7 +501,102 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
                               ("ai-ops systemd-journal", deny_logs_cfg, False), ("ai-ops adm", {}, False)):
         with mock.patch.object(br, "run_cmd", return_value=(0, groups, "")):
             assert br.handle_check({**cfg, "compose": {}})["ok"] is good, (groups, cfg)
+    # What an administrator looks at first. Containers that were stopped on purpose are no problem
+    ps = [{"name": "/ok", "health": None, "state": "running", "exit_code": 0, "restart_policy": "always"}, {"name": "/sick", "health": "unhealthy", "state": "running", "exit_code": 0, "restart_policy": "no"},
+          {"name": "/crashed", "health": None, "state": "exited", "exit_code": 1, "restart_policy": "unless-stopped"}, {"name": "/job", "health": None, "state": "exited", "exit_code": 1, "restart_policy": "no"},
+          {"name": "/stopped", "health": None, "state": "exited", "exit_code": 137, "restart_policy": "always"}]
+    with mock.patch.multiple(br, handle_docker_status=lambda cfg: {"containers": ps}, capture_failed_units=lambda: {"b.service", "a.service"}), \
+            mock.patch.object(br.shutil, "which", lambda name: "/usr/bin/docker"):
+        res = br.handle_request({"verb": "health"}, ops_cfg)
+    assert res["failed_units"] == ["a.service", "b.service"] and res["docker"] == [{"name": "sick", "why": "unhealthy"}, {"name": "crashed", "why": "exit 1"}], res
+    assert all(0 <= d["pct"] <= 100 for d in res["disks"]) and type(res["oom_kills"]) is int
     print("[PASS] 12d. Cleanup previews by default, never volumes. Policy check accepts the journal group only with consent")
+
+
+def run_file_edit_test(br, ops_cfg):
+    """One text file: replace a passage, keep the old version, never follow a link, never touch protected places."""
+    def refused(fn, *args):
+        try:
+            fn(*args)
+        except (PermissionError, ValueError) as exc:
+            return str(exc)
+        raise AssertionError(f"not refused: {args[1:]}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(os.path.realpath(td))
+        conf, secret, link, folder = root / "app.conf", root / "locked" / "x.conf", root / "link.conf", root / "alias"
+        conf.write_text("a: 1\nworkers: 8\nb: ü\n", encoding="utf-8")
+        conf.chmod(0o640)
+        secret.parent.mkdir()
+        secret.write_text("key")
+        link.symlink_to(secret)
+        folder.symlink_to(secret.parent)
+        cfg = {**ops_cfg, "protect_paths": [str(secret.parent)]}
+        readable = [0]
+        with mock.patch.multiple(br, FILES_DIR=root / "kept", LOCK_FILE=root / "lock", audit=lambda *a, **k: None,
+                                 check_dir_safe_for_ai_ops=lambda p: (True, "ok"), run_cmd=lambda *a, **k: (readable[0], "", "")):
+            inode = conf.stat().st_ino
+            br._current_request_id = "a" * 16
+            assert br.handle_plan_edit(cfg, str(conf), "workers: 8", "workers: 2")["checked"]
+            assert "does not occur" in refused(br.handle_plan_edit, cfg, str(conf), "workers: 9", "x")
+            assert "occurs 3 times" in refused(br.handle_plan_edit, cfg, str(conf), ": ", "=")
+            readable[0] = 1  # ai-ops cannot read it: no hint about its content
+            assert br.handle_plan_edit(cfg, str(conf), "guess", "x") == {"ok": True, "checked": False}
+            res = br.handle_file_edit(cfg, str(conf), "workers: 8", "workers: 2")
+            assert res["undo"] and conf.read_text(encoding="utf-8") == "a: 1\nworkers: 2\nb: ü\n"
+            assert conf.stat().st_ino == inode and conf.stat().st_mode & 0o777 == 0o640, "same file, same rights"
+            assert (root / "kept" / f"{'a' * 16}.json").stat().st_mode & 0o077 == 0
+            # Undo only as long as nobody else has changed the file
+            conf.write_text("changed by the admin")
+            assert "changed again" in refused(br.handle_file_undo, cfg, "a" * 16) and conf.read_text() == "changed by the admin"
+            conf.write_text("a: 1\nworkers: 2\nb: ü\n", encoding="utf-8")
+            br.handle_file_undo(cfg, "a" * 16)
+            assert conf.read_text(encoding="utf-8") == "a: 1\nworkers: 8\nb: ü\n" and "no longer" in refused(br.handle_file_undo, cfg, "a" * 16)
+            # A new file, and its removal
+            br._current_request_id = "b" * 16
+            br.handle_file_edit(cfg, str(root / "new.conf"), "", "hello\n")
+            assert (root / "new.conf").read_text() == "hello\n" and "exists already" in refused(br.handle_file_edit, cfg, str(root / "new.conf"), "", "x")
+            br.handle_file_undo(cfg, "b" * 16)
+            assert not (root / "new.conf").exists()
+            # A full disk leaves the old content
+            br._current_request_id = "c" * 16
+            real, calls = br.write_text_file, []
+
+            def full(path, text, create=False):
+                calls.append(text)
+                if len(calls) == 1:
+                    Path(path).write_text("half")
+                    raise OSError(28, "No space left on device")
+                real(path, text, create)
+            with mock.patch.object(br, "write_text_file", full):
+                try:
+                    br.handle_file_edit(cfg, str(conf), "a: 1", "a: 2")
+                    raise AssertionError("error swallowed")
+                except OSError:
+                    pass
+            assert conf.read_text(encoding="utf-8").startswith("a: 1\nworkers: 8")
+            # Links, locked folders and protected places
+            br._current_request_id = "d" * 16
+            for path in (secret, link, folder / "x.conf"):
+                refused(br.handle_file_edit, cfg, str(path), "key", "x")
+            for path in ("/etc/shadow", "/etc/sudoers.d/x", "/etc/ssh/sshd_config", "/etc/ct-ops-broker/config.json", "/root/.ssh/authorized_keys",
+                         "/proc/sysrq-trigger", "/etc/../etc/shadow", "etc/x", "//etc/x", "/", "/etc/a\nb", None):
+                refused(br.check_edit_path, cfg, path)
+            refused(br.check_edit_path, {"ops_enabled": False}, "/etc/app.conf")
+            (root / "bin").write_bytes(b"\xff\xfe\x00")
+            refused(br.handle_file_edit, cfg, str(root / "bin"), "a", "b")
+            assert secret.read_text() == "key"
+        br._current_request_id = None
+        ran = []
+        with mock.patch.multiple(br, run_cmd=lambda args, **k: ran.append(args) or (0, "", ""), run_change=lambda cfg, verb, cmd, timeout: ran.append(cmd) or {"exit_code": 0}):
+            br.handle_install(ops_cfg, "htop g++ libc6")
+            assert "--no-remove install -- htop g++ libc6" in ran[-1][-1], ran
+            for bad in ("", "-y", "htop;id", "htop-", "a  b", "$(id)", None, " ".join(["ab"] * 21)):
+                refused(br.handle_install, ops_cfg, bad)
+        for service, action in (("ssh", "stop"), ("nginx", "mask"), ("dbus", "disable"), ("x.timer", "stop")):
+            refused(br.handle_service, ops_cfg, service, action)
+        assert all(br.changes_something({"verb": v}) for v in ("service", "install", "file-edit", "file-undo")) and not br.changes_something({"verb": "plan-file-edit"})
+    print("[PASS] 12g. File changes with undo, no links, no protected places, packages and services by name only")
 
 
 def run_pve_mcp_selftest():
@@ -655,6 +753,91 @@ def run_upgrade_test():
              mock.patch.object(sys, "stdout", io.StringIO()) as out:
             assert cli.upgrade_containers() is False and done == [1], done
             assert "pve-mcp add 2" in out.getvalue() and "pve-mcp add 3" in out.getvalue() and "pve-mcp add 5" not in out.getvalue()
+        # Releases: the newest one, never back to an older version, a branch only if the admin has chosen it
+        answers = {"releases/latest": {"tag_name": "v1.2"}, "compare/": {"status": "behind"}, "commits/": {"sha": "c" * 40}}
+        with mock.patch.object(cli, "fetch", lambda url, _limit: json.dumps(next(v for k, v in answers.items() if k in url)).encode()):
+            assert cli.newest_release() == "v1.2" and cli.newer("", "c" * 40) and not cli.newer("a" * 40, "c" * 40)
+            version = Path(td) / "version"
+            assert not cli.update_available(), "an unknown version is not outdated"
+            version.write_text(json.dumps({"commit": "a" * 40, "ref": "master"}))
+            assert not cli.update_available()
+            answers["compare/"] = {"status": "ahead"}
+            assert cli.update_available()
+            answers["releases/latest"] = {"tag_name": "../evil"}
+            assert cli.newest_release() == "master"
+        # What the website learns
+        status = {"containers": {"1": {"ok": False}, "2": {"ok": True, "new_open": ["/opt/x"], "access": {"ts": 1, "found": [], "partial": False}}, "9": {"ok": False}}}
+        with mock.patch.multiple(cli, load_targets=lambda: targets, load_status=lambda: status):
+            cli.write_health([{"check": "a", "status": "OK", "detail": "x"}, {"check": "b", "status": "FAIL", "detail": "broken"}], True)
+            cli.write_health([{"check": "freeze_state", "status": "WARN", "detail": "x"}])
+        health = json.loads((Path(td) / "health.json").read_text())
+        assert health["problems"] == [] and health["update"] is True and health["open"] == [2] and health["offline"] == [1], health
+        # A check of one container updates the website, but does not claim that the gateway itself was looked at
+        with mock.patch.multiple(cli, load_targets=lambda: targets, load_status=lambda: status):
+            cli.write_health([{"check": "b", "status": "FAIL", "detail": "broken"}])
+            before = json.loads((Path(td) / "health.json").read_text())
+            status["containers"]["2"] = {"ok": True, "access": {"ts": 2, "found": [{"kind": "secret", "path": "/x", "count": 1}], "partial": False}}
+            with mock.patch.object(cli.time, "time", return_value=before["ts"] + 500):
+                cli.write_health(None)
+            after = json.loads((Path(td) / "health.json").read_text())
+        assert after["ts"] == before["ts"] and after["problems"] == before["problems"] != [] and after["open"] == [] and after["access"]["2"]["ts"] == 2, after
+        assert health["access"] == {"2": {"ts": 1, "found": [], "partial": False}}, health
+        # What can the AI read? Kinds, folders and numbers, no names of files and no content
+        box = Path(td) / "box"
+        for name, text in {".env": "DB_HOST=db\nDB_PASSWORD=hunter2secret\n", "x/.env.example": "DB_PASSWORD=hunter2secret\n", "x/ca.pem": "-----BEGIN CERTIFICATE-----\nx", "keys/a.key": "-----BEGIN EC PRIVATE KEY-----\nx",
+                           "x/app.yml": "# password: hunter2secret\npassword: ${DB_PASSWORD}\npassword_file: /run/secrets/x\nmax_tokens: 128000\nlabel: Passwort vergessen?\n", "node_modules/y/.env": "TOKEN=abcdef123456\n"}.items():
+            (box / name).parent.mkdir(parents=True, exist_ok=True)
+            (box / name).write_text(text)
+        os.mkfifo(box / "x" / "pipe.env")
+        (box / "pics").mkdir()
+        for i in range(25):
+            (box / "pics" / f"private-{i}.jpg").write_bytes(b"x" * 11_000)
+        for i in range(3):
+            (box / "x" / f"icon-{i}.jpg").write_bytes(b"x")
+        for i in range(3):  # also when these come after the photos, whatever order the file system has
+            (box / "pics" / "zz").mkdir(exist_ok=True)
+            (box / "pics" / "zz" / f"icon-{i}.jpg").write_bytes(b"x")
+        p = subprocess.run([sys.executable, "-I", "-", "0", str(box)], input=cli.ACCESS_PY, capture_output=True, text=True, timeout=55)
+        assert p.returncode == 0, p.stderr
+        mine = [f for f in cli.access_found(p.stdout)["found"] if f["path"].startswith(str(box))]
+        assert mine == [{"kind": "secret", "path": str(box), "count": 2}, {"kind": "media", "path": str(box / "pics"), "count": 25}], mine
+        assert "hunter2" not in p.stdout and "private-" not in p.stdout
+        assert cli.access_found("x") is None and cli.access_found('{"found": [{"kind": "evil"}], "partial": 0}')["found"] == []
+        # A new address: certificate for it, signed by a CA whose key is not kept
+        certs = Path(td) / "certs"
+        certs.mkdir()
+        cli.new_certificate("192.0.2.77", certs)
+        shown = subprocess.run(["openssl", "verify", "-CAfile", certs / "mcp-ca.crt", "-verify_ip", "192.0.2.77", certs / "server.crt"], capture_output=True, text=True)
+        assert shown.returncode == 0, shown
+        assert cli.is_own_ip("127.0.0.1") and not cli.is_own_ip("192.0.2.77")
+        # The whole change of the address: containers first, then certificate and settings, and what is left for the admin
+        home = Path(td) / "gateway"
+        home.mkdir()
+        for name, text in (("ai_ops_key.pub", "k"), ("broker_key.pub", "k"), ("approval_key", "5e" * 32), ("env", "MCP_HOST_IP=192.0.2.5\nMCP_ALLOWED_HOSTS=192.0.2.5:8443,localhost:8443,gw.lan:8443\n"),
+                           ("targets.json", json.dumps({"mcp_ip": "192.0.2.5", "containers": {"105": {"access": "ops", "agent": "x", "host": "h"}, "110": {"access": "unprivileged", "agent": "x", "host": "h"},
+                                                                                              "121": {"access": "ops", "agent": "x", "host": "h"}}}))):
+            (home / name).write_text(text)
+        real_run, told, restarts = cli.run_quiet, [], []
+
+        def change(ip, here=False):
+            with mock.patch.multiple(cli, CONFIG_DIR=home, STATE_DIR=home, OPT_DIR=ROOT, cluster_blocked_ips=lambda: frozenset({"192.0.2.10"}), is_own_ip=lambda _ip: here,
+                                     load_targets=lambda: json.loads((home / "targets.json").read_text()), move_container=lambda vmid, _entry, new: told.append((vmid, new)) or vmid == 105,
+                                     run_quiet=lambda *a, **k: restarts.append(a) if a[0] == "systemctl" else real_run(*a, **k)), \
+                 mock.patch.dict(os.environ, {"MCP_HOST_IP": "192.0.2.5", "MCP_ALLOWED_HOSTS": "192.0.2.5:8443,localhost:8443,gw.lan:8443"}), \
+                 mock.patch.object(sys, "stdout", io.StringIO()) as out:
+                assert cli.cmd_change_ip(mock.Mock(ip=ip, yes=True)) == 0
+                return out.getvalue()
+        shown = change("192.0.2.60")
+        assert told == [(105, "192.0.2.60"), (121, "192.0.2.60")] and "add: 110, 121" in shown and "https://192.0.2.60:8444" in shown, (told, shown)
+        assert "MCP_HOST_IP=192.0.2.60\nMCP_ALLOWED_HOSTS=192.0.2.60:8443,localhost:8443,gw.lan:8443" in (home / "env").read_text() and restarts
+        assert (home / "server.key").stat().st_mode & 0o777 == 0o600 and not list(home.glob("**/ca.key")) and json.loads((home / "targets.json").read_text())["mcp_ip"] == "192.0.2.60"
+        assert "add: 105, 110, 121" in change("192.0.2.61", here=True) and len(told) == 2, "too late to tell the containers"
+        for bad in ("127.0.0.1", "192.0.2.10", "x"):
+            try:
+                change(bad)
+                raise AssertionError(f"accepted: {bad}")
+            except cli.CliError:
+                pass
     print("[PASS] 13b. pve-mcp upgrade: archive, file list, rollback, rights of the containers")
 
 
@@ -671,22 +854,37 @@ def run_upid_regex_test():
     assert upid_re.fullmatch(good) and upid_re.fullmatch(good).group(1) == "proxmox"
     for bad in ("UPID:../etc:0001A2B3:00123456:675AB123:vzdump:110:root@pam:", "UPID:pve:nothex", ""):
         assert not upid_re.fullmatch(bad), bad
-    request = mock.Mock(return_value=([{"t": "first"}], 7002))
-    fetch = mock.Mock(side_effect=[{"status": "stopped", "exitstatus": "unexpected status"},
-                                   [{"t": "end"}, {"t": "token=hidden"}]])
+    book = [f"line {n}" for n in range(1, 7003)]
+    book[4999], book[-2:] = "ERROR: Backup of VM 118 failed", ["command '" + "x" * 5000 + "' failed: token=hidden no space left", "end"]
+
+    def fetch(path):
+        if path.endswith("/status"):
+            return {"status": "stopped", "exitstatus": "unexpected status"}
+        start, count = (int(v) for v in re.search(r"start=(\d+)&limit=(\d+)$", path).groups())
+        return [{"n": start + i + 1, "t": t} for i, t in enumerate(book[start:start + count])]
     ns = load_server_subset({
-        "get_failed_task_log", "UPID_RE", "NODE_RE", "sanitize_text", "MAX_OUTPUT_CHARS",
+        "get_failed_task_log", "task_log_part", "log_line", "TROUBLE_RE", "UPID_RE", "NODE_RE", "sanitize_text", "MAX_OUTPUT_CHARS",
         "_STRIP_RE", "REDACT_PATTERNS",
-    }, fetch=fetch, pve_get=request)
-    log = ns["get_failed_task_log"]("proxmox", good, 2)
-    assert log["lines"] == ["end", "token=[REDACTED]"] and log["truncated"]
-    assert fetch.call_args.args[0].endswith("start=7000&limit=2")
-    print("[PASS] 14. UPID_RE validation and actual tail of long PVE task logs")
+    }, fetch=fetch, pve_get=lambda path, with_total: (fetch(path), len(book)))
+    read = ns["get_failed_task_log"]
+    log = read("proxmox", good, 2)
+    assert log["lines"][1] == "end" and log["shown"].startswith("lines 7001 to 7002 of 7002, this is the real end"), log
+    assert log["lines"][0].startswith("command '") and log["lines"][0].endswith("no space left") and "hidden" not in log["lines"][0] and len(log["lines"][0]) < 900, "the reason stands at the end of a long line"
+    assert log["earlier_errors_and_warnings"] == ["5000: ERROR: Backup of VM 118 failed"], log
+    seen, at = [], 1
+    while at:
+        part = read("proxmox", good, 200, at)
+        seen += part["lines"]
+        more = re.search(r"go on with first_line=(\d+)", part["shown"])
+        at = int(more[1]) if more else 0
+    assert len(seen) == 7002 and seen[:2] == ["line 1", "line 2"], "the AI can read all of it"
+    assert read("proxmox", good, 5, 9000)["lines"] == []
+    print("[PASS] 14. UPID_RE validation and the whole of long PVE task logs")
 
 
 def run_pbs_offline_tests():
     pbs_names = {
-        "MAX_OUTPUT_CHARS", "_STRIP_RE", "REDACT_PATTERNS", "sanitize_text",
+        "MAX_OUTPUT_CHARS", "_STRIP_RE", "REDACT_PATTERNS", "sanitize_text", "task_log_part", "log_line", "TROUBLE_RE",
         "UPID_RE", "PBS_STORE_RE", "PBS_NS_RE", "PBS_TYPES", "PBS_ID_RE",
         "PBS_UPID_RE", "PBS_MAX_UPID_LEN", "PBS_SNAPSHOT_READ_CAP",
         "validate_vmid", "normalize_task_status", "pbs_state",
@@ -871,9 +1069,9 @@ def run_pbs_offline_tests():
         http_calls.clear()
         fake_status["val"] = {"status": "stopped", "exitstatus": "WARNINGS: 2", "worker_type": "verificationjob", "starttime": 1, "endtime": 2}
         log_res = ns["get_pbs_task_log"](good_pbs[2], max_lines=10)
-        assert any("start=11990&limit=12" in c for c in http_calls), http_calls
-        assert len(log_res["lines"]) == 10 and log_res["truncated"] is True and log_res["untrusted"] is True
-        assert "line 12001" in log_res["lines"][-1]
+        assert any("start=11990&limit=10" in c for c in http_calls), http_calls
+        assert len(log_res["lines"]) == 10 and "11991 to 12000 of 12000" in log_res["shown"] and log_res["untrusted"] is True
+        assert "line 11999" in log_res["lines"][-1]
         assert all("secret123" not in l and "PBSAPIToken=[REDACTED]" in l for l in log_res["lines"]), log_res["lines"][:2]
         print("[PASS] 20. get_pbs_task_log policy (failed-only, pre-HTTP validation, >5000 tail paging, redacted)")
 
@@ -964,6 +1162,7 @@ def run_backup_tests():
         return response
 
     ns["fetch"] = fetch
+    ns["ask_website"] = lambda op, timeout: {"backups": {}}
     status = ns["get_backup_status"]
     with mock.patch.dict(fixtures, {storage_path: RuntimeError("Proxmox HTTP 500")}):
         result = status()
@@ -978,7 +1177,11 @@ def run_backup_tests():
     assert not status()["partial"] and status()["storages_checked"] == 1
     with mock.patch.dict(fixtures, {content_path: []}):
         result = status()
-        assert result["partial"] and "visibility" in str(result["errors"]) and result["storages_checked"] == 1
+        assert result["partial"] and "No backups visible" in str(result["errors"]) and result["storages_checked"] == 1
+        # The website may see them, if the admin has allowed backups
+        ns["ask_website"] = lambda op, timeout: {"backups": {"102": {"ts": 50, "storage": "store"}}}
+        result = status()
+        assert not result["partial"] and result["latest_backups"]["102"]["age_hours"] > 1000, result
     with mock.patch.dict(fixtures, {storage_path: [{"storage": "store", "active": 0}]}):
         assert status()["partial"] and status()["storages_checked"] == 0
     print("[PASS] 25. PVE backup partial failures, inactive storage and numeric strings")
@@ -1108,11 +1311,11 @@ def run_host_tests():
         "NODE_RE", "HOST_SERVICE_RE", "GUEST_CONFIG_KEYS", "GUEST_DEVICE_RE", "validate_vmid",
         "online_nodes", "_require_online_node", "_host_timing", "get_host_diagnostics", "get_disk_smart",
         "get_host_journal", "get_guest_details", "get_disk_health", "_api_error", "pick", "sanitize_text", "MAX_OUTPUT_CHARS",
-        "_STRIP_RE", "REDACT_PATTERNS",
-    }, fetch=fetch, pve_get=request, http=http, datetime=datetime, ZoneInfo=ZoneInfo)
+        "_STRIP_RE", "REDACT_PATTERNS", "JOURNAL_PAGES",
+    }, fetch=fetch, pve_get=request, http=http, contextlib=contextlib, datetime=datetime, ZoneInfo=ZoneInfo)
     journal, smart = ns["get_host_journal"], ns["get_disk_smart"]
     for fn, args in [(journal, ("../pve",)), (journal, ("pve", "recent&service=ssh")),
-                     (journal, ("pve", "recent", 201)), (journal, ("pve", "recent", 50, "bad;svc")),
+                     (journal, ("pve", "recent", 201)), (journal, ("pve", "recent", 50, "", 25)), (journal, ("pve", "recent", 50, "bad;svc")),
                      (smart, ("pve", "/dev/../etc/passwd"))]:
         try:
             fn(*args)
@@ -1158,7 +1361,113 @@ def run_host_tests():
     request.side_effect = [(entries, len(entries))]
     filtered = journal("pve", "recent", 10, "pveproxy")
     assert filtered["available"] and filtered["lines"] == [prefix + "pveproxy[2]: worker started"] and filtered["service"] == "pveproxy"
+    # A rare service in a noisy hour: search further back, not only in the last 500 rows
+    noisy = [{"t": prefix + "sshd[7]: session closed"}] + [{"t": prefix + "pvestatd[9]: noise"}] * 1700
+
+    def rows(path, with_total=False):
+        q = urllib.parse.parse_qs(path.split("?")[1])
+        assert with_total and q["limit"] == ["500"]
+        found = [] if "service" in q else noisy
+        return found[int(q["start"][0]):][:500], len(found)
+    request.side_effect = rows
+    assert journal("pve", "recent", 10, "sshd")["lines"] == [prefix + "sshd[7]: session closed"]
+    nothing = journal("pve", "recent", 10, "nothing", 3)
+    assert nothing["lines"] == [] and nothing["available"] and nothing["since"] == "2023-11-14 20:13:20", nothing
     print("[PASS] 27. Host journal permission denial, time bounds, paging, filtering and redaction")
+
+
+def run_watch_test():
+    """The gateway looks for problems by itself: finds them, stays quiet about restarts, and never forgets one because Proxmox was away."""
+    sys.path.insert(0, str(ROOT))
+    import watch
+    now, gib = time.time(), 1024 ** 3
+    guests = [{"type": "lxc", "vmid": 105, "node": "pve", "status": "running", "disk": 9.5 * gib, "maxdisk": 10 * gib},
+              {"type": "qemu", "vmid": 300, "node": "pve", "status": "running", "disk": 0, "maxdisk": 10 * gib},
+              {"type": "lxc", "vmid": 900, "node": "pve", "status": "stopped", "template": 1}]
+    storage = {"type": "storage", "storage": "nas", "shared": 1, "status": "available", "disk": 96, "maxdisk": 100}
+    api = {
+        "cluster/resources": [*guests, {"type": "node", "node": "pve", "status": "online"}, {"type": "node", "node": "old", "status": "offline"}, storage, {**storage, "node": "old"}],
+        "cluster/resources?type=vm": guests, "nodes": [{"node": "pve", "status": "online"}, {"node": "old", "status": "offline"}],
+        "nodes/pve/status": {"rootfs": {"used": 90, "total": 100}, "memory": {"used": 50, "total": 100}},
+        "nodes/pve/services": [{"service": "pvestatd", "state": "dead", "unit-state": "enabled"}, {"service": "corosync", "state": "dead", "unit-state": "enabled"}, {"service": "pveproxy", "state": "running"}],
+        "nodes/pve/disks/list": [{"devpath": "/dev/sda", "health": "FAILED!", "wearout": 5}, {"devpath": "/dev/sdb", "health": "PASSED", "wearout": "N/A"}],
+        "nodes/pve/disks/zfs": [{"name": "tank", "health": "DEGRADED"}, {"name": "rpool", "health": "ONLINE"}],
+        "nodes/pve/certificates/info": [{"filename": "/etc/pve/pve-root-ca.pem", "notafter": 1}, {"filename": "/x/pve-ssl.pem", "notafter": now + 5 * 86400}],
+        "nodes/pve/apt/update": [{"Package": "a"}, {"Package": "b"}],
+        "nodes/pve/apt/versions": [{"Package": "proxmox-ve", "CurrentState": "Installed", "RunningKernel": "6.8.12-4-pve"}, {"Package": "proxmox-kernel-6.8", "CurrentState": "Installed"},
+                                   {"Package": "proxmox-kernel-6.8.12-9-pve-signed", "CurrentState": "Installed"}, {"Package": "proxmox-kernel-6.8.12-4-pve-signed", "CurrentState": "Installed"}],
+        "nodes/pve/lxc/105/config": {"onboot": 1}, "nodes/pve/qemu/300/config": {}, "nodes/pve/qemu/300/snapshot": [{"name": "current"}],
+        "nodes/pve/lxc/105/snapshot": [{"name": "before-update", "snaptime": now - 40 * 86400}, {"name": "current"}],
+    }
+
+    def fetch(path):
+        if path not in api:
+            raise RuntimeError("Proxmox HTTP 403")
+        if isinstance(api[path], Exception):
+            raise api[path]
+        return api[path]
+    backup = {"storages_checked": 1, "errors": [], "jobs": [{"id": "x"}], "not_backed_up": [{"vmid": 300}, {"vmid": 999}],
+              "latest_backups": {"105": {"age_hours": 24 * 20}, "300": {"age_hours": 999}, "777": {"age_hours": 9999}},
+              "recent_backups": [{"node": "pve", "status": "warning_or_error", "starttime": now - 100, "upid": "UPID:x"}, {"node": "pve", "status": "OK", "starttime": now - 90000}]}
+    health = {"failed_units": ["nginx.service"], "docker": [{"name": "app", "why": "unhealthy"}], "disks": [{"path": "/data", "pct": 93}, {"path": "/", "pct": 20}], "oom_kills": 2}
+    reports, frozen = {}, [False]
+    w = watch.Watcher(fetch, lambda: {"containers": {"105": {"access": "ops"}, "110": {"access": "unprivileged"}, "120": {"access": "ops"}}}, lambda vmid: health,
+                      lambda: backup, lambda: {"problems": [{"store": "s", "ns": "", "group": "ct/105", "issues": ["verify_failed"]}]}, reports.__setitem__, lambda: frozen[0], vms=lambda: [300, 301],
+                      vm_info=lambda vmid: {"filesystems": [{"mount": "/", "used_gib": 95, "total_gib": 100}, {"mount": "/boot/efi", "used_gib": 0.1, "total_gib": 0.1}]} if vmid == 300 else {})
+
+    def keys(group):
+        return {p["key"] for p in reports[group]}
+    assert w.check_all() == [], "every group works"
+    assert keys("cluster") == {"node_offline:old", "storage_full:nas", "guest_disk:105"}, reports["cluster"]
+    assert {p["code"]: p["level"] for p in reports["cluster"]}["storage_full"] == "critical"
+    assert {p["code"] for p in reports["hosts"]} == {"host_disk", "host_service", "disk_health", "disk_worn", "zfs", "cert", "host_updates", "host_reboot"}, reports["hosts"]
+    assert next(p for p in reports["hosts"] if p["code"] == "host_reboot")["params"] == {"node": "pve", "running": "6.8.12-4-pve", "installed": "6.8.12-9-pve"}
+    assert keys("backups") == {"backup_none:300", "backup_old:300", "backup_old:105", "backup_failed:pve", "pbs_verify:s//ct/105"}, reports["backups"]
+    assert keys("containers") == {"ct_units:105", "ct_docker:105", "ct_disk:105/data", "ct_oom:105"} and keys("snapshots") == {"snapshot_old:105"}
+    assert keys("vms") == {"vm_disk:300/"}, reports["vms"]
+    assert all("{" not in watch.text_of(p) for found in reports.values() for p in found), "every text gets its values"
+    # Disks that answer too late hide only themselves
+    disks, api["nodes/pve/disks/list"] = api["nodes/pve/disks/list"], TimeoutError("timed out")
+    assert w.check("hosts") and "zfs:pve/tank" in keys("hosts") and not any(k.startswith("disk_") for k in keys("hosts")), reports["hosts"]
+    api["nodes/pve/disks/list"] = disks
+    # Failed runs stay visible although the newest one is fine, and nobody claims to know the age of backups that he cannot see
+    seen = dict(backup)
+    backup.update(latest_backups={}, recent_backups=[{"node": "pve", "status": "OK", "starttime": now - 50}, *({"node": "pve", "status": "warning_or_error", "starttime": now - d * 86400} for d in (1, 2, 9))])
+    w.check("backups")
+    assert {"backup_unstable:pve", "backup_unseen:all"} <= keys("backups") and "backup_failed:pve" not in keys("backups"), reports["backups"]
+    assert next(p for p in reports["backups"] if p["code"] == "backup_unstable")["params"]["count"] == 2
+    backup.update(seen)
+    # "Check now" on the website
+    asked = [True]
+    w.recheck = lambda done: asked.append(done) or asked[0]
+    w.asked_at = -100
+    reports.clear()
+    w.on_request()
+    assert set(reports) == set(watch.GROUPS) and asked[1:] == [False, True], (reports.keys(), asked)
+    # A guest that restarts is no problem, one that stays away is
+    guests[0]["status"] = "stopped"
+    w.check("cluster")
+    assert "guest_down:105" not in keys("cluster")
+    w.check("cluster")
+    assert "guest_down:105" in keys("cluster")
+    # A value around the limit does not come and go
+    guests[0].update(status="running", disk=8.9 * gib)
+    w.check("cluster")
+    storage["disk"] = 83
+    api["cluster/resources"] = [storage]
+    w.check("cluster")
+    assert keys("cluster") == {"storage_full:nas"}
+    storage["disk"] = 81
+    w.check("cluster")
+    assert keys("cluster") == set()
+    # Proxmox is away, or the emergency stop is on: say nothing instead of "all solved"
+    reports.clear()
+    frozen[0] = True
+    w.asked_at = -100
+    del api["nodes"], api["cluster/resources"]
+    assert w.check_all() == ["cluster", "hosts", "containers"] and set(reports) == {"snapshots", "backups", "apps", "vms"}, reports
+    assert watch.reboot_needed([]) is None and watch.text_of({"code": "from_the_future", "params": {}}) == "from_the_future"
+    print("[PASS] 26c. The watch finds problems, ignores restarts and forgets nothing when Proxmox is away")
 
 
 def run_trend_test():
@@ -1194,6 +1503,7 @@ def run_installer_test():
     needed = set(re.findall(r"^([A-Z_]+)=", (root / "env.example").read_text(encoding="utf-8"), re.M))
     written = set(re.findall(r"^([A-Z_]+)=", src.split("/etc/proxmox-mcp/env <<EOF\n", 1)[1].split("\nEOF\n", 1)[0], re.M))
     assert needed == written, needed ^ written
+    assert re.findall(r'"\$LOGS_ROLE" --privs "([^"]+)"', src) == ["Sys.Audit Sys.Syslog"] * 2, "a role on /nodes replaces the read rights from /"
     print("[PASS] 28. Installer ships existing files and writes every setting of env.example")
 
     if sys.platform != "linux":
@@ -1232,7 +1542,7 @@ drop_key
 """
     with tempfile.TemporaryDirectory() as tmp:
         script, log = Path(tmp) / "t.sh", Path(tmp) / "log"
-        script.write_text(src.replace('\nmain "$@"\n', "\n" + stub), encoding="utf-8")
+        script.write_text(src.replace('\nnewest_release "$@"\nmain "$@"\n', "\n" + stub), encoding="utf-8")
 
         def run_link(key, rc=0, target_fp=fp):
             log.write_text("")
@@ -1261,7 +1571,7 @@ uninstall "$ID"
 """
     with tempfile.TemporaryDirectory() as tmp:
         script, log = Path(tmp) / "t.sh", Path(tmp) / "log"
-        script.write_text(src.replace('\nmain "$@"\n', "\n" + fakes), encoding="utf-8")
+        script.write_text(src.replace('\nnewest_release "$@"\nmain "$@"\n', "\n" + fakes), encoding="utf-8")
 
         def run_uninstall(answers, number="200", tokens="[]", rc=0):
             log.write_text("")
@@ -1275,6 +1585,28 @@ uninstall "$ID"
         for answers, number, rc in (("\n", "121", 0), ("\nn\n", "200", 0), ("\ny\nn\n", "200", 1)):
             out, calls = run_uninstall(answers, number, rc=rc)
             assert out.returncode != 0 and "destroy" not in calls and "stop" not in calls, (out, calls)
+    # Connect later from the host: only running, unprivileged containers, the key always disappears
+    fakes = """pct() {
+  echo "pct $*" >> "$LOG"
+  case "$1 $2" in
+    "config 200") echo "description: proxmox-agent-gateway%3A MCP-Gateway" ;; "config 121") echo "unprivileged: 1" ;; "config 122") echo "unprivileged: 0" ;;
+    "status 123") return 1 ;; status*) echo "status: running" ;;
+  esac
+  case "$*" in *"sed -n"*) echo 192.0.2.1 ;; *ssh-keygen\\ -q*) echo "$KEY" ;; "exec 121 -- sh"*) echo "256 $FP root@app" ;; esac
+}
+add $ID
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        script, log = Path(tmp) / "t.sh", Path(tmp) / "log"
+        script.write_text(src.replace('\nnewest_release "$@"\nmain "$@"\n', "\n" + fakes), encoding="utf-8")
+        for number, good in (("121", True), ("122", False), ("123", False), ("200", False), ("1;x", False)):
+            log.write_text("")
+            out = subprocess.run(["bash", str(script)], capture_output=True, text=True, input="200\n",
+                                 env={"PATH": "/usr/bin:/bin", "LOG": str(log), "ID": number, "KEY": good_key, "FP": fp})
+            calls = log.read_text()
+            assert (out.returncode == 0) is good and (f"pve-mcp add {number} --host-fingerprint {fp}" in calls) is good, (number, out, calls)
+            assert not good or calls.count("exec 121 -- sed -i /pve-mcp-enroll/d") == 1, calls
+    assert src.index("printf '\\n%s\\n' \"$web\"\n    die") > src.index("doctor_ok=0"), "the password is shown also if the check fails"
     print("[PASS] 30. Host enrollment rejects malformed keys and always removes the temporary key")
 
 
@@ -1310,6 +1642,8 @@ def run_live_mcp_tests():
         "run_in_container", "restart_service", "update_container",
         "compose_action", "check_container_policy",
         "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app", "run_as_root", "guest_power", "set_guest_resources",
+        "edit_config", "set_service", "install_packages", "guest_snapshot", "guest_backup", "grow_disk", "get_vm_info", "run_in_vm",
+        "container_health", "get_open_problems", "get_notes", "save_notes", "set_start_at_boot", "create_container", "test_backup", "get_report",
     }
     assert set(tools) == expected_tools, f"Tool mismatch: {set(tools) ^ expected_tools}"
     # Verify MCP tool annotations and read-only diagnostics.
@@ -1331,6 +1665,8 @@ def run_live_mcp_tests():
         "run_in_container", "restart_service", "update_container",
         "compose_action", "check_container_policy",
         "repair_packages", "cleanup", "disk_usage", "docker_status", "job_status", "update_app", "run_as_root", "guest_power", "set_guest_resources",
+        "edit_config", "set_service", "install_packages", "guest_snapshot", "guest_backup", "grow_disk", "get_vm_info", "run_in_vm",
+        "container_health", "get_open_problems", "get_notes", "save_notes", "set_start_at_boot", "create_container", "test_backup", "get_report",
     }
     ro_results = {}
     for name in sorted(ro_no_args):
@@ -1385,7 +1721,7 @@ def run_live_mcp_tests():
 
     # Prompts & Resources
     prompts = {p["name"] for p in call("prompts/list", {})["prompts"]}
-    assert prompts == {"cluster_health_check", "backup_audit", "triage_ct_disk_full"}, prompts
+    assert prompts == {"take_over", "monthly_report", "solve_problems", "cluster_health_check", "backup_audit", "triage_ct_disk_full"}, prompts
     resources = {r["uri"] for r in call("resources/list", {})["resources"]}
     assert {"audit://recent", "targets://policy"} <= resources, resources
     pol_res = call("resources/read", {"uri": "targets://policy"})
@@ -1416,6 +1752,7 @@ if __name__ == "__main__":
     run_gateway_ssh_tests()
     run_job_reply_tests()
     run_host_tests()
+    run_watch_test()
     run_trend_test()
     run_installer_test()
     if "--live" in sys.argv:

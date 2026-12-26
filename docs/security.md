@@ -22,9 +22,17 @@
 
 **The AI cannot approve itself.** The website is a separate process with its own user, password and key. The MCP server hands in requests over a Unix socket that offers no way to answer them. The website signs every change: the exact action, the container and an expiry time of ten minutes. The broker in the container checks this signature before it starts anything, and each container has a key of its own. An approval works once. So even a compromised MCP server can change nothing that your rules do not allow. If the website is not running, all changes are refused.
 
+**Every AI has a key of its own.** The website creates it, shows it once and keeps only its SHA-256 hash. The MCP server reads that list for every request, so a blocked key stops working at once. If the list cannot be read, nobody gets in. A key for monitoring only is refused by every tool that can run or change something. All keys share the rules of the website: a key says who is asking, not what is allowed.
+
+**Notes are a memory, and a memory can be poisoned.** An AI that has read a manipulated log could write it into its notes. Notes are therefore given to the AI as information and never as an instruction, they are shown in the history with the name of the writer, and you can correct them. They change nothing about what needs your approval.
+
+**File changes are narrower than root commands.** The broker opens every part of the path without following symbolic links, refuses folders that `ai-ops` can write to, and keeps the old version readable for root only. Before you are asked, the AI learns whether its text occurs in the file, but only for files that `ai-ops` can read itself. A changed file can still run code as root later, for example a cron job. So it needs your password like a root command.
+
+**Commands in VMs have no limits.** The QEMU guest agent runs them with full rights, there is no broker and no locked folder. The right `VM.GuestAgent.Unrestricted` belongs to the token of the website, never to the one of the AI.
+
 **Updates use the same lock.** `pve-mcp upgrade` runs as root on the gateway, signs the new broker with the key of each container and hands it over through the old one. The MCP server cannot do that. The new version comes from this repository on GitHub over HTTPS, like the installer.
 
-**Power, memory, CPU and snapshots use a token that the MCP server does not have.** Its role holds only `VM.Audit`, `VM.PowerMgmt`, `VM.Config.Memory`, `VM.Config.CPU` and `VM.Snapshot`, and `pve-mcp doctor` reports anything beyond that. The website process carries out these actions itself after your answer. If the configuration was changed in the meantime, Proxmox refuses the old request. By default the token covers all guests, `pve-mcp guest-control` shows how to limit it to some.
+**Power, memory, CPU and snapshots use a token that the MCP server does not have.** Its role holds only `VM.Audit`, `VM.PowerMgmt`, `VM.Config.Memory`, `VM.Config.CPU` and `VM.Snapshot`, and `pve-mcp doctor` reports anything beyond that and the extra rights for backups, disks and VMs that you can add. The website process carries out these actions itself after your answer. If the configuration was changed in the meantime, Proxmox refuses the old request. By default the token covers all guests, `pve-mcp guest-control` shows how to limit it to some.
 
 **An approved root command can do everything in that container.** It can read locked folders, and the AI sees the output. The website shows the command exactly as it will run and refuses invisible characters, but it cannot judge it. An AI that controls your signed-in browser could click `Allow` for an app update. Root commands, looser rules and lifting the emergency stop therefore ask for the password again.
 
@@ -61,3 +69,9 @@ Compare the **execution path** when choosing a deployment. Individual projects m
 | API only · Docker `proxmox-mcp` variants, [Proximo](https://github.com/john-broadway/proximo) | Cluster monitoring and lifecycle control via API | Token privileges determine scope. API-only monitoring provides no in-container maintenance shell. |
 | Host SSH · [ProxmoxMCP-Plus](https://github.com/im-xiangda-li/ProxmoxMCP-Plus) (commands are optional), [husniadil/proxmox-mcp-server](https://github.com/husniadil/proxmox-mcp-server), [lidless-labs/proxmox-mcp](https://github.com/lidless-labs/proxmox-mcp) | SSH to the hypervisor, then `pct exec` | An SSH credential with root or `pct exec` rights extends the impact of compromise to the host or all its containers. |
 | **proxmox-agent-gateway** | Read-only monitoring API plus direct SSH to each enrolled LXC | Gateway holds target keys. Linux ACLs restrict shell access and an optional broker handles privileged work. |
+
+## What can the AI really read?
+
+After connecting a container and then once a day, the gateway checks this by itself, with the rights of the AI but without the AI. It looks for readable passwords and private keys, photos, documents, databases, backups, passwords in command lines and access to Docker. It reports only the kind, the folder and a number. The page **AI access** shows it for all containers and can start the check at once. The page of a container shows the details, with the command for locking or a button for what is intended. The AI only learns which kinds were found, not where.
+
+A result without findings is no guarantee. The check knows typical places and file names, looks only at a part of very large folders, does not search all of `/etc`, and does not test whether a local service answers without a login. An approved root command can still read everything.

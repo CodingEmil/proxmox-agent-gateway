@@ -153,6 +153,10 @@ class Container:
         """Start a signed job."""
         return self.broker(verb="start", job=job, request_id=job_id, approval=self.sign(job, job_id, expires_in))
 
+    def changed(self, action: dict, job_id: str) -> dict:
+        """A signed change that is done at once, with a given id."""
+        return self.broker(**action, request_id=job_id, approval=self.sign(action, job_id, 300))
+
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
@@ -418,6 +422,68 @@ def check_root_commands(c: Container) -> None:
     c.root("rm -r /srv/demo")
 
 
+def check_file_edit(c: Container) -> None:
+    """Change a file with a signature, take it back, and refuse links, locked folders and protected places."""
+    c.enroll("--ops", "--protect", "/srv/private")
+    c.root("printf 'workers: 8\\n' > /etc/demo.conf; chmod 640 /etc/demo.conf; chown root:adm /etc/demo.conf; ln -sf /etc/shadow /etc/demo-link; install -d -m 777 /srv/writable; echo a > /srv/writable/f")
+    assert c.ai("touch /srv/writable/x").returncode == 0, "test setup: ai-ops must be able to write here"
+    edit = {"verb": "file-edit", "path": "/etc/demo.conf", "old": "workers: 8", "new": "workers: 2"}
+    assert c.broker(**edit, request_id="c1" * 8)["error"] == "policy_denied", "change without signature"
+    # ai-ops cannot read this file, so the preview says nothing about it
+    assert c.broker(**{**edit, "verb": "plan-file-edit", "old": "guess"}) .get("checked") is False
+    res = c.changed(edit, "c1" * 8)
+    assert res["undo"] is True and c.root("cat /etc/demo.conf; stat -c '%a %U:%G' /etc/demo.conf").stdout == "workers: 2\n640 root:adm\n", res
+    assert "error" in c.changed(edit, "c1" * 8), "approval used twice"
+    c.changed({"verb": "file-undo", "edit": "c1" * 8}, "c2" * 8)
+    assert c.root("cat /etc/demo.conf").stdout == "workers: 8\n"
+    for i, path in enumerate(("/etc/demo-link", "/etc/shadow", "/srv/private/f", "/etc/ct-ops-broker/config.json", "/srv/writable/f")):
+        res = c.changed({**edit, "path": path, "old": "a", "new": "b"}, f"f{i}" * 8)
+        assert "error" in res and "already exists" not in str(res), (path, res)
+    c.root("rm -rf /etc/demo.conf /etc/demo-link /srv/writable")
+
+
+def check_access(c: Container) -> None:
+    """The gateway sees what ai-ops can read, and nothing in locked folders."""
+    loader = importlib.machinery.SourceFileLoader("pve_mcp_access", str(ROOT / "pve-mcp"))
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader("pve_mcp_access", loader))
+    loader.exec_module(cli)
+    c.root("mkdir -p /srv/pictures /srv/secret-pictures /opt/tool /var/backups; for i in 1 2 3 4 5 6; do head -c 20000 /dev/zero > /srv/pictures/$i.jpg; done; cp /srv/pictures/* /srv/secret-pictures; "
+           "echo DB_PASSWORD=hunter2secret > /opt/tool/.env; head -c 20000 /dev/zero > /var/backups/all.sql; chmod 644 /opt/tool/.env /var/backups/all.sql; "
+           "printf '[Service]\\nExecStart=/bin/sleep 900\\nEnvironment=API_TOKEN=abc12345\\n' > /etc/systemd/system/demo-secret.service; "
+           "setsid python3 -c 'import time; time.sleep(60)' --password=hunter2secret >/dev/null 2>&1 </dev/null &")
+    c.enroll("--ops", "--protect", "/srv/private", "--protect", "/srv/secret-pictures")
+    p = c.ssh("ai", "ai-ops", "python3 -I - 0", stdin=cli.ACCESS_PY)
+    assert p.returncode == 0 and "hunter2" not in p.stdout, p
+    found = {(f["kind"], f["path"]) for f in cli.access_found(p.stdout)["found"]}
+    want = {("media", "/srv/pictures"), ("secret", "/opt/tool"), ("backup", "/var/backups"), ("secret", "/etc/systemd/system"), ("cmdline", "python3")}
+    assert want <= found and not any("secret-pictures" in path or "/srv/private" in path for _, path in found), found
+    c.root("pkill -f hunter2secret; rm -r /srv/pictures /srv/secret-pictures /opt/tool /var/backups/all.sql /etc/systemd/system/demo-secret.service", check=False)
+
+
+def check_services(c: Container) -> None:
+    c.enroll("--ops", "--protect", "/srv/private")
+    c.root("systemd-run --unit demo-broken /bin/false; sleep 1", check=False)
+    res = c.broker(verb="health")
+    assert "demo-broken.service" in res["failed_units"] and type(res["oom_kills"]) is int and "error" not in res, res
+    c.root("systemctl reset-failed")
+    # The cleanup after a command kills the session manager of ai-ops. Without our setting that looks like a crash, with it not.
+    unit, conf = "user@49150.service", "/etc/systemd/system/user@49150.service.d/ai-ops.conf"
+    c.root(f"mv {conf} /root/ai-ops.conf; systemctl daemon-reload")
+    c.ai("sleep 1")
+    wait_for(lambda: unit in c.broker(verb="health")["failed_units"], "test setup: session manager counts as crashed", 15)
+    c.root(f"mv /root/ai-ops.conf {conf}; systemctl daemon-reload; systemctl reset-failed")
+    c.ai("sleep 1")
+    wait_for(lambda: c.root(f"systemctl is-active {unit}", check=False).stdout.strip() in ("inactive", "failed"), "session manager ended", 15)
+    assert c.broker(verb="health")["failed_units"] == []
+    c.root("printf '[Service]\\nExecStart=/bin/sleep 900\\n[Install]\\nWantedBy=multi-user.target\\n' > /etc/systemd/system/demo-sleep.service; systemctl daemon-reload")
+    for i, (action, state, boot) in enumerate((("enable", "active", "enabled"), ("stop", "inactive", "enabled"), ("start", "active", "enabled"), ("disable", "inactive", "disabled"))):
+        res = c.changed({"verb": "service", "service": "demo-sleep", "action": action}, f"e{i}" * 8)
+        assert res["healthy"] and res["active_state"] == state and res["at_boot"] == boot, res
+    assert "error" in c.changed({"verb": "service", "service": "ssh", "action": "stop"}, "e9" * 8), "ssh is protected"
+    assert "protected" in c.broker(verb="plan-service", service="ssh")["detail"] and c.broker(verb="plan-service", service="demo-sleep")["service"] == "demo-sleep.service"
+    c.root("rm /etc/systemd/system/demo-sleep.service; systemctl daemon-reload")
+
+
 def check_upgrade(c: Container) -> None:
     """`pve-mcp upgrade` replaces the broker through the broker and keeps the rights."""
     c.root("mkdir -p /srv/gone")
@@ -447,13 +513,14 @@ def check_remote_uninstall(c: Container) -> None:
     files = {f: base64.b64encode(zlib.compress((ROOT / f).read_bytes())).decode() for f in ("enroll-ct.sh", "ct-ops-broker")}
     job = {"verb": "upgrade", "files": files, "args": ["--uninstall", "--unprotect", "/srv/private"]}
     assert "error" in c.broker(verb="start", job=job, request_id="d1" * 8), "uninstall without signature"
-    assert c.approved(job, "d1" * 8).get("state") == "running"
+    res = c.approved(job, "d1" * 8)
+    assert res.get("state") == "running", res
     wait_for(lambda: c.ssh("broker", "ai-broker", stdin="{}\n").returncode == 255, "the broker removes itself")
     wait_for(lambda: c.root("getent passwd ai-ops ai-broker; ls -d /etc/ct-ops-broker /usr/local/sbin/ct-ops-broker 2>/dev/null",
                             check=False).stdout == "", "nothing left")
     wait_for(lambda: c.root("systemctl list-units --no-legend 'ct-ops-job-*'").stdout == "", "job ended")
     assert "49150" not in c.root("getfacl -pn /srv/private /var/log/journal/.. 2>/dev/null").stdout, "lock left behind"
-    assert not c.root("ls -d /var/lib/ct-ops-broker 2>/dev/null", check=False).stdout, "files left behind"
+    assert not c.root("ls -d /var/lib/ct-ops-broker /etc/systemd/system/user@49150.service.d 2>/dev/null", check=False).stdout, "files left behind"
     c.enroll("--ops", "--protect", "/srv/private", "--allow-journal")  # connected again for the next checks
 
 
@@ -522,7 +589,7 @@ def check_downgrade_and_uninstall(c: Container) -> None:
 
 
 CHECKS = [check_unprivileged, check_home_locked, check_process_cleanup, check_ops, check_restart, check_disk_usage,
-          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands, check_upgrade, check_remote_uninstall,
+          check_cleanup, check_repair, check_compose_data_folders, check_jobs, check_app_detection, check_app_update, check_root_commands, check_file_edit, check_access, check_services, check_upgrade, check_remote_uninstall,
           check_network_guard, check_fixed_actions_only, check_deny_logs_again, check_downgrade_and_uninstall]
 
 

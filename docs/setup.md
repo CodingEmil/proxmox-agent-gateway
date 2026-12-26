@@ -16,6 +16,7 @@ The script asks for language, container number, storage and network, then does t
 - installs the gateway in it with new keys and a TLS certificate
 - creates the user `ai-agent@pve` with a token that can only read (`PVEAuditor`)
 - checks everything with `pve-mcp doctor`
+- proposes a free, fixed IP address
 - asks whether the AI may request to start, stop and resize guests, and creates a separate token for that
 - sets up the website and prints its address and password
 - lets you tick the containers the AI may enter and connects them one after another, without pasting keys
@@ -24,11 +25,19 @@ The list shows running, unprivileged Debian and Ubuntu containers on this host. 
 
 On the host it leaves only the container, its Debian template, the API users and a role. If a step fails, it removes the token and offers to delete the unfinished container.
 
-Give the gateway a fixed IP address, because its certificate and keys are tied to it. The certificate is valid for ten years. For a new address, install a new gateway.
+Give the gateway a fixed IP address, because its certificate and keys are tied to it. The certificate is valid for ten years. [Change the address](#change-the-address) later with `pve-mcp change-ip`.
 
 Every device in your home network can reach the gateway, a long random password protects it. Never forward its ports to the internet. To let in only some computers, set `MCP_ALLOWED_CLIENTS` in `/etc/proxmox-mcp/env` to their addresses and run `systemctl restart proxmox-mcp`.
 
 At the end the script prints the address and password of the website. There you [connect your AI client](#connect-your-ai-client).
+
+### Connect more containers later
+
+Paste this into the **Proxmox host shell**. Without a number it shows a list to tick, with numbers it starts right away:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/CodingEmil/proxmox-agent-gateway/master/install.sh)" bash add 121
+```
 
 ### Uninstall, or try a local checkout
 
@@ -74,12 +83,12 @@ install -d -m 0755 /etc/proxmox-mcp /opt/proxmox-mcp
 python3 -m venv /opt/proxmox-mcp
 /opt/proxmox-mcp/bin/pip install 'mcp>=1,<2' uvicorn
 install -d -m 0755 /opt/proxmox-mcp/web
-install -m 0644 server.py web.py guests.py connect.py /opt/proxmox-mcp/
+install -m 0644 server.py watch.py web.py guests.py connect.py /opt/proxmox-mcp/
 install -m 0644 web/* /opt/proxmox-mcp/web/
 install -m 0755 enroll-ct.sh ct-ops-broker /opt/proxmox-mcp/
 install -m 0755 pve-mcp proxmox-mcp-filter /usr/local/sbin/
 ln -sf /usr/local/sbin/pve-mcp /usr/bin/pve-mcp   # `pct enter` has no /usr/local/sbin in PATH
-install -m 0644 proxmox-mcp.service proxmox-mcp-web.service proxmox-mcp-check.service proxmox-mcp-check.timer /etc/systemd/system/
+install -m 0644 proxmox-mcp.service proxmox-mcp-web.service proxmox-mcp-check.service proxmox-mcp-check.timer proxmox-mcp-check.path /etc/systemd/system/
 install -m 0640 env.example /etc/proxmox-mcp/env
 # Show the container overview in every new root shell
 grep -qs 'pve-mcp status' /root/.bashrc || echo '[[ $- == *i* ]] && timeout --foreground 10 pve-mcp status' >> /root/.bashrc
@@ -134,7 +143,7 @@ If Proxmox uses its own certificate, for example from Let's Encrypt, put the CA 
 ```bash
 systemctl daemon-reload
 pve-mcp web-password    # sets up the website and prints its password
-systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer
+systemctl enable --now proxmox-mcp.service proxmox-mcp-check.timer proxmox-mcp-check.path
 pve-mcp doctor
 ```
 
@@ -144,7 +153,9 @@ pve-mcp doctor
 
 Open the website of the gateway and click **Connect AI**. The installer prints the address and the password.
 
-Choose **Copy prompt** and paste it into your trusted AI agent. The prompt asks the agent to configure the MCP server and trust the gateway certificate. The preview hides the access password. The copied prompt contains it, so keep it private.
+Give the AI a name and choose **Create access**. Then copy the prompt and paste it into your trusted AI agent. It asks the agent to configure the MCP server and to trust the gateway certificate. The key inside is shown only this once, the website keeps only a hash of it.
+
+Every AI program gets an access of its own. The website shows when it was last active, and you can block each one. With **May only monitor** an AI sees status, logs and metrics, but cannot run commands or ask for changes. From the second one on, a key that may change things needs your password. The history names the AI that has asked for something.
 
 Then ask your AI: *Which containers are running on my Proxmox?* Monitoring now works for the whole cluster. For work inside a container, connect it as described below.
 
@@ -157,7 +168,11 @@ Then ask your AI: *Which containers are running on my Proxmox?* Monitoring now w
 | Header | `Authorization: Bearer <contents of /etc/proxmox-mcp/bearer>` |
 | Trust | `/etc/proxmox-mcp/mcp-ca.crt` |
 
+This is the shared key of the gateway. Programs that were connected before every AI had a key of its own use it as well. Once nobody needs it any more, block it on the website under **Connect AI**.
+
 ## Connect a container
+
+From the Proxmox host it is [one command without pasting keys](#connect-more-containers-later). For containers on other cluster nodes, run this on the gateway:
 
 ```bash
 pve-mcp add
@@ -175,7 +190,7 @@ The container must be an unprivileged Debian or Ubuntu LXC with `openssh-server`
 - **File endings** are counted to recognize photos, documents or databases. No file is opened, and no file name leaves the container.
 - **Storage** mounted from the host or a NAS. If it cannot be locked inside the container, the wizard proposes `Fixed actions only`.
 
-The gateway checks once a day whether new folders have appeared that nobody has decided on. `pve-mcp status` then tells you to run `pve-mcp add` again.
+The gateway checks once a day whether new folders have appeared that nobody has decided on. The website and `pve-mcp status` then tell you to run `pve-mcp add` again.
 
 The wizard also asks whether the AI may read the logs of this container. Choose `No` if they contain credentials or private data. To change or unlock something later, run the wizard again for the same container.
 
@@ -238,6 +253,8 @@ pve-mcp upgrade
 
 It shows what is new, updates the gateway and then every connected container with maintenance rights. Your rights, locked folders and keys stay as they are. If the new version does not start, the old one comes back by itself. `pve-mcp upgrade --check` only looks.
 
+It installs the newest [release](https://github.com/CodingEmil/proxmox-agent-gateway/releases). As long as there is none, it follows the branch `master`. `--ref master` always follows the branch, `--ref release` goes back to releases. Once a day the gateway asks GitHub whether there is something new and shows it on the website. `MCP_UPDATE_CHECK=off` in `/etc/proxmox-mcp/env` turns that off.
+
 Containers with `Diagnosis` have no maintenance access, so nothing can update them from outside. The command lists them, run `pve-mcp add` there once. `pve-mcp doctor` also shows containers that are not up to date.
 
 ### Your gateway does not know the command yet
@@ -249,6 +266,16 @@ python3 -c "import urllib.request as u; exec(u.urlopen('https://raw.githubuserco
 ```
 
 It also sets up the website and prints its password. After that, run `pve-mcp add` once for each connected container. From then on `pve-mcp upgrade` does everything.
+
+## Change the address
+
+The certificate, the containers and the AI programs all depend on the IP address of the gateway. To change it, run this on the gateway **before** you change the address in Proxmox:
+
+```bash
+pve-mcp change-ip 192.0.2.60
+```
+
+It makes a new certificate and tells containers with maintenance rights the new address. Then set the address in Proxmox and restart the gateway container. Every AI program needs a new access from the website, and containers with `Diagnosis` have to be [connected again](#connect-more-containers-later). If the address has already changed, `pve-mcp change-ip` without a number uses the current one. Then all containers have to be connected again.
 
 ## All commands
 
@@ -264,7 +291,9 @@ It also sets up the website and prints its password. After that, run `pve-mcp ad
 | `pve-mcp client-config` | Show where to connect an AI client, and the settings for doing it by hand |
 | `pve-mcp upgrade` | Update the gateway and all connected containers (`--check` only looks) |
 | `pve-mcp web-password` | Set up the website or give it a new password (`--ask` to choose it yourself) |
-| `pve-mcp guest-control` | Let the AI ask to start, stop and resize containers and VMs, and make snapshots before changes (`--remove` turns it off) |
+| `pve-mcp guest-control` | Let the AI ask to start, stop and resize containers and VMs, and make snapshots before changes (`--remove` turns it off). `--add backup --storage NAME`, `--add disk --storage NAME`, `--add vm`, `--add options` and `--add create --storage NAME` show how to allow backups, larger disks, work in VMs, the start at boot and new containers |
+| `pve-mcp host-logs` | Let the AI read the journal of the Proxmox host (`--remove` turns it off) |
+| `pve-mcp change-ip [IP]` | Give the gateway a new address |
 | `pve-mcp language en` | Change the language of the command line (`en` or `de`) |
 | `pve-mcp token-help` | Print the commands for Proxmox tokens with minimal rights |
 | `pve-mcp pbs-init` | Connect a Proxmox Backup Server (optional, read-only) |
