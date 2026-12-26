@@ -237,6 +237,9 @@ details:has(.profiles) > summary { font-size: var(--text-sm); font-weight: 500; 
 .comparison .new { border-color: var(--success); }
 .title-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; }
 .title-row > p { flex: 1 1 14rem; }
+.title-row.top { align-items: flex-start; }
+.check-now { display: grid; gap: .35rem; justify-items: end; }
+@media (max-width: 640px) { .check-now { justify-items: start; } }
 .task { display: flex; align-items: center; gap: .625rem; padding: .625rem 1rem; color: inherit; text-decoration: none; }
 .task span { flex: 1; }
 .task svg { color: var(--muted); }

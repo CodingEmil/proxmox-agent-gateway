@@ -596,7 +596,9 @@ function appsBox() {
 const task = (key) => copyButton(t(key), "copyTask");
 function problemsPage() {
   const open = data.problems.filter((p) => !p.ignored), ignored = data.problems.filter((p) => p.ignored), own = healthRows();
-  return [heading(t("problems"), t("problemsLead")),
+  return [h("div", { class: "title-row top" }, heading(t("problems"), t("problemsLead")),
+    h("div", { class: "check-now" }, button([icon("restart"), h("span", {}, t(data.checking ? "checkingNow" : "checkNow"))], (e) => attempt(e, () => api("/api/check", {})), "", { "data-key": "check-now", disabled: data.checking }),
+      h("p", { class: "muted small" }, data.watched ? t("checkedAt", { time: moment(data.watched) }) : t("notChecked")))),
     serious().length > 0 && h("div", { class: "group row section" }, h("h2", {}, t("letAi")), h("p", { class: "muted" }, t("letAiText")), h("div", {}, task("task_solve"))),
     ["critical", "warning", "info"].map((level) => {
       const items = open.filter((p) => p.level === level);
@@ -604,8 +606,6 @@ function problemsPage() {
     }),
     own.length > 0 && section(t("health"), h("div", { class: "group" }, own)),
     !open.length && !own.length && data.watched && empty("shield", t("noProblems")),
-    h("div", { class: "title-row section" }, h("p", { class: "muted small" }, data.watched ? t("checkedAt", { time: moment(data.watched) }) : t("notChecked")),
-      button(t(data.checking ? "checkingNow" : "checkNow"), (e) => attempt(e, () => api("/api/check", {})), "small-button", { "data-key": "check-now", disabled: data.checking })),
     // Most guests have no notes: the AI does not know this server yet
     data.ai_seen && Object.keys(data.noted).length < (data.containers.length + data.guests.length) / 2 && h("div", { class: "group row section" }, h("h2", {}, t("takeover")), h("p", { class: "muted" }, t("takeoverText")), h("div", {}, task("task_takeover"))),
     appsBox(),
