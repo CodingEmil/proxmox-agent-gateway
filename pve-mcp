@@ -1923,6 +1923,16 @@ def guest_token_problem(full_token: str) -> str | None:
     return None
 
 
+def extra_rights(perms: dict) -> list[str]:
+    """What the admin has allowed beyond the basics, in words."""
+    have = {p for privs in perms.values() for p in privs}
+    names = {"VM.Backup": L("Backups starten", "start backups"), "VM.Config.Disk": L("Festplatten vergrößern", "enlarge disks"), "VM.GuestAgent.Unrestricted": L("Befehle in VMs", "commands in VMs"),
+             "VM.Monitor": L("Befehle in VMs", "commands in VMs"), "VM.Allocate": L("Container anlegen", "create containers"), "VM.Config.Options": L("Autostart ändern", "change the start at boot")}
+    if "VM.Allocate" in have:  # this role brings some of the other rights along, but only for its own pool
+        have = {p for path, privs in perms.items() if not path.startswith("/pool/") for p in privs} | {"VM.Allocate"}
+    return [text for priv, text in names.items() if priv in have]
+
+
 def ensure_guest_token_file() -> None:
     """The website service needs the file, empty means not set up."""
     if not (CONFIG_DIR / "guest_token").exists():
@@ -2724,8 +2734,9 @@ def doctor_checks() -> list[dict]:
     guest_file = CONFIG_DIR / "guest_token"
     if guest_file.is_file() and (guest_token := guest_file.read_text().strip()):
         problem = guest_token_problem(guest_token)
+        more = [] if problem else extra_rights(pve_get("access/permissions", guest_token))
         add_check("guest_control", "FAIL" if problem else "OK", problem or L("Token darf nur Start, Stopp, RAM, CPU und Snapshots",
-            "the token can only start, stop, set memory and CPU, and make snapshots"))
+            "the token can only start, stop, set memory and CPU, and make snapshots") + (L(", von dir erlaubt: ", ", allowed by you: ") + ", ".join(more) if more else ""))
     else:
         add_check("guest_control", "OK", L("nicht eingerichtet (optional: pve-mcp guest-control)",
             "not set up (optional: pve-mcp guest-control)"))
@@ -3275,6 +3286,9 @@ def selftest() -> int:
         for typed, default, want in ((["\x1b[200~j\x1b[201~"], True, True), (["\x1b[Aj"], True, True), (["?", "n"], True, False), (["x"] * 3, True, False), ([""], False, False), ([""], True, True)):
             with mock.patch("builtins.input", side_effect=typed), contextlib.redirect_stdout(io.StringIO()):
                 assert ask("", default) is want, (typed, default)
+        basic = {p: 1 for p in GUEST_PRIVS}
+        assert extra_rights({"/vms": basic}) == [] and len(extra_rights({"/vms": {**basic, "VM.Backup": 1}, "/storage/x": {"Datastore.AllocateSpace": 1}})) == 1
+        assert len(extra_rights({"/vms": basic, "/pool/ai": {p: 1 for p in GUEST_EXTRAS["create"][1]}})) == 1
         # A role on /nodes replaces the read rights from /
         assert hidden_nodes({"/": {"Sys.Audit": 1}, "/nodes": {"Sys.Syslog": 1}}) and hidden_nodes({"/nodes/pve": {"Sys.Syslog": 1}})
         assert not hidden_nodes({"/": {"Sys.Audit": 1}, "/nodes": {p: 1 for p in HOST_LOG_PRIVS.split()}, "/vms": {"VM.Audit": 1}})
