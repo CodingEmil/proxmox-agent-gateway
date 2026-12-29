@@ -33,7 +33,7 @@ Open `https://<GATEWAY_IP>:8444` on your computer or phone. The installer prints
 | Commands in a VM | never | always ask |
 | Create a container | always ask | never |
 
-You set this under **Default rules** for all guests, or for a single one. Root commands, file changes, going back to a snapshot and commands in VMs are never automatic, and each one needs your password again. In containers with `Fixed actions only` root commands and file changes are off.
+You set this under **Default rules** for all guests, or for a single one. Root commands, file changes, going back to a snapshot and commands in VMs are never automatic, and each one needs your password again. In containers with `Fixed actions only` root commands and file changes are off, unless you turn them on for that container. Such a rule also survives connecting it again.
 
 - **Allow for 1 hour:** next to a request you can stop the questions for this kind of action in this guest for an hour. That needs your password, and you can end it at any time.
 - **Deny with a reason:** the AI reads what you write and can try something that fits.

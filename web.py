@@ -54,7 +54,7 @@ MAX_PENDING = 30
 KEEP_REQUESTS = 3000
 KEEP_OUTPUT = 100             # newest requests that keep their full output
 SHORT_OUTPUT = 2000
-KEEP_EVENTS = 3000            # for reads and for everything else each, so that reads never push out a decision
+KEEP_EVENTS = 3000            # of each kind, so that reads and refusals never push out a decision
 PAGE = 200
 LOOP_SECONDS, LOOP_SAME = 600, 5      # the same automatic action again and again: ask
 BUSY_SECONDS, BUSY_ACTIONS = 3600, 40  # many automatic actions in one guest: ask
@@ -183,7 +183,7 @@ def event_kind(verb: str) -> str:
     """What an entry of the history is about, so that the page can filter it."""
     if verb == "login":
         return "login"
-    if verb in ("rule", "grant", "client", "plan", "freeze", "unfreeze"):
+    if verb in ("rule", "grant", "client", "plan", "freeze", "unfreeze", "allowed", "denied"):
         return "decision"
     if verb.startswith("denied:") or verb == "snapshot-left":
         return "refused"
@@ -503,8 +503,7 @@ class Store:
         text = json.dumps(detail)
         self.db.execute("INSERT INTO events (ts, verb, vmid, ok, detail, kind) VALUES (?,?,?,?,?,?)",
                         (time.time(), verb[:60], vmid, int(ok), text if len(text) <= 4000 else "{}", kind))
-        same = "kind='read'" if kind == "read" else "kind<>'read'"
-        self.db.execute(f"DELETE FROM events WHERE {same} AND n <= (SELECT n FROM events WHERE {same} ORDER BY n DESC LIMIT 1 OFFSET ?)", (KEEP_EVENTS,))
+        self.db.execute("DELETE FROM events WHERE kind=? AND n <= (SELECT n FROM events WHERE kind=? ORDER BY n DESC LIMIT 1 OFFSET ?)", (kind, kind, KEEP_EVENTS))
 
     def history(self, view: str, vmid: int | None = None, days: int = 0, text: str = "", before: float = 0) -> dict:
         """One page, newest first. Requests and events in one list, a change is one entry."""
@@ -603,7 +602,7 @@ class Store:
     # ---- Tests of backups ----
 
     async def run_test(self, row: dict) -> dict:
-        if self.db.execute("SELECT count(*) FROM requests WHERE state='running' AND action LIKE '%guest-test-backup%'").fetchone()[0] > 1:
+        if self.db.execute("SELECT count(*) FROM requests WHERE state='running' AND json_extract(action, '$.verb')='guest-test-backup'").fetchone()[0] > 1:
             raise RuntimeError("Another backup is being tested, please wait")
         copy, mark = await self.guests.next_id(), f"gateway-test-{row['id']}"
         # Written down first: a copy that survives a restart is deleted later
@@ -626,7 +625,7 @@ class Store:
 
     async def delete_old_copies(self) -> None:
         rows = self.db.execute("SELECT * FROM copies").fetchall()
-        if not rows or self.db.execute("SELECT 1 FROM requests WHERE state='running' AND action LIKE '%guest-test-backup%'").fetchone():
+        if not rows or self.db.execute("SELECT 1 FROM requests WHERE state='running' AND json_extract(action, '$.verb')='guest-test-backup'").fetchone():
             return
         await self.guests.refresh(force=True)
         for row in rows:
@@ -1080,11 +1079,14 @@ async def socket_reply(store: Store, req: dict) -> dict:
             raise ValueError("The admin has not allowed access to this VM")
         return {"info": await store.guests.vm_info(vmid)}
     if op == "event":
+        verb = str(req.get("verb"))
+        if event_kind(verb) not in ("read", "refused") or verb == "snapshot-left":
+            raise ValueError("Unknown event")
         # The request already is the entry for this change
         if isinstance(req.get("request_id"), str) and store.db.execute("SELECT 1 FROM requests WHERE id=?", (req["request_id"],)).fetchone() \
-                or str(req.get("verb")).startswith("ask:"):
+                or verb.startswith("ask:"):
             return {}
-        store.event(str(req.get("verb")), req.get("vmid") if type(req.get("vmid")) is int else None, bool(req.get("ok")),
+        store.event(verb, req.get("vmid") if type(req.get("vmid")) is int else None, bool(req.get("ok")),
                     req.get("detail") if isinstance(req.get("detail"), dict) else {})
         return {}
     if op == "finish":
@@ -1252,7 +1254,7 @@ def create_app(store: Store, sessions: Sessions) -> Starlette:
             "containers": containers, "guests": others, "guest_control": store.guests.configured, "guest_problem": store.guests.problem,
             "ai_seen": store.ai_seen(), "clients": store.clients(), "defaults": store.rules(DEFAULTS), "features": store.guests.features,
             "shared": {"on": not store.setting("shared_off"), "seen": int(store.setting("shared_seen") or 0) or None},
-            "gateway": GATEWAY_VMID or store.guests.gateway or None, "health": (health := read_health()), "access_checking": access_checking(health), "accepted": sorted(k for k in store.ignored() if k.startswith("access:")), "grantable": [c for c, v in CATEGORIES.items() if "auto" in v[1]],
+            "gateway": store.guests.gateway or GATEWAY_VMID or None, "health": (health := read_health()), "access_checking": access_checking(health), "accepted": sorted(k for k in store.ignored() if k.startswith("access:")), "grantable": [c for c, v in CATEGORIES.items() if "auto" in v[1]],
             "with_password": WITH_PASSWORD,
             "choices": {**{c: list(v[1]) for c, v in CATEGORIES.items()}, "snapshot": SNAPSHOT_MODES},
             "notify": {"topic": store.setting("topic"), "server": NTFY_SERVER, "problem": store.push_problem, "quiet": store.setting("problems_quiet") == "1"} if store.setting("topic") else None,

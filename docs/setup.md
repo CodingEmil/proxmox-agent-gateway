@@ -118,7 +118,24 @@ GATEWAY_IP=192.0.2.157
 )
 ```
 
-The gateway certificate is valid for 820 days. Clients trust `mcp-ca.crt`, so a later certificate from the same CA needs no change on the clients.
+The gateway certificate is valid for 820 days. Clients trust `mcp-ca.crt`, so a later certificate from the same CA needs no change on the clients. To renew only `server.crt` with the existing `mcp-ca.key` (keeping `bearer` and SSH keys; if `mcp-ca.key` was not kept, run the CA command above first and trust the new `mcp-ca.crt` on your clients):
+
+```bash
+GATEWAY_IP=192.0.2.157
+(
+  set -e
+  cd /etc/proxmox-mcp
+  umask 077
+  trap 'rm -f server.csr server.ext server.crt.new' EXIT
+  openssl req -new -key server.key -subj "/CN=proxmox-mcp" -out server.csr
+  printf 'subjectAltName=IP:%s,IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\n' "$GATEWAY_IP" > server.ext
+  openssl x509 -req -in server.csr -CA mcp-ca.crt -CAkey mcp-ca.key -CAcreateserial -days 820 \
+    -extfile server.ext -out server.crt.new
+  chmod 0644 server.crt.new
+  mv server.crt.new server.crt
+  systemctl restart proxmox-mcp.service proxmox-mcp-web.service
+)
+```
 
 #### 4. Enter your settings
 

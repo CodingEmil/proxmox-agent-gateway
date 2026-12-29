@@ -126,6 +126,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   remove_broker
   remove_firewall
   rm -rf /usr/local/sbin/ai-ops-exec /etc/security/limits.d/ai-ops.conf /etc/systemd/logind.conf.d/ai-ops.conf
+  systemctl kill -s HUP systemd-logind.service 2>/dev/null || true
   for unit_dir in /etc/systemd/system/user@*.service.d; do
     [[ ! -f "$unit_dir/ai-ops.conf" ]] || { rm -f "$unit_dir/ai-ops.conf"; rmdir --ignore-fail-on-non-empty "$unit_dir"; }
   done
@@ -151,15 +152,15 @@ if [[ -z "$MCP_IP" || -z "$AI_PUBKEY" ]]; then
 fi
 
 banner "$(L "Container-Einrichtung" "Set up the container")"
-msg_info "$(L "Prüfe Pakete (openssh-server, acl, procps) ..." "Checking packages (openssh-server, acl, procps) ...")"
+msg_info "$(L "Prüfe Pakete (openssh-server, acl, procps, python3) ..." "Checking packages (openssh-server, acl, procps, python3) ...")"
 MISSING=()
 command -v sshd >/dev/null 2>&1 || MISSING+=(openssh-server)
 command -v setfacl >/dev/null 2>&1 || MISSING+=(acl)
 command -v pkill >/dev/null 2>&1 || MISSING+=(procps)
+command -v python3 >/dev/null 2>&1 || MISSING+=(python3)
 if [[ "$NO_SHELL" -eq 0 ]]; then command -v nft >/dev/null 2>&1 || MISSING+=(nftables); fi
 if [[ "$ENABLE_OPS" -eq 1 ]]; then
   command -v sudo >/dev/null 2>&1 || MISSING+=(sudo)
-  command -v python3 >/dev/null 2>&1 || MISSING+=(python3)
 fi
 if [[ ${#MISSING[@]} -gt 0 ]]; then
   apt-get update -qq
@@ -219,6 +220,7 @@ KillUserProcesses=yes
 KillOnlyUsers=ai-ops
 EOF
 chmod 0644 /etc/systemd/logind.conf.d/ai-ops.conf
+systemctl kill -s HUP systemd-logind.service 2>/dev/null || true  # reads the new file, also on Debian 12 (no reload there)
 msg_ok "$(L "Limits und logind-Konfiguration gesetzt" "Limits and logind configuration are set")"
 
 msg_info "$(L "Installiere Forced-Command-Wrapper /usr/local/sbin/ai-ops-exec ..." "Installing the forced-command wrapper /usr/local/sbin/ai-ops-exec ...")"
@@ -250,8 +252,16 @@ in_connection() {
   done
   return 1
 }
-for p in $(pgrep -u ai-ops 2>/dev/null); do
-  in_connection "$p" || kill -KILL "$p" 2>/dev/null || true
+# Walk /proc without forking (pgrep would fail if the command hit ulimit -u 64); repeat against active forkers.
+for _ in {1..20}; do
+  left=0
+  for d in /proc/[0-9]*; do
+    p="${d#/proc/}"
+    proc_info "$p"
+    [ "$uid" = "$UID" ] || continue
+    in_connection "$p" || { kill -KILL "$p" 2>/dev/null && left=1; }
+  done
+  [ "$left" = 0 ] && break
 done
 exit $rc
 EOF

@@ -17,6 +17,7 @@ from pathlib import Path
 HOST = os.environ.get("PVE_HOST", "")
 PORT = int(os.environ.get("PVE_PORT") or 8006)
 SERVER_NAME = os.environ.get("PVE_SERVER_HOSTNAME", "")
+GATEWAY_VMID = int(v) if (v := os.environ.get("MCP_GATEWAY_VMID", "").strip()).isdigit() else 0
 LIST_SECONDS = 15
 TASK_SECONDS = 300
 BACKUP_SECONDS = 12 * 3600
@@ -133,23 +134,24 @@ class Guests:
                                                  "status": plain(r.get("status") or "unknown", 20)}
                 if self.gateway is None and (macs := own_macs()):
                     self.gateway = await self.find_gateway(found, macs)
-                found.pop(self.gateway, None)  # the AI must not switch off its own guard
+                found.pop(self.gateway or GATEWAY_VMID, None)  # the AI must not switch off its own guard
                 self.known, self.problem = found, ""
                 if force or time.monotonic() - self.features_at >= FEATURE_SECONDS:
-                    self.features = await self.find_features(found)
+                    self.features = await self.find_features()
                     self.features_at = time.monotonic()
             except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 self.problem = plain(exc)
 
-    async def find_features(self, found: dict[int, dict]) -> dict:
+    async def find_features(self) -> dict:
         """What the token may do beyond the basics. The rights in Proxmox are the only switch."""
         perms = await self.api("GET", "access/permissions")
         perms = perms if isinstance(perms, dict) else {}
         guest_rights = {p for path, privs in perms.items() if path == "/" or path.startswith("/vms") for p in privs}
         storages = {path.split("/")[2] for path, privs in perms.items() if path.startswith("/storage/") and "Datastore.AllocateSpace" in privs}
+        nodes = sorted(str(n["node"]) for n in await self.api("GET", "nodes") or [] if n.get("status") == "online" and NODE_RE.fullmatch(str(n.get("node"))))
         backup: set[str] = set()
         if storages and "VM.Backup" in guest_rights:
-            for node in sorted({g["node"] for g in found.values()}):
+            for node in nodes:
                 try:
                     rows = await self.api("GET", f"nodes/{node}/storage?content=backup&enabled=1")
                 except RuntimeError:  # a node that is switched off
@@ -160,20 +162,27 @@ class Guests:
         create = None
         if pools and storages:
             bridges = sorted({path.split("/")[4] for path, privs in perms.items() if path.startswith("/sdn/zones/") and path.count("/") == 4 and "SDN.Use" in privs})
-            create = {"pool": pools[0], "bridges": bridges, "templates": [], "template_storages": [], "storages": [], "node": ""}
-            for node in sorted({g["node"] for g in found.values()}):  # the first one that is on and has everything
+            create = {"pool": pools[0], "bridges": bridges, "templates": [], "template_storages": [], "storages": [], "allowed": sorted(storages), "node": ""}
+            for node in nodes:  # the first one that is on and has everything
                 here: dict[str, list] = {"templates": [], "template_storages": [], "storages": []}
                 try:
                     for s in await self.api("GET", f"nodes/{node}/storage?enabled=1") or []:
+                        if s.get("active", 1) not in (1, "1"):
+                            continue
                         name, content = str(s.get("storage")), str(s.get("content") or "").split(",")
                         if name in storages and "rootdir" in content:
                             here["storages"].append(name)
                         if name in storages and "vztmpl" in content:
+                            try:
+                                rows = await self.api("GET", f"nodes/{node}/storage/{name}/content?content=vztmpl") or []
+                            except RuntimeError:
+                                continue
                             here["template_storages"].append(name)
-                            here["templates"] += [str(v.get("volid")) for v in await self.api("GET", f"nodes/{node}/storage/{name}/content?content=vztmpl") or []]
+                            here["templates"] += [str(v.get("volid")) for v in rows]
                 except RuntimeError:
                     continue
-                create |= {**here, "node": node}
+                if sum(map(bool, here.values())) > sum(bool(create[k]) for k in here):
+                    create |= {**here, "node": node}
                 if all(here.values()):
                     break
         return {"backup": sorted(backup), "options": "VM.Config.Options" in guest_rights, "create": create, "disk": "VM.Config.Disk" in guest_rights,
@@ -252,7 +261,7 @@ class Guests:
             return self.prepare_create(action)
         guest = self.known.get(vmid)
         if not guest:
-            raise ValueError("The gateway itself cannot be changed" if vmid == self.gateway else self.problem or f"There is no guest {vmid}")
+            raise ValueError("The gateway itself cannot be changed" if vmid and vmid == (self.gateway or GATEWAY_VMID) else self.problem or f"There is no guest {vmid}")
         context = {"name": guest["name"], "type": guest["type"], "status": guest["status"], "node": guest["node"]}
         if action["verb"] == "guest-power":
             if (action["action"] == "start") == (guest["status"] == "running"):
@@ -451,7 +460,7 @@ class Guests:
 
     async def prepare_test(self, vmid: int, guest: dict) -> dict:
         can = self.features["create"]
-        if not can or not can["storages"] or not self.features["backup"]:
+        if not can or not self.features["backup"]:
             raise ValueError("Testing backups is not set up. The admin can run `pve-mcp guest-control --add backup` and `--add create` on the gateway.")
         found = []
         for storage in self.features["backup"]:
@@ -465,8 +474,13 @@ class Guests:
         newest = max(found, key=lambda r: r["ctime"])
         config = await self.config(vmid)
         size = sum(size_gib(str(v)) or 0 for k, v in config.items() if DISK_RE.fullmatch(k) and "media=cdrom" not in str(v))
-        storage = can["storages"][0]
-        free = (await self.api("GET", f"nodes/{guest['node']}/storage/{storage}/status") or {}).get("avail")
+        content = "rootdir" if guest["type"] == "lxc" else "images"
+        rows = await self.api("GET", f"nodes/{guest['node']}/storage?enabled=1&content={content}") or []
+        place = max((r for r in rows if r.get("storage") in can["allowed"] and r.get("active", 1) in (1, "1")),
+                    key=lambda r: r.get("avail") or 0, default=None)
+        if not place:
+            raise ValueError(f"No allowed storage on {guest['node']} can hold a copy of guest {vmid}")
+        storage, free = str(place["storage"]), place.get("avail")
         if isinstance(free, (int, float)) and free / 1024 ** 3 < 1.2 * size:
             raise ValueError(f"The storage {storage} has not enough space for a copy of {size:g} GiB")
         return {"volid": str(newest["volid"]), "taken": newest["ctime"], "storage": storage, "pool": can["pool"], "size_gib": size}

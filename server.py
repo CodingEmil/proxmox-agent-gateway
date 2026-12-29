@@ -821,7 +821,7 @@ def get_host_services() -> list[dict]:
 
 @tool(RO_ANN)
 def get_disk_health() -> dict[str, Any]:
-    """Return physical disk SMART health/wearout and ZFS pool health per online node."""
+    """Return physical disk SMART health/wearout (remaining life %: 100 = new, 0 = worn out) and ZFS pool health per online node."""
     disk_keys = ("devpath", "type", "model", "size", "health", "wearout", "used", "gpt", "rpm")
     zfs_keys = ("name", "health", "size", "alloc", "free", "frag", "dedup")
     disks, zfs_pools, errors = [], [], []
@@ -1768,8 +1768,8 @@ def get_pbs_status() -> dict[str, Any]:
             health = str(d.get("health") or "")
             wear = _pbs_num(d.get("wearout"))
             bad_health = bool(health) and health.upper() not in ("PASSED", "OK", "UNKNOWN")
-            high_wear = wear is not None and wear >= 80
-            if bad_health or high_wear:
+            low_wear = wear is not None and wear <= 10
+            if bad_health or low_wear:
                 not_passed.append({
                     "devpath": sanitize_text(str(d.get("devpath") or ""), 64),
                     "model": sanitize_text(str(d.get("model") or ""), 64),
@@ -2522,7 +2522,7 @@ def cluster_health_check() -> str:
     return (
         "Run a read-only Proxmox cluster health check using ONLY read-only tools:\n"
         "1. Call get_node_health(), get_disk_health(), list_storage(), get_host_services(), recent_tasks(), get_backup_status(), and get_pbs_status().\n"
-        "2. Flag any storage or rootfs/RAM/Swap above 85%, any disk SMART health != PASSED or high wearout, any non-running host service, "
+        "2. Flag any storage or rootfs/RAM/Swap above 85%, any disk SMART health != PASSED or wearout of 10 or less (100 = new), any non-running host service, "
         "any pending host updates (if reported), and any failed tasks or uncovered guests.\n"
         "3. If get_pbs_status() returns configured=true, also flag PBS datastores > 80% or days_until_full < 30, failed PBS jobs/tasks, and PBS disk/ZFS issues (skip PBS if configured=false).\n"
         "4. For failed tasks with an upid, optionally inspect the tail via get_failed_task_log(node, upid) or get_pbs_task_log(upid).\n"

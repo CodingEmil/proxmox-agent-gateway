@@ -85,6 +85,16 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
               300: {"type": "qemu", "name": "homeassistant", "status": "stopped", "config": {"memory": "2048", "cores": 1, "digest": "d1"}},
               101: {"type": "qemu", "name": "on-another-node", "status": "unknown", "node": "offline", "config": {}},
               900: {"type": "qemu", "name": "template", "status": "stopped", "template": 1, "config": {}}}
+    nodes = [{"node": "pve", "status": "online"}, {"node": "offline", "status": "offline"}]
+    storages = {
+        "pve": [
+            {"storage": "backups", "content": "backup,vztmpl", "active": 1, "avail": 50 * 1024 ** 3},
+            {"storage": "local-lvm", "content": "rootdir", "active": 1, "avail": 50 * 1024 ** 3},
+            {"storage": "vm-store", "content": "images", "active": 1, "avail": 80 * 1024 ** 3},
+            {"storage": "not-allowed", "content": "backup,rootdir,vztmpl,images", "active": 1, "avail": 100 * 1024 ** 3},
+        ],
+    }
+    backups_for = {"105": [100, 300, 200]}
     writes: list[tuple] = []
     snapshots: dict[int, list] = {105: [], 121: []}
     fail_task = ""
@@ -106,30 +116,41 @@ class FakeProxmox(http.server.BaseHTTPRequestHandler):
             return self.answer({"data": None}, 401)
         if "/offline/" in path:
             return self.answer({"data": None}, 595, "No route to host")
+        if path == "nodes":
+            return self.answer({"data": self.nodes})
         if path == "cluster/resources?type=vm":
             return self.answer({"data": [{"vmid": v, "node": g.get("node", "pve"), **{k: x for k, x in g.items() if k not in ("config", "node", "no_snapshots")}} for v, g in self.guests.items()]})
         if path == "access/permissions":
             more = {"VM.Backup": 1, "VM.Config.Disk": 1, "VM.GuestAgent.Unrestricted": 1, "VM.Config.Options": 1} if self.extras else {}
             pool = {"/pool/ai": {"VM.Allocate": 1}, "/sdn/zones/localnetwork/vmbr0": {"SDN.Use": 1}} if self.create else {}
-            return self.answer({"data": {**pool, "/vms": {"VM.Audit": 1, **more}, **({"/storage/backups": {"Datastore.AllocateSpace": 1}, "/storage/local-lvm": {"Datastore.AllocateSpace": 1}} if self.extras else {})}})
+            return self.answer({"data": {**pool, "/vms": {"VM.Audit": 1, **more}, **({"/storage/backups": {"Datastore.AllocateSpace": 1}, "/storage/local-lvm": {"Datastore.AllocateSpace": 1}, "/storage/vm-store": {"Datastore.AllocateSpace": 1}, "/storage/broken-tpl": {"Datastore.AllocateSpace": 1}} if self.extras else {})}})
         parts = path.split("/")
-        if path == "nodes/pve/storage?content=backup&enabled=1":
-            return self.answer({"data": [{"storage": "backups"}, {"storage": "not-allowed"}]})
         if path == "cluster/nextid":
             return self.answer({"data": "131"})
-        if path == "nodes/pve/storage?enabled=1":
-            return self.answer({"data": [{"storage": "backups", "content": "backup,vztmpl"}, {"storage": "local-lvm", "content": "rootdir,images"}, {"storage": "not-allowed", "content": "rootdir,vztmpl"}]})
+        if parts[0] == "nodes" and len(parts) == 3 and parts[2].startswith("storage?"):
+            rows = self.storages.get(parts[1], [])
+            q = urllib.parse.parse_qs(parts[2].partition("?")[2])
+            if want := q.get("content", [""])[0]:
+                rows = [r for r in rows if want in str(r.get("content") or "").split(",")]
+            return self.answer({"data": rows})
+        if path == "nodes/pve/storage/broken-tpl/content?content=vztmpl":
+            return self.answer({"data": None}, 500, "Storage offline")
         if path == "nodes/pve/storage/backups/content?content=vztmpl":
             return self.answer({"data": [{"volid": "backups:vztmpl/debian-13.tar.zst"}]})
         if path == "nodes/pve/storage/backups/content?content=backup":
             return self.answer({"data": [{"volid": "backups:backup/a", "vmid": 105, "ctime": 100}, {"volid": "backups:backup/b", "vmid": 105, "ctime": 300, "size": 2 * 1024 ** 3}]})
         if parts[2] == "storage" and "content=backup&vmid=" in path:
-            taken = {"105": [100, 300, 200]}.get(path.rpartition("=")[2], [])
+            taken = self.backups_for.get(path.rpartition("=")[2], [])
             return self.answer({"data": [{"volid": f"backups:backup/x-{c}.tar.zst", "ctime": c} for c in taken]})
         if path == "nodes/pve/lxc" and "restore" in params:
             FakeProxmox.writes.append((self.command, path, params))
             if not self.fail_task:
                 self.guests[int(params["vmid"])] = {"type": "lxc", "name": "copy", "status": "stopped", "config": {"net0": "name=eth0,bridge=vmbr0,ip=dhcp"}, "broken": self.broken_copy}
+            return self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
+        if path == "nodes/pve/qemu" and "archive" in params:
+            FakeProxmox.writes.append((self.command, path, params))
+            if not self.fail_task:
+                self.guests[int(params["vmid"])] = {"type": "qemu", "name": "copy", "status": "stopped", "config": {"net0": "virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr0"}, "broken": self.broken_copy}
             return self.answer({"data": "UPID:pve:0:0:0:x:1:ai-control@pve!gw:"})
         if path == "nodes/pve/lxc":
             FakeProxmox.writes.append((self.command, path, params))
@@ -385,6 +406,8 @@ def test_root(b: Browser) -> None:
     # The socket that the MCP server uses offers no way to answer a request or to change a rule
     for op in ("decide", "allow", "rule", "approve", "set_mode"):
         denied(server.ask_website, op, id=res["job_id"], decision="allow")
+    for verb in ("login", "rule", "allowed", "denied", "problem", "snapshot-left"):
+        denied(server.ask_website, "event", verb=verb, ok=True, detail={})
     denied(server.ask_website, "request", id="0" * 16, vmid=105, action={"verb": "root-exec", "command": "id", "category": "restart"})
 
 
@@ -790,11 +813,16 @@ def test_old_database() -> None:
             (101, 'allowed', 105, 1, '{}'), (101, 'root-exec-start', 105, 1, '{}'), (102, 'root-exec', 105, 1, '{}'), (103, 'exec', 105, 1, '{}'), (104, 'rule', 105, 1, '{}');""")
     db.commit()
     db.close()
-    with mock.patch.object(module, "STATE", TMP):
+    with mock.patch.object(module, "STATE", TMP), mock.patch.object(module, "KEEP_EVENTS", 5):
         store = module.Store(path, b"x", guests.Guests("", CONFIG / "pve.pem"))
         items = store.history("all")["items"]
         assert [i.get("verb", i.get("id")) for i in items] == ["rule", "exec", "a", "allowed"], items
         assert [i["kind"] for i in items if i["type"] == "event"] == ["decision", "read", "decision"]
+        for _ in range(15):
+            store.event("denied:update", 105, False, {})
+        kept = store.history("all")["items"]
+        assert any(i.get("verb") == "rule" for i in kept), "refused spam must not evict decisions"
+        assert sum(i.get("kind") == "refused" for i in kept) == 5, kept
 
 
 def test_clients(b: Browser) -> None:
@@ -1062,6 +1090,21 @@ def test_create(b: Browser) -> None:
     assert b.post("/api/rule", vmid=0, category="create", mode="auto", password=PASSWORD) == (400, "invalid")
     allow(b, server.set_start_at_boot(110, True, "x"), 110)
     assert FakeProxmox.writes[-1][2]["onboot"] == "1" and "already" in denied(server.set_start_at_boot, 110, True, "x")
+    # find_features works even when the gateway is the only guest, ignores inactive/failing template storages, and an empty second node never clobbers the first
+    saved_guests, saved_nodes, saved_storages = dict(FakeProxmox.guests), list(FakeProxmox.nodes), dict(FakeProxmox.storages)
+    try:
+        FakeProxmox.guests = {199: saved_guests[199]}
+        g = guests.Guests(FakeProxmox.token, CONFIG / "pve.pem")
+        asyncio.run(g.refresh(force=True))
+        assert g.features["backup"] == ["backups"] and g.features["create"]["node"] == "pve" and g.features["create"]["storages"] == ["local-lvm"], g.features
+        FakeProxmox.nodes = [{"node": "a-empty", "status": "online"}, {"node": "pve", "status": "online"}, {"node": "z-empty", "status": "online"}]
+        FakeProxmox.storages = {"pve": [{"storage": "local-lvm", "content": "rootdir", "active": 1, "avail": 50 * 1024 ** 3},
+                                        {"storage": "broken-tpl", "content": "vztmpl", "active": 1},
+                                        {"storage": "backups", "content": "backup,vztmpl", "active": 0}]}
+        asyncio.run(g.refresh(force=True))
+        assert g.features["create"]["node"] == "pve" and g.features["create"]["storages"] == ["local-lvm"] and g.features["create"]["template_storages"] == [] and g.features["backup"] == ["backups"], g.features
+    finally:
+        FakeProxmox.guests, FakeProxmox.nodes, FakeProxmox.storages = saved_guests, saved_nodes, saved_storages
     FakeProxmox.guests.pop(131)
     FakeProxmox.writes.clear()
 
@@ -1113,9 +1156,23 @@ def test_backup_test(b: Browser) -> None:
                 store.db.execute("INSERT OR REPLACE INTO copies VALUES (?,?,?,?)", (vmid, "pve", kind, "gateway-test-" + "a" * 16))
             store.db.execute("INSERT INTO copies VALUES (105,'pve','lxc','')")
             store.db.execute("INSERT INTO copies VALUES (888,'pve','lxc',?)", ("gateway-test-" + "b" * 16,))
+            # A running root-exec mentioning "guest-test-backup" must not block backup tests or cleanup
+            store.db.execute("INSERT INTO requests (id, vmid, category, action, reason, state, auto, created, context) VALUES (?,?,?,?,?,?,?,?,?)",
+                             ("r" * 16, 105, "root", json.dumps({"verb": "root-exec", "command": "echo guest-test-backup"}), "", "running", 0, time.time(), "{}"))
             await store.delete_old_copies()
+            store.db.execute("DELETE FROM requests WHERE id=?", ("r" * 16,))
             assert [r["vmid"] for r in store.db.execute("SELECT vmid FROM copies ORDER BY vmid")] == [105, 300], "a copy that is gone is forgotten"
             assert 131 not in FakeProxmox.guests and {105, 300} <= set(FakeProxmox.guests)
+            # A VM backup test picks an images-capable allowed storage (vm-store), not a rootdir-only one
+            saved_backups = dict(FakeProxmox.backups_for)
+            try:
+                FakeProxmox.backups_for = {**saved_backups, "300": [400]}
+                writes.clear()
+                row = await test()
+                assert row["vmid"] == 300 and row["state"] == "done" and row["result"]["started"], row
+                assert writes[0][1] == "nodes/pve/qemu" and writes[0][2]["storage"] == "vm-store" and writes[0][2]["archive"] == "backups:backup/x-400.tar.zst", writes[0]
+            finally:
+                FakeProxmox.backups_for = saved_backups
     asyncio.run(run())
     assert server.get_report(30)["changes"] and denied(server.get_report, 0)
     writes.clear()

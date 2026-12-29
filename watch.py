@@ -136,8 +136,8 @@ class Watcher:
                 if health.upper() not in ("PASSED", "OK", "UNKNOWN"):
                     found.append(problem("disk_health", f"{node}{name}", node=node, name=name, health=health[:40]))
                 left = d.get("wearout")
-                if isinstance(left, (int, float)) and not isinstance(left, bool) and 0 <= left <= 10:
-                    found.append(problem("disk_worn", f"{node}{name}", node=node, name=name, pct=round(left)))
+                if isinstance(left, (int, float)) and not isinstance(left, bool) and left <= 10:
+                    found.append(problem("disk_worn", f"{node}{name}", node=node, name=name, pct=max(0, round(left))))
             for z in self.optional(f"nodes/{node}/disks/zfs"):
                 if str(z.get("health") or "ONLINE") != "ONLINE":
                     found.append(problem("zfs", f"{node}/{z.get('name')}", node=node, name=str(z.get("name")), health=str(z["health"])[:20]))

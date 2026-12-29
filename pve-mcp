@@ -2091,18 +2091,19 @@ GUEST_POOL = "ai"  # new containers go in here, so that the right to create and 
 GUEST_OPTIONAL = {p for _, guest, storage in GUEST_EXTRAS.values() for p in guest + storage} | {"VM.Monitor"}  # until Proxmox VE 8
 
 
-def guest_token_problem(full_token: str) -> str | None:
-    """None if the token can do exactly what the website needs and nothing else."""
+def guest_token_problem(full_token: str) -> tuple[str | None, dict]:
+    """(problem or None, permissions) if the token can do exactly what the website needs and nothing else."""
     try:
         perms = pve_get("access/permissions", full_token)
-    except (CliError, OSError) as exc:
-        return L(f"Der Token funktioniert nicht: {exc}", f"The token does not work: {exc}")
-    have = {p for privs in perms.values() if isinstance(privs, dict) for p in privs} if isinstance(perms, dict) else set()
+    except (CliError, OSError, ValueError) as exc:
+        return L(f"Der Token funktioniert nicht: {exc}", f"The token does not work: {exc}"), {}
+    perms = perms if isinstance(perms, dict) else {}
+    have = {p for privs in perms.values() if isinstance(privs, dict) for p in privs}
     if extra := sorted(have - set(GUEST_PRIVS) - GUEST_OPTIONAL):
-        return L("Der Token darf zu viel: ", "The token may do too much: ") + ", ".join(extra[:8])
+        return L("Der Token darf zu viel: ", "The token may do too much: ") + ", ".join(extra[:8]), perms
     if missing := sorted(set(GUEST_PRIVS) - have):
-        return L("Dem Token fehlen Rechte: ", "The token lacks rights: ") + ", ".join(missing)
-    return None
+        return L("Dem Token fehlen Rechte: ", "The token lacks rights: ") + ", ".join(missing), perms
+    return None, perms
 
 
 def extra_rights(perms: dict) -> list[str]:
@@ -2170,7 +2171,7 @@ def find_create_places() -> tuple[list[str], list[str], list[str]]:
     best: tuple[list[str], list[str], list[str]] = ([], [], [])
     for node in sorted(str(n["node"]) for n in pve_get("nodes") or [] if n.get("status") == "online"):  # the website also takes the first one that has everything
         try:
-            rows = sorted(pve_get(f"nodes/{node}/storage?enabled=1") or [], key=lambda s: -(s.get("avail") or 0))
+            rows = sorted((s for s in pve_get(f"nodes/{node}/storage?enabled=1") or [] if s.get("active", 1) in (1, "1")), key=lambda s: -(s.get("avail") or 0))
             kinds = {str(s["storage"]): str(s.get("content") or "").split(",") for s in rows}
             templates = [s for s, content in kinds.items() if "vztmpl" in content]
             if len(templates) > 1:
@@ -2285,7 +2286,7 @@ def cmd_guest_control(a) -> int:
         raise CliError(L("Das ist kein Token-Wert. Er sieht so aus: 12345678-1234-1234-1234-123456789abc",
                          "This is not a token value. It looks like this: 12345678-1234-1234-1234-123456789abc"))
     full = f"{GUEST_USER}!{name}={secret}"
-    if problem := guest_token_problem(full):
+    if problem := guest_token_problem(full)[0]:
         raise CliError(problem)
     atomic_write(path, full + "\n", 0o600)
     run_quiet("systemctl", "restart", "proxmox-mcp-web.service")
@@ -2826,6 +2827,20 @@ def doctor_checks() -> list[dict]:
     add_check("config_files", "FAIL" if missing_pub else "OK",
               L(f"fehlend: {', '.join(missing_pub)}", f"missing: {', '.join(missing_pub)}") if missing_pub else L("pve.pem, server.crt, env vorhanden",
                   "pve.pem, server.crt, env are there"))
+    if (CONFIG_DIR / "server.crt").is_file():
+        days = _cert_days_left(CONFIG_DIR / "server.crt")
+        if days is None:
+            add_check("server_cert_expiry", "WARN", L("Ablaufdatum von server.crt nicht lesbar",
+                "Cannot read the expiry date of server.crt"))
+        elif days < 0:
+            add_check("server_cert_expiry", "FAIL", L("server.crt ist abgelaufen (erneuern: docs/setup.md, Schritt 3)",
+                "server.crt has expired (renew: docs/setup.md, step 3)"))
+        elif days < 21:
+            add_check("server_cert_expiry", "WARN", L(f"server.crt läuft in {days} Tagen ab (erneuern: docs/setup.md, Schritt 3)",
+                f"server.crt expires in {days} days (renew: docs/setup.md, step 3)"))
+        else:
+            add_check("server_cert_expiry", "OK", L(f"server.crt noch {days} Tage gültig",
+                f"server.crt is valid for {days} more days"))
 
     # 3. Proxmox API + token least-privilege audit + cluster IPs
     blocked_ips: frozenset[str] = frozenset()
@@ -2979,8 +2994,8 @@ def doctor_checks() -> list[dict]:
 
     guest_file = CONFIG_DIR / "guest_token"
     if guest_file.is_file() and (guest_token := guest_file.read_text().strip()):
-        problem = guest_token_problem(guest_token)
-        more = [] if problem else extra_rights(pve_get("access/permissions", guest_token))
+        problem, perms = guest_token_problem(guest_token)
+        more = [] if problem else extra_rights(perms)
         add_check("guest_control", "FAIL" if problem else "OK", problem or L("Token darf nur Start, Stopp, RAM, CPU und Snapshots",
             "the token can only start, stop, set memory and CPU, and make snapshots") + (L(", von dir erlaubt: ", ", allowed by you: ") + ", ".join(more) if more else ""))
     else:

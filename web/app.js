@@ -495,6 +495,7 @@ const gib = (v) => `${v.toLocaleString(lang, { maximumFractionDigits: 1 })} GB`;
 const comparison = (a) => h("div", { class: "comparison" },
   a.old && h("div", {}, h("p", { class: "muted small" }, t("before")), h("pre", { tabindex: "0", class: "old" }, a.old)),
   h("div", {}, h("p", { class: "muted small" }, t("after")), h("pre", { tabindex: "0", class: "new" }, a.new || " ")));
+const ruleOf = (r) => (guestOf(r.vmid)?.rules ?? data.defaults)[r.category];
 function approval(r) {
   const a = r.action, secret = data.with_password.includes(r.category), stop = a.action === "stop" && r.category === "stop";
   const guest = guestOf(r.vmid), vm = (r.context.type || guest?.type) === "qemu";
@@ -502,7 +503,7 @@ function approval(r) {
   const title = keys.length === 1 ? t(keys[0] === "memory" ? "changeMemory" : "changeCores") : actionTitle(a);
   const allowLabel = secret ? t(a.verb === "file-edit" ? "checkEdit" : a.command ? "review" : "check") : keys.length === 1 ? t("setValue", { value: amount(keys[0], a[keys[0]]) }) : t("once");
   const target = [guest?.name && h("bdi", {}, guest.name), guest?.name && ", ", (vm ? "VM " : "CT ") + r.vmid];
-  const blocked = data.frozen || guest?.rules[r.category] === "never";
+  const blocked = data.frozen || ruleOf(r) === "never";
   const risk = r.category === "rollback" ? t("n_rollback", { time: new Date(r.context.snaptime * 1000).toLocaleString(lang, { dateStyle: "medium", timeStyle: "short" }) }) : a.verb === "guest-disk" ? t("n_disk") : r.category === "root" ? t("n_root") : r.category === "vm" ? t("n_vm") : stop ? t("n_pull") : "";
   const warning = (...text) => h("p", { class: "risk" }, icon("alert"), h("span", {}, text));
   const values = keys.map((key) => [t(key), amount(key, r.context.before?.[key]), amount(key, a[key])]);
@@ -1332,7 +1333,7 @@ async function refresh(force) {
     offline = false;
     if (unlocking) {
       const row = data.pending.find((r) => r.id === unlocking);
-      if (!row || data.frozen || guestOf(row.vmid)?.rules.root === "never") {
+      if (!row || data.frozen || ruleOf(row) === "never") {
         unlocking = "";
         force = true;
       }
