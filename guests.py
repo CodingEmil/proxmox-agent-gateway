@@ -17,6 +17,7 @@ from pathlib import Path
 HOST = os.environ.get("PVE_HOST", "")
 PORT = int(os.environ.get("PVE_PORT") or 8006)
 SERVER_NAME = os.environ.get("PVE_SERVER_HOSTNAME", "")
+GATEWAY_VMID = int(v) if (v := os.environ.get("MCP_GATEWAY_VMID", "").strip()).isdigit() else 0
 LIST_SECONDS = 15
 TASK_SECONDS = 300
 BACKUP_SECONDS = 12 * 3600
@@ -33,7 +34,8 @@ DISK_RE = re.compile(r"rootfs|mp[0-9]{1,3}|(?:scsi|virtio|sata|ide)[0-9]{1,2}")
 SNAPSHOT_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,39}")
 STORAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,99}")
 NAME_RE = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
-TEMPLATE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,99}:vztmpl/[A-Za-z0-9][A-Za-z0-9_.+~-]{0,150}")
+TEMPLATE_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9_.-]{0,99}:vztmpl/)?[A-Za-z0-9][A-Za-z0-9_.+~-]{0,150}")
+ALLOW_CREATE = "pve-mcp guest-control --add create"
 BRIDGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,14}")
 CREATE_LIMITS = {"cores": (1, 16), "memory": (128, 65536), "disk_gib": (1, 500), "vlan": (0, 4094)}
 SIZE_RE = re.compile(r"(?:^|,)size=(\d+(?:\.\d+)?)([KMGT]?)(?:,|$)")
@@ -132,23 +134,24 @@ class Guests:
                                                  "status": plain(r.get("status") or "unknown", 20)}
                 if self.gateway is None and (macs := own_macs()):
                     self.gateway = await self.find_gateway(found, macs)
-                found.pop(self.gateway, None)  # the AI must not switch off its own guard
+                found.pop(self.gateway or GATEWAY_VMID, None)  # the AI must not switch off its own guard
                 self.known, self.problem = found, ""
                 if force or time.monotonic() - self.features_at >= FEATURE_SECONDS:
-                    self.features = await self.find_features(found)
+                    self.features = await self.find_features()
                     self.features_at = time.monotonic()
             except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 self.problem = plain(exc)
 
-    async def find_features(self, found: dict[int, dict]) -> dict:
+    async def find_features(self) -> dict:
         """What the token may do beyond the basics. The rights in Proxmox are the only switch."""
         perms = await self.api("GET", "access/permissions")
         perms = perms if isinstance(perms, dict) else {}
         guest_rights = {p for path, privs in perms.items() if path == "/" or path.startswith("/vms") for p in privs}
         storages = {path.split("/")[2] for path, privs in perms.items() if path.startswith("/storage/") and "Datastore.AllocateSpace" in privs}
+        nodes = sorted(str(n["node"]) for n in await self.api("GET", "nodes") or [] if n.get("status") == "online" and NODE_RE.fullmatch(str(n.get("node"))))
         backup: set[str] = set()
         if storages and "VM.Backup" in guest_rights:
-            for node in sorted({g["node"] for g in found.values()}):
+            for node in nodes:
                 try:
                     rows = await self.api("GET", f"nodes/{node}/storage?content=backup&enabled=1")
                 except RuntimeError:  # a node that is switched off
@@ -159,19 +162,27 @@ class Guests:
         create = None
         if pools and storages:
             bridges = sorted({path.split("/")[4] for path, privs in perms.items() if path.startswith("/sdn/zones/") and path.count("/") == 4 and "SDN.Use" in privs})
-            create = {"pool": pools[0], "bridges": bridges, "templates": [], "storages": [], "node": ""}
-            for node in sorted({g["node"] for g in found.values()}):  # the first one that is on and has everything
-                here: dict[str, list] = {"templates": [], "storages": []}
+            create = {"pool": pools[0], "bridges": bridges, "templates": [], "template_storages": [], "storages": [], "allowed": sorted(storages), "node": ""}
+            for node in nodes:  # the first one that is on and has everything
+                here: dict[str, list] = {"templates": [], "template_storages": [], "storages": []}
                 try:
                     for s in await self.api("GET", f"nodes/{node}/storage?enabled=1") or []:
+                        if s.get("active", 1) not in (1, "1"):
+                            continue
                         name, content = str(s.get("storage")), str(s.get("content") or "").split(",")
                         if name in storages and "rootdir" in content:
                             here["storages"].append(name)
                         if name in storages and "vztmpl" in content:
-                            here["templates"] += [str(v.get("volid")) for v in await self.api("GET", f"nodes/{node}/storage/{name}/content?content=vztmpl") or []]
+                            try:
+                                rows = await self.api("GET", f"nodes/{node}/storage/{name}/content?content=vztmpl") or []
+                            except RuntimeError:
+                                continue
+                            here["template_storages"].append(name)
+                            here["templates"] += [str(v.get("volid")) for v in rows]
                 except RuntimeError:
                     continue
-                create |= {**here, "node": node}
+                if sum(map(bool, here.values())) > sum(bool(create[k]) for k in here):
+                    create |= {**here, "node": node}
                 if all(here.values()):
                     break
         return {"backup": sorted(backup), "options": "VM.Config.Options" in guest_rights, "create": create, "disk": "VM.Config.Disk" in guest_rights,
@@ -195,15 +206,48 @@ class Guests:
             raise ValueError("New containers are not set up. The admin can run `pve-mcp guest-control` on the gateway.")
         return int(await self.api("GET", "cluster/nextid"))
 
+    @staticmethod
+    def pick_template(wanted: str, can: dict) -> str:
+        """The full name of a template. The file name alone is enough if only one storage has it."""
+        found = [t for t in can["templates"] if wanted in (t, t.rpartition("/")[2])]
+        if len(found) == 1:
+            return found[0]
+        choice = f"Choose a template: {', '.join((found or can['templates'])[:30])}"
+        storage = wanted.partition(":")[0] if ":" in wanted else ""
+        if not can["template_storages"] or storage and storage not in can["template_storages"]:
+            which = f"the storage {storage}" if storage else "any storage with templates"
+            raise ValueError(f"The gateway may not use {which} for templates. The admin can run `{ALLOW_CREATE}{' --storage ' + storage if storage else ''}` on the gateway."
+                             + (f" Or: {choice}" if can["templates"] else ""))
+        if not can["templates"]:
+            raise ValueError(f"There is no template on {', '.join(can['template_storages'])}. The admin has to download one in Proxmox: storage, CT Templates, Templates.")
+        if wanted and not found:
+            raise ValueError(f"{wanted} is not on {storage or ', '.join(can['template_storages'])}. {choice}. "
+                             f"If it is on another storage, the admin can run `{ALLOW_CREATE} --storage NAME` on the gateway.")
+        raise ValueError(choice)
+
+    @staticmethod
+    def pick_storage(wanted: str, can: dict) -> str:
+        if wanted in can["storages"]:
+            return wanted
+        if not wanted and len(can["storages"]) == 1:
+            return can["storages"][0]
+        if can["storages"] and not wanted:
+            raise ValueError(f"Choose a storage: {', '.join(can['storages'][:30])}")
+        raise ValueError(f"The gateway may not use {'the storage ' + wanted if wanted else 'any storage'} for disks of containers, or it cannot hold them. "
+                         + (f"Choose a storage: {', '.join(can['storages'][:30])}. Or the" if can["storages"] else "The")
+                         + f" admin can run `{ALLOW_CREATE}{' --storage ' + wanted if wanted else ''}` on the gateway.")
+
     def prepare_create(self, action: dict) -> dict:
+        """Also completes the action, so that the admin sees and allows exactly what is created."""
         can = self.features["create"]
         if not can:
             raise ValueError("New containers are not set up. The admin can run `pve-mcp guest-control --add create` on the gateway.")
-        for key, values in (("template", can["templates"]), ("storage", can["storages"])):
-            if action[key] not in values:
-                raise ValueError(f"Choose a {key}: {', '.join(values[:30]) or 'none is available, the admin has to allow a storage or download a template'}")
-        if not can["bridges"] or action["bridge"] and action["bridge"] not in can["bridges"]:
-            raise ValueError(f"Choose a bridge: {', '.join(can['bridges']) or 'the admin has not allowed any'}")
+        action["template"] = self.pick_template(action["template"], can)
+        action["storage"] = self.pick_storage(action["storage"], can)
+        if not can["bridges"]:
+            raise ValueError(f"The gateway may not use any network bridge. The admin can run `{ALLOW_CREATE}` on the gateway.")
+        if action["bridge"] and action["bridge"] not in can["bridges"]:
+            raise ValueError(f"Choose a bridge: {', '.join(can['bridges'])}. For {action['bridge']} the admin can run `{ALLOW_CREATE} --bridge {action['bridge']}` on the gateway.")
         if any(g["name"] == action["name"] for g in self.known.values()):
             raise ValueError(f"There already is a guest with the name {action['name']}")
         return {"name": action["name"], "type": "lxc", "status": "new", "bridge": action["bridge"] or can["bridges"][0], "pool": can["pool"], "node": can["node"]}
@@ -217,7 +261,7 @@ class Guests:
             return self.prepare_create(action)
         guest = self.known.get(vmid)
         if not guest:
-            raise ValueError("The gateway itself cannot be changed" if vmid == self.gateway else self.problem or f"There is no guest {vmid}")
+            raise ValueError("The gateway itself cannot be changed" if vmid and vmid == (self.gateway or GATEWAY_VMID) else self.problem or f"There is no guest {vmid}")
         context = {"name": guest["name"], "type": guest["type"], "status": guest["status"], "node": guest["node"]}
         if action["verb"] == "guest-power":
             if (action["action"] == "start") == (guest["status"] == "running"):
@@ -416,7 +460,7 @@ class Guests:
 
     async def prepare_test(self, vmid: int, guest: dict) -> dict:
         can = self.features["create"]
-        if not can or not can["storages"] or not self.features["backup"]:
+        if not can or not self.features["backup"]:
             raise ValueError("Testing backups is not set up. The admin can run `pve-mcp guest-control --add backup` and `--add create` on the gateway.")
         found = []
         for storage in self.features["backup"]:
@@ -430,8 +474,13 @@ class Guests:
         newest = max(found, key=lambda r: r["ctime"])
         config = await self.config(vmid)
         size = sum(size_gib(str(v)) or 0 for k, v in config.items() if DISK_RE.fullmatch(k) and "media=cdrom" not in str(v))
-        storage = can["storages"][0]
-        free = (await self.api("GET", f"nodes/{guest['node']}/storage/{storage}/status") or {}).get("avail")
+        content = "rootdir" if guest["type"] == "lxc" else "images"
+        rows = await self.api("GET", f"nodes/{guest['node']}/storage?enabled=1&content={content}") or []
+        place = max((r for r in rows if r.get("storage") in can["allowed"] and r.get("active", 1) in (1, "1")),
+                    key=lambda r: r.get("avail") or 0, default=None)
+        if not place:
+            raise ValueError(f"No allowed storage on {guest['node']} can hold a copy of guest {vmid}")
+        storage, free = str(place["storage"]), place.get("avail")
         if isinstance(free, (int, float)) and free / 1024 ** 3 < 1.2 * size:
             raise ValueError(f"The storage {storage} has not enough space for a copy of {size:g} GiB")
         return {"volid": str(newest["volid"]), "taken": newest["ctime"], "storage": storage, "pool": can["pool"], "size_gib": size}

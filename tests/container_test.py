@@ -176,7 +176,11 @@ class Container:
 
 def check_unprivileged(c: Container) -> None:
     c.root("mkdir -p /srv/private /srv/open && echo geheim > /srv/private/f && logger -t app MARKER-JOURNAL && journalctl --sync")
+    logind_pid = c.root("systemctl show -p MainPID --value systemd-logind").stdout.strip()
+    assert logind_pid.isdigit() and int(logind_pid) > 0, logind_pid
     c.enroll("--protect", "/srv/private")
+    assert c.root("systemctl is-active systemd-logind").stdout.strip() == "active"
+    assert c.root("systemctl show -p MainPID --value systemd-logind").stdout.strip() == logind_pid, "SIGHUP must reload logind without restarting it"
     p = c.ai("id -un; id -Gn")
     assert p.stdout.split() == ["ai-ops", "ai-ops"], p
     assert c.ai("cat /srv/private/f").returncode != 0
@@ -209,6 +213,10 @@ def check_process_cleanup(c: Container) -> None:
         assert not left, f"detached processes survive: {left}"
         p = other.result()
         assert p.stdout == "survived\n", ("other session was killed", p)
+    # Even at the nproc limit (64) with an active forker, pure-bash /proc cleanup leaves no detached process behind
+    c.ai("python3 -c 'import os, time\nd=os.open(\"/dev/null\", os.O_RDWR)\nif os.fork()==0:\n os.setsid(); [os.dup2(d,i) for i in (0,1,2)]; end=time.monotonic()+30\n while time.monotonic()<end:\n  try:\n   if os.fork()==0: os.setsid(); time.sleep(303); os._exit(0)\n  except OSError: time.sleep(0.05)\n os._exit(0)\ntime.sleep(0.5)'")
+    left = c.root("pgrep -u ai-ops -af '303'", check=False).stdout
+    assert not left, f"processes at ulimit survive: {left}"
 
 
 def check_ops(c: Container) -> None:
@@ -236,7 +244,7 @@ def check_restart(c: Container) -> None:
     assert good["healthy"] is True and "logs" not in good, good
     assert crash["healthy"] is False and "boom" in crash["logs"] and "hunter2" not in crash["logs"], crash
     for unit in ("ssh", "sshd", "systemd-poweroff", "systemd-reboot", "systemd-journald", "dbus", "user@0", "poweroff.target",
-                 "systemd-halt", "systemd-kexec", "systemd-soft-reboot", "console-getty", "rescue", "emergency"):
+                 "nftables", "ai-ops-firewall", "systemd-halt", "systemd-kexec", "systemd-soft-reboot", "console-getty", "rescue", "emergency"):
         res = c.change(verb="restart", service=unit)
         assert "error" in res, (unit, res)
     assert c.root("systemctl is-system-running", check=False).stdout.strip() in ("running", "degraded")

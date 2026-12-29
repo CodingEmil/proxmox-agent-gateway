@@ -143,7 +143,7 @@ def run_offline_tests():
             raise AssertionError(f"Bad unit {bad_unit!r} must fail")
         except ValueError:
             pass
-    for protected in ("ssh", "sshd.service", "networking", "systemd-networkd", "dbus"):
+    for protected in ("ssh", "sshd.service", "networking", "systemd-networkd", "dbus", "nftables", "ai-ops-firewall"):
         try:
             br.handle_request({"verb": "restart", "service": protected}, ops_cfg)
             raise AssertionError(f"Protected service {protected} must fail")
@@ -370,6 +370,14 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
     off = {**ops_cfg, "ops_enabled": False}
     assert rejected(start, off, PermissionError) and rejected({"verb": "job"}, off, PermissionError)
     assert rejected(start, ops_cfg, PermissionError), "job without signature"
+    with mock.patch.object(br, "_approved_job", False), mock.patch.object(br, "check_approval"):
+        for act in ("pull", "up"):
+            assert rejected({"verb": "compose", "project": "app", "action": act, "request_id": "aa" * 8, "approval": {"expires": 1, "mac": "x"}},
+                            ops_cfg, PermissionError), f"direct compose {act} must run as a job"
+        with br.ops_lock():
+            assert rejected({"verb": "restart", "service": "nginx", "request_id": "fe" * 8, "approval": {"expires": 1, "mac": "x"}},
+                            ops_cfg, RuntimeError), "busy lock must fail before claiming direct job"
+        assert not (br.JOB_DIR / ("fe" * 8 + ".json")).exists(), "busy lock must not burn the approval"
     with mock.patch.object(br, "run_cmd", return_value=(0, "active\n", "")) as run, mock.patch.object(br, "check_approval"):
         with br.ops_lock():
             assert rejected(start, ops_cfg, RuntimeError) and not run.called
@@ -498,7 +506,7 @@ def run_broker_diagnostics_tests(br, ops_cfg, deny_logs_cfg):
         assert rejected({"verb": "cleanup", "target": "journal", "dry_run": False}, cfg, PermissionError)
     assert "--no-remove" in br.REPAIR_SH
     for groups, cfg, good in (("ai-ops", deny_logs_cfg, True), ("ai-ops systemd-journal", {"journal": True}, True), ("ai-ops systemd-journal", {}, False),
-                              ("ai-ops systemd-journal", deny_logs_cfg, False), ("ai-ops adm", {}, False)):
+                              ("ai-ops systemd-journal", deny_logs_cfg, False), ("ai-ops adm", {}, False), ("docker", {}, False)):
         with mock.patch.object(br, "run_cmd", return_value=(0, groups, "")):
             assert br.handle_check({**cfg, "compose": {}})["ok"] is good, (groups, cfg)
     # What an administrator looks at first. Containers that were stopped on purpose are no problem
@@ -542,6 +550,8 @@ def run_file_edit_test(br, ops_cfg):
             assert "occurs 3 times" in refused(br.handle_plan_edit, cfg, str(conf), ": ", "=")
             readable[0] = 1  # ai-ops cannot read it: no hint about its content
             assert br.handle_plan_edit(cfg, str(conf), "guess", "x") == {"ok": True, "checked": False}
+            with mock.patch.object(br, "run_cmd", side_effect=AssertionError("no-shell must not read")):
+                assert br.handle_plan_edit({**cfg, "shell": False}, str(conf), "guess", "x") == {"ok": True, "checked": False}
             res = br.handle_file_edit(cfg, str(conf), "workers: 8", "workers: 2")
             assert res["undo"] and conf.read_text(encoding="utf-8") == "a: 1\nworkers: 2\nb: ü\n"
             assert conf.stat().st_ino == inode and conf.stat().st_mode & 0o777 == 0o640, "same file, same rights"
@@ -580,6 +590,7 @@ def run_file_edit_test(br, ops_cfg):
             for path in (secret, link, folder / "x.conf"):
                 refused(br.handle_file_edit, cfg, str(path), "key", "x")
             for path in ("/etc/shadow", "/etc/sudoers.d/x", "/etc/ssh/sshd_config", "/etc/ct-ops-broker/config.json", "/root/.ssh/authorized_keys",
+                         "/usr/local/sbin/ai-ops-firewall", "/etc/systemd/system/ai-ops-firewall.service.d/override.conf",
                          "/proc/sysrq-trigger", "/etc/../etc/shadow", "etc/x", "//etc/x", "/", "/etc/a\nb", None):
                 refused(br.check_edit_path, cfg, path)
             refused(br.check_edit_path, {"ops_enabled": False}, "/etc/app.conf")
@@ -590,7 +601,7 @@ def run_file_edit_test(br, ops_cfg):
         ran = []
         with mock.patch.multiple(br, run_cmd=lambda args, **k: ran.append(args) or (0, "", ""), run_change=lambda cfg, verb, cmd, timeout: ran.append(cmd) or {"exit_code": 0}):
             br.handle_install(ops_cfg, "htop g++ libc6")
-            assert "--no-remove install -- htop g++ libc6" in ran[-1][-1], ran
+            assert len(ran) == 1 and "apt-cache show -- htop g++ libc6" in ran[0][-1] and "--no-remove install -- htop g++ libc6" in ran[0][-1], ran
             for bad in ("", "-y", "htop;id", "htop-", "a  b", "$(id)", None, " ".join(["ab"] * 21)):
                 refused(br.handle_install, ops_cfg, bad)
         for service, action in (("ssh", "stop"), ("nginx", "mask"), ("dbus", "disable"), ("x.timer", "stop")):
@@ -838,6 +849,21 @@ def run_upgrade_test():
                 raise AssertionError(f"accepted: {bad}")
             except cli.CliError:
                 pass
+        # guest_token_problem returns (problem, perms) and handles ValueError; find_create_places skips inactive storages
+        with mock.patch.object(cli, "pve_get", side_effect=ValueError("bad json")):
+            prob, perms = cli.guest_token_problem("t")
+            assert prob and perms == {}, (prob, perms)
+        with mock.patch.object(cli, "pve_get", side_effect=lambda p, *_: [{"node": "pve", "status": "online"}] if p == "nodes" else
+                               [{"storage": "dead", "active": 0, "content": "rootdir,vztmpl", "avail": 999}, {"storage": "live", "active": 1, "content": "rootdir,vztmpl", "avail": 10}] if "storage" in p else
+                               [{"iface": "vmbr0", "type": "bridge"}]):
+            assert cli.find_create_places() == (["live"], ["live"], ["vmbr0"])
+        # doctor_checks flags expired / expiring server.crt
+        for days, want in ((90, "OK"), (10, "WARN"), (0, "WARN"), (-1, "FAIL"), (None, "WARN")):
+            with mock.patch.multiple(cli, CONFIG_DIR=home, STATE_DIR=home, _cert_days_left=lambda _p: days, is_own_ip=lambda _ip: True,
+                                     pve_get=mock.Mock(side_effect=cli.CliError("offline")), run_quiet=lambda *a, **k: (1, "", "")):
+                (home / "server.crt").write_text("dummy")
+                row = next(c for c in cli.doctor_checks() if c["check"] == "server_cert_expiry")
+                assert row["status"] == want and (want in ("OK", "WARN") and days is None or want == "OK" or "docs/setup.md" in row["detail"]), (days, row)
     print("[PASS] 13b. pve-mcp upgrade: archive, file list, rollback, rights of the containers")
 
 
@@ -1113,11 +1139,15 @@ def run_pbs_offline_tests():
             if path == "nodes/localhost/status":
                 return {"cpu": 0.05, "wait": 0.01, "uptime": 3600, "memory": {"used": 100, "total": 1000},
                         "swap": {"used": 0, "total": 1000}, "root": {"used": 200, "total": 1000}}
+            if path == "nodes/localhost/disks/list":
+                return [{"devpath": "/dev/sda", "health": "PASSED", "wearout": 95},
+                        {"devpath": "/dev/sdb", "health": "PASSED", "wearout": 5}]
             return []
 
         ns["pbs_get"] = fake_degraded
         st_deg = ns["get_pbs_status"]()
         assert st_deg["reachable"] is True and st_deg["pending_updates"] is None
+        assert st_deg["disks"]["count"] == 2 and [d["devpath"] for d in st_deg["disks"]["not_passed"]] == ["/dev/sdb"], st_deg["disks"]
         assert any("apt/update" in e and "403" in e for e in st_deg["errors"]), st_deg["errors"]
         assert st_deg["datastores"][0]["gc"] is None and not any("admin/gc" in e for e in st_deg["errors"])
 
@@ -1390,7 +1420,8 @@ def run_watch_test():
         "cluster/resources?type=vm": guests, "nodes": [{"node": "pve", "status": "online"}, {"node": "old", "status": "offline"}],
         "nodes/pve/status": {"rootfs": {"used": 90, "total": 100}, "memory": {"used": 50, "total": 100}},
         "nodes/pve/services": [{"service": "pvestatd", "state": "dead", "unit-state": "enabled"}, {"service": "corosync", "state": "dead", "unit-state": "enabled"}, {"service": "pveproxy", "state": "running"}],
-        "nodes/pve/disks/list": [{"devpath": "/dev/sda", "health": "FAILED!", "wearout": 5}, {"devpath": "/dev/sdb", "health": "PASSED", "wearout": "N/A"}],
+        "nodes/pve/disks/list": [{"devpath": "/dev/sda", "health": "FAILED!", "wearout": 5}, {"devpath": "/dev/sdb", "health": "PASSED", "wearout": "N/A"},
+                                 {"devpath": "/dev/sdc", "health": "PASSED", "wearout": -5}],
         "nodes/pve/disks/zfs": [{"name": "tank", "health": "DEGRADED"}, {"name": "rpool", "health": "ONLINE"}],
         "nodes/pve/certificates/info": [{"filename": "/etc/pve/pve-root-ca.pem", "notafter": 1}, {"filename": "/x/pve-ssl.pem", "notafter": now + 5 * 86400}],
         "nodes/pve/apt/update": [{"Package": "a"}, {"Package": "b"}],
@@ -1421,6 +1452,8 @@ def run_watch_test():
     assert keys("cluster") == {"node_offline:old", "storage_full:nas", "guest_disk:105"}, reports["cluster"]
     assert {p["code"]: p["level"] for p in reports["cluster"]}["storage_full"] == "critical"
     assert {p["code"] for p in reports["hosts"]} == {"host_disk", "host_service", "disk_health", "disk_worn", "zfs", "cert", "host_updates", "host_reboot"}, reports["hosts"]
+    worn = {p["key"]: p["params"]["pct"] for p in reports["hosts"] if p["code"] == "disk_worn"}
+    assert worn == {"disk_worn:pve/dev/sda": 5, "disk_worn:pve/dev/sdc": 0}, worn
     assert next(p for p in reports["hosts"] if p["code"] == "host_reboot")["params"] == {"node": "pve", "running": "6.8.12-4-pve", "installed": "6.8.12-9-pve"}
     assert keys("backups") == {"backup_none:300", "backup_old:300", "backup_old:105", "backup_failed:pve", "pbs_verify:s//ct/105"}, reports["backups"]
     assert keys("containers") == {"ct_units:105", "ct_docker:105", "ct_disk:105/data", "ct_oom:105"} and keys("snapshots") == {"snapshot_old:105"}

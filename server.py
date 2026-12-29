@@ -821,7 +821,7 @@ def get_host_services() -> list[dict]:
 
 @tool(RO_ANN)
 def get_disk_health() -> dict[str, Any]:
-    """Return physical disk SMART health/wearout and ZFS pool health per online node."""
+    """Return physical disk SMART health/wearout (remaining life %: 100 = new, 0 = worn out) and ZFS pool health per online node."""
     disk_keys = ("devpath", "type", "model", "size", "health", "wearout", "used", "gpt", "rpm")
     zfs_keys = ("name", "health", "size", "alloc", "free", "frag", "dedup")
     disks, zfs_pools, errors = [], [], []
@@ -1768,8 +1768,8 @@ def get_pbs_status() -> dict[str, Any]:
             health = str(d.get("health") or "")
             wear = _pbs_num(d.get("wearout"))
             bad_health = bool(health) and health.upper() not in ("PASSED", "OK", "UNKNOWN")
-            high_wear = wear is not None and wear >= 80
-            if bad_health or high_wear:
+            low_wear = wear is not None and wear <= 10
+            if bad_health or low_wear:
                 not_passed.append({
                     "devpath": sanitize_text(str(d.get("devpath") or ""), 64),
                     "model": sanitize_text(str(d.get("model") or ""), 64),
@@ -2488,7 +2488,7 @@ def set_start_at_boot(vmid: int, on: bool, reason: str) -> dict[str, Any]:
 
 @tool(RESTART_ANN)
 def create_container(name: str, template: str, storage: str, reason: str, cores: int = 1, memory_mib: int = 1024, disk_gib: int = 8, bridge: str = "", vlan: int = 0) -> dict[str, Any]:
-    """Create and start a new unprivileged LXC with an address from DHCP, for example for a new app. Try it with empty template and storage first: the error names the possible ones. The new container has its own number (vmid in the result). It cannot be entered until the admin has connected it: tell the user to open it on the website, there is the command. The admin confirms the creation. reason: one plain sentence for the admin, in the user's language."""
+    """Create and start a new unprivileged LXC with an address from DHCP, for example for a new app. template: the file name is enough, for example debian-13-standard_13.6-1_amd64.tar.zst. With an empty one the error names those that exist. storage: where the disk goes, not the template. Leave it empty, the error names the choices if there is more than one. If the gateway lacks a right, the error has the command for it: give it to the user word for word. The new container has its own number (vmid in the result). It cannot be entered until the admin has connected it: tell the user to open it on the website, there is the command. The admin confirms the creation. reason: one plain sentence for the admin, in the user's language."""
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("The admin needs a reason")
     action = {"verb": "guest-create", "name": name, "template": template, "storage": storage, "cores": cores, "memory": memory_mib, "disk_gib": disk_gib,
@@ -2522,7 +2522,7 @@ def cluster_health_check() -> str:
     return (
         "Run a read-only Proxmox cluster health check using ONLY read-only tools:\n"
         "1. Call get_node_health(), get_disk_health(), list_storage(), get_host_services(), recent_tasks(), get_backup_status(), and get_pbs_status().\n"
-        "2. Flag any storage or rootfs/RAM/Swap above 85%, any disk SMART health != PASSED or high wearout, any non-running host service, "
+        "2. Flag any storage or rootfs/RAM/Swap above 85%, any disk SMART health != PASSED or wearout of 10 or less (100 = new), any non-running host service, "
         "any pending host updates (if reported), and any failed tasks or uncovered guests.\n"
         "3. If get_pbs_status() returns configured=true, also flag PBS datastores > 80% or days_until_full < 30, failed PBS jobs/tasks, and PBS disk/ZFS issues (skip PBS if configured=false).\n"
         "4. For failed tasks with an upid, optionally inspect the tail via get_failed_task_log(node, upid) or get_pbs_task_log(upid).\n"

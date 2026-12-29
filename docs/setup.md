@@ -118,7 +118,24 @@ GATEWAY_IP=192.0.2.157
 )
 ```
 
-The gateway certificate is valid for 820 days. Clients trust `mcp-ca.crt`, so a later certificate from the same CA needs no change on the clients.
+The gateway certificate is valid for 820 days. Clients trust `mcp-ca.crt`, so a later certificate from the same CA needs no change on the clients. To renew only `server.crt` with the existing `mcp-ca.key` (keeping `bearer` and SSH keys; if `mcp-ca.key` was not kept, run the CA command above first and trust the new `mcp-ca.crt` on your clients):
+
+```bash
+GATEWAY_IP=192.0.2.157
+(
+  set -e
+  cd /etc/proxmox-mcp
+  umask 077
+  trap 'rm -f server.csr server.ext server.crt.new' EXIT
+  openssl req -new -key server.key -subj "/CN=proxmox-mcp" -out server.csr
+  printf 'subjectAltName=IP:%s,IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\n' "$GATEWAY_IP" > server.ext
+  openssl x509 -req -in server.csr -CA mcp-ca.crt -CAkey mcp-ca.key -CAcreateserial -days 820 \
+    -extfile server.ext -out server.crt.new
+  chmod 0644 server.crt.new
+  mv server.crt.new server.crt
+  systemctl restart proxmox-mcp.service proxmox-mcp-web.service
+)
+```
 
 #### 4. Enter your settings
 
@@ -291,7 +308,7 @@ It makes a new certificate and tells containers with maintenance rights the new 
 | `pve-mcp client-config` | Show where to connect an AI client, and the settings for doing it by hand |
 | `pve-mcp upgrade` | Update the gateway and all connected containers (`--check` only looks) |
 | `pve-mcp web-password` | Set up the website or give it a new password (`--ask` to choose it yourself) |
-| `pve-mcp guest-control` | Let the AI ask to start, stop and resize containers and VMs, and make snapshots before changes (`--remove` turns it off). `--add backup --storage NAME`, `--add disk --storage NAME`, `--add vm`, `--add options` and `--add create --storage NAME` show how to allow backups, larger disks, work in VMs, the start at boot and new containers |
+| `pve-mcp guest-control` | Let the AI ask to start, stop and resize containers and VMs, and make snapshots before changes (`--remove` turns it off). `--add backup --storage NAME`, `--add disk --storage NAME`, `--add vm`, `--add options` and `--add create` show how to allow backups, larger disks, work in VMs, the start at boot and new containers. For new containers it finds the storages and the network bridge itself and asks if there are several (`--storage` and `--bridge` name them) |
 | `pve-mcp host-logs` | Let the AI read the journal of the Proxmox host (`--remove` turns it off) |
 | `pve-mcp change-ip [IP]` | Give the gateway a new address |
 | `pve-mcp language en` | Change the language of the command line (`en` or `de`) |

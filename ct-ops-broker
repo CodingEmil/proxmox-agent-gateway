@@ -108,13 +108,16 @@ PACKAGES_RE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,79}[a-z0-9+.](?: [a-z0-9][a-z0-
 # file-edit never touches these: accounts, SSH, sudo and what keeps the AI in its place. Also not what the kernel provides.
 EDIT_DENIED = ("/proc", "/sys", "/dev", "/run", "/boot", "/etc/ct-ops-broker", "/etc/sudoers", "/etc/sudoers.d", "/etc/ssh", "/etc/pam.d",
                "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/security", "/var/lib/ct-ops-broker", "/usr/local/sbin/ct-ops-broker",
-               "/usr/local/sbin/ai-ops-exec", "/home/ai-ops", "/home/ai-broker", "/etc/systemd/system/ai-ops-firewall.service")
+               "/usr/local/sbin/ai-ops-exec", "/usr/local/sbin/ai-ops-firewall", "/home/ai-ops", "/home/ai-broker",
+               "/etc/systemd/system/ai-ops-firewall.service", "/etc/systemd/system/ai-ops-firewall.service.d")
 JOB_UNIT_PREFIX = "ct-ops-job-"
 DENIED_SERVICES = {
     "ssh.service", "sshd.service",
     "networking.service",
     "systemd-networkd.service",
     "systemd-resolved.service",
+    "nftables.service",
+    "ai-ops-firewall.service",
     "dbus.service", "dbus-broker.service",
     "systemd-journald.service",
     "systemd-udevd.service",
@@ -628,9 +631,7 @@ def handle_root_exec(cfg: dict, command: str) -> dict:
 def handle_install(cfg: dict, packages: str) -> dict:
     if not isinstance(packages, str) or not PACKAGES_RE.fullmatch(packages):
         raise ValueError("Invalid package names")
-    if run_cmd(["apt-cache", "show", "--", *packages.split(" ")], timeout=60)[0] != 0:
-        run_cmd(["apt-get", "update", "-qq"], timeout=300)  # the list of packages may be old or missing
-    return handle_packages(cfg, "install", f"{APT_GET} --no-remove install -- {packages}")
+    return handle_packages(cfg, "install", f"apt-cache show -- {packages} >/dev/null 2>&1 || apt-get update -qq; {APT_GET} --no-remove install -- {packages}")
 
 
 # ---- One text file: replace a passage, keep the old version ----
@@ -719,7 +720,7 @@ def handle_plan_edit(cfg: dict, path: str, old: str, new: str) -> dict:
     """Finds a typing error before the admin is asked. Says nothing about a file that ai-ops cannot read itself."""
     check_edit_path(cfg, path)
     check_edit_texts(old, new)
-    readable = run_cmd(["runuser", "-u", AI_USER, "--", "test", "-r", path], timeout=5)[0] == 0
+    readable = has_shell(cfg) and run_cmd(["runuser", "-u", AI_USER, "--", "test", "-r", path], timeout=5)[0] == 0
     if readable:
         if not old:
             raise ValueError("The file exists already, old_text must be a passage of it")
@@ -793,9 +794,13 @@ def handle_upgrade(cfg: dict, files: dict, args: list) -> dict:
         return run_change(cfg, "upgrade", [*LOGIN_ENV, "bash", str(Path(tmp, "enroll-ct.sh")), "--skip-missing", *args], JOB_TIMEOUT_SECONDS)
 
 
+def is_job(req: dict) -> bool:
+    return req.get("verb") in JOB_VERBS or req.get("verb") == "compose" and req.get("action") in ("pull", "up")
+
+
 def changes_something(req: dict) -> bool:
     verb = req.get("verb")
-    return (verb in JOB_VERBS or verb in DIRECT_CHANGES or verb == "compose" and req.get("action") in ("pull", "up", "restart")
+    return (is_job(req) or verb in DIRECT_CHANGES or verb == "compose" and req.get("action") == "restart"
             or verb == "cleanup" and req.get("dry_run") is False)
 
 
@@ -1118,7 +1123,7 @@ def handle_check(cfg: dict) -> dict:
     groups = out_g.split()
     if journal_allowed(cfg) and "systemd-journal" in groups:
         groups.remove("systemd-journal")
-    if rc_g != 0 or len(groups) > 1:
+    if rc_g != 0 or groups != [AI_USER]:
         failures.append(f"{AI_USER} missing or has extra groups: {out_g.strip()}")
     if cfg.get("shell") is True and run_cmd(["nft", "list", "table", "inet", "ai_ops_guard"], timeout=5)[0] != 0:
         failures.append("network guard for ai-ops is not active (systemctl restart ai-ops-firewall)")
@@ -1181,9 +1186,7 @@ def claim_job(request_id: str, action: dict, direct: bool = False) -> None:
 def handle_start(cfg: dict, job: dict, request_id: str | None, approval=None) -> dict:
     if not cfg.get("ops_enabled"):
         raise PermissionError("ops not enabled in this container")
-    if not isinstance(job, dict) or not (
-            job.get("verb") in JOB_VERBS
-            or job.get("verb") == "compose" and job.get("action") in ("pull", "up")):
+    if not isinstance(job, dict) or not is_job(job):
         raise ValueError("Only update, repair, install, app-update, root-exec and compose pull or up can run as a job")
     if request_id is None:
         raise ValueError("A job needs a request_id")
@@ -1264,11 +1267,12 @@ def handle_request(req: dict, cfg: dict) -> dict:
     _current_request_id = rid
     verb = req.get("verb")
     if changes_something(req) and not _approved_job:
-        if rid is None or verb in JOB_VERBS:
+        if rid is None or is_job(req):
             raise PermissionError("This change needs an approval and runs only as a job")
         action = {k: v for k, v in req.items() if k not in ("request_id", "approval")}
         check_approval(action, rid, req.get("approval"))
-        claim_job(rid, action, direct=True)
+        with ops_lock():
+            claim_job(rid, action, direct=True)
     if verb == "restart":
         res = handle_restart(cfg, req.get("service", ""))
     elif verb == "plan-service":  # is this service protected? Asked before the admin gets a question
